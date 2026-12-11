@@ -1,0 +1,170 @@
+/*
+ * Amlogic Bluetooth Driver - Modern Implementation
+ * Compatible with Linux Kernel 5.15+
+ *
+ * SPDX-License-Identifier: GPL-2.0+
+ * Copyright (C) 2025 AML Bluetooth Project
+ */
+
+#ifndef __AML_BT_H__
+#define __AML_BT_H__
+
+#include <linux/device.h>
+#include <linux/kernel.h>
+#include <net/bluetooth/bluetooth.h>
+#include <net/bluetooth/hci_core.h>
+
+/* Driver version */
+#define AML_BT_VERSION          "5.15.1-modern"
+#define AML_BT_DRIVER_NAME      "aml_bt"
+
+/* Platform types */
+enum aml_bt_platform {
+    AML_BT_W1 = 0x01,
+    AML_BT_W1U = 0x02,
+    AML_BT_W2 = 0x03,
+    AML_BT_W2L = 0x04,
+};
+
+/* Transport interface types */
+enum aml_bt_transport {
+    AML_BT_USB = 0,
+    AML_BT_SDIO = 1,
+    AML_BT_UART = 2,
+};
+
+/* Device state flags */
+#define AML_BT_FLAG_RUNNING     BIT(0)
+#define AML_BT_FLAG_RESET       BIT(1)
+#define AML_BT_FLAG_TX_FLOW     BIT(2)
+#define AML_BT_FLAG_RX_FLOW     BIT(3)
+
+/* Register offsets (platform-specific) */
+#define AML_BT_REG_INT_STATUS   0x00
+#define AML_BT_REG_INT_MASK     0x04
+#define AML_BT_REG_CTRL         0x08
+#define AML_BT_REG_STAT         0x0c
+
+/* Interrupt bits */
+#define AML_BT_INT_RX_READY     BIT(0)
+#define AML_BT_INT_TX_DONE      BIT(1)
+#define AML_BT_INT_ERROR        BIT(2)
+
+/* Maximum packet sizes */
+#define AML_BT_MAX_HCI_CMD      260
+#define AML_BT_MAX_HCI_EVENT    260
+#define AML_BT_MAX_ACL_RX       1021
+#define AML_BT_MAX_ACL_TX       1021
+#define AML_BT_MAX_SCO_RX       64
+#define AML_BT_MAX_SCO_TX       64
+
+/* Device private structure */
+struct aml_bt_dev {
+    struct hci_dev *hdev;
+    struct device *dev;
+    
+    /* Platform identification */
+    enum aml_bt_platform platform;
+    enum aml_bt_transport transport;
+    
+    /* Hardware resources */
+    void __iomem *base;         /* Mapped IO memory */
+    int irq;                    /* Interrupt number */
+    struct resource *mem_res;   /* Memory resource */
+    
+    /* State management */
+    unsigned long flags;
+    spinlock_t lock;
+    
+    /* Power management */
+    struct clk *clk_core;
+    struct clk *clk_peri;
+    struct reset_control *reset;
+    struct regulator *vddio;
+    struct gpio_desc *reset_gpio;
+    struct gpio_desc *enable_gpio;
+    
+    /* Firmware management */
+    const struct firmware *fw;
+    char fw_name[256];
+    
+    /* Work queues and tasklets */
+    struct workqueue_struct *workqueue;
+    struct work_struct rx_work;
+    struct work_struct tx_work;
+    struct delayed_work fw_load_work;
+    
+    /* RX/TX buffers */
+    struct sk_buff_head rx_queue;
+    struct sk_buff_head tx_queue;
+    
+    /* Statistics */
+    struct {
+        u32 tx_pkts;
+        u32 rx_pkts;
+        u32 tx_errors;
+        u32 rx_errors;
+        u32 interrupts;
+    } stats;
+    
+    /* Debug and logging */
+    struct dentry *debugfs_dir;
+    int debug_level;
+    
+    /* Platform-specific data */
+    void *priv;
+};
+
+/* Platform driver callbacks */
+struct aml_bt_platform_ops {
+    int (*probe)(struct aml_bt_dev *dev);
+    int (*remove)(struct aml_bt_dev *dev);
+    int (*reset)(struct aml_bt_dev *dev);
+    int (*set_power)(struct aml_bt_dev *dev, bool on);
+    int (*fw_load)(struct aml_bt_dev *dev);
+};
+
+/* Transport callbacks */
+struct aml_bt_transport_ops {
+    int (*open)(struct aml_bt_dev *dev);
+    int (*close)(struct aml_bt_dev *dev);
+    int (*send)(struct hci_dev *hdev, struct sk_buff *skb);
+    int (*recv)(struct aml_bt_dev *dev, struct sk_buff *skb);
+};
+
+/* Function prototypes */
+int aml_bt_register_device(struct aml_bt_dev *dev);
+int aml_bt_unregister_device(struct aml_bt_dev *dev);
+
+/* Core HCI callbacks */
+int aml_bt_open(struct hci_dev *hdev);
+int aml_bt_close(struct hci_dev *hdev);
+int aml_bt_send(struct hci_dev *hdev, struct sk_buff *skb);
+
+/* Common utilities */
+int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
+                     struct aml_bt_dev **out_dev);
+void aml_bt_free_dev(struct aml_bt_dev *dev);
+
+/* Power management */
+int aml_bt_suspend(struct device *dev);
+int aml_bt_resume(struct device *dev);
+
+/* Firmware loading */
+int aml_bt_load_firmware(struct aml_bt_dev *dev);
+void aml_bt_release_firmware(struct aml_bt_dev *dev);
+
+/* Interrupt handling */
+irqreturn_t aml_bt_irq_handler(int irq, void *data);
+
+/* Logging macros */
+#define aml_bt_dbg(dev, fmt, ...) \
+    dev_dbg((dev)->dev, fmt, ##__VA_ARGS__)
+#define aml_bt_info(dev, fmt, ...) \
+    dev_info((dev)->dev, fmt, ##__VA_ARGS__)
+#define aml_bt_warn(dev, fmt, ...) \
+    dev_warn((dev)->dev, fmt, ##__VA_ARGS__)
+#define aml_bt_err(dev, fmt, ...) \
+    dev_err((dev)->dev, fmt, ##__VA_ARGS__)
+
+#endif /* __AML_BT_H__ */
