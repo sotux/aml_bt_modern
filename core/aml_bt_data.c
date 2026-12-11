@@ -199,7 +199,6 @@ int aml_bt_data_recv_sco(struct aml_bt_dev *dev, struct sk_buff *skb)
 {
 	struct hci_sco_hdr *hdr;
 	u16 handle;
-	u8 status;
 
 	if (!dev || !skb)
 		return -EINVAL;
@@ -209,13 +208,6 @@ int aml_bt_data_recv_sco(struct aml_bt_dev *dev, struct sk_buff *skb)
 
 	hdr = (struct hci_sco_hdr *)skb->data;
 	handle = __le16_to_cpu(hdr->handle) & 0x0FFF;
-	status = hdr->status;
-
-	if (status) {
-		aml_bt_warn(dev,
-			    "SCO frame error handle=0x%04x status=0x%02x\n",
-			    handle, status);
-	}
 
 	aml_bt_dbg(dev, "Received SCO data handle=0x%04x len=%u\n",
 		   handle, skb->len);

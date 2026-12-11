@@ -7,7 +7,6 @@ EXTRA_CFLAGS := -I$(PWD)/core -I$(PWD)/platform -I$(PWD)/firmware
 
 # Core driver module
 obj-m += core/aml_bt_core.o
-core/aml_bt_core-objs := core/aml_bt_core.o
 
 # Transport layer
 obj-m += transport/usb/aml_bt_usb.o

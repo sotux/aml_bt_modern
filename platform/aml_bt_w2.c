@@ -21,6 +21,7 @@
 #include <linux/kernel.h>
 #include <linux/workqueue.h>
 #include <linux/pm.h>
+#include <linux/of.h>
 
 #include "../core/aml_bt.h"
 #include "aml_bt_platform.h"
@@ -83,6 +84,8 @@ struct aml_bt_w2_device {
     struct aml_bt_platform_config config;
     u32 features;
 };
+
+static irqreturn_t aml_bt_w2_irq_handler(int irq, void *dev_id);
 
 /* Global device instance for interrupt handler */
 static struct aml_bt_w2_device *g_w2_dev;

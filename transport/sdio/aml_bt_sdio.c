@@ -576,8 +576,8 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     struct aml_bt_dev *dev;
     int ret;
 
-    aml_bt_dbg(NULL, "Probing SDIO device: %04x:%04x\n",
-               func->vendor, func->device);
+    dev_info(&func->dev, "Probing SDIO device: %04x:%04x\n",
+             func->vendor, func->device);
 
     /* Allocate device structure */
     ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2, &dev);

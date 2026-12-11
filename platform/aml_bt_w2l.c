@@ -20,6 +20,7 @@
 #include <linux/kernel.h>
 #include <linux/workqueue.h>
 #include <linux/pm.h>
+#include <linux/of.h>
 
 #include "../core/aml_bt.h"
 #include "aml_bt_platform.h"
@@ -85,6 +86,8 @@ struct aml_bt_w2l_device {
     bool hw_accel_enabled;
     bool dma_enabled;
 };
+
+static irqreturn_t aml_bt_w2l_irq_handler(int irq, void *dev_id);
 
 /* Global device instance for interrupt handler */
 static struct aml_bt_w2l_device *g_w2l_dev;

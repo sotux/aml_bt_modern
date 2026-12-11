@@ -17,7 +17,6 @@
 #include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/crc32.h>
-#include <crypto/sha.h>
 #include <linux/spinlock.h>
 
 #include "../core/aml_bt.h"
@@ -139,7 +138,7 @@ static int aml_bt_verify_firmware_sha256(const u8 *fw_data, size_t size,
  *
  * Returns: 0 if firmware is valid, negative error code otherwise
  */
-int aml_bt_verify_firmware(struct aml_bt_device *dev, const u8 *fw_data,
+int aml_bt_verify_firmware(struct aml_bt_dev *dev, const u8 *fw_data,
                            size_t size)
 {
     const struct aml_bt_firmware_header *header;
@@ -202,7 +201,7 @@ int aml_bt_verify_firmware(struct aml_bt_device *dev, const u8 *fw_data,
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int aml_bt_load_firmware_segments(struct aml_bt_device *dev,
+static int aml_bt_load_firmware_segments(struct aml_bt_dev *dev,
                                          const struct aml_bt_firmware_header *header,
                                          const u8 *fw_data)
 {
@@ -243,7 +242,7 @@ static int aml_bt_load_firmware_segments(struct aml_bt_device *dev,
  *
  * Returns: 0 on success, negative error code on failure
  */
-int aml_bt_load_firmware(struct aml_bt_device *dev, const char *name)
+int aml_bt_load_firmware_image(struct aml_bt_dev *dev, const char *name)
 {
     const struct firmware *fw;
     struct aml_bt_firmware_header *header;
@@ -312,7 +311,7 @@ err_release:
  *
  * Returns: 0 if compatible, negative error code otherwise
  */
-static int aml_bt_check_firmware_compatibility(struct aml_bt_device *dev,
+static int aml_bt_check_firmware_compatibility(struct aml_bt_dev *dev,
                                                const struct aml_bt_firmware_header *header)
 {
     /* Platform-specific compatibility checking */
@@ -320,7 +319,7 @@ static int aml_bt_check_firmware_compatibility(struct aml_bt_device *dev,
     return 0;
 }
 
-EXPORT_SYMBOL_GPL(aml_bt_load_firmware);
+EXPORT_SYMBOL_GPL(aml_bt_load_firmware_image);
 EXPORT_SYMBOL_GPL(aml_bt_verify_firmware);
 EXPORT_SYMBOL_GPL(aml_bt_get_firmware_name);
 

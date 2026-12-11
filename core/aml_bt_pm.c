@@ -279,7 +279,7 @@ int aml_bt_suspend(struct device *dev)
 	if (!aml_dev)
 		return -ENODEV;
 
-	aml_bt_info(aml_dev, "System suspend\n");
+	dev_info(dev, "System suspend\n");
 
 	/* Transition to sleep before suspend */
 	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_ACTIVE)
@@ -303,7 +303,7 @@ int aml_bt_resume(struct device *dev)
 	if (!aml_dev)
 		return -ENODEV;
 
-	aml_bt_info(aml_dev, "System resume\n");
+	dev_info(dev, "System resume\n");
 
 	/* Transition back to active after resume */
 	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_SLEEP)

@@ -63,6 +63,7 @@ enum aml_bt_transport {
 struct aml_bt_dev {
     struct hci_dev *hdev;
     struct device *dev;
+    struct list_head list;
     
     /* Platform identification */
     enum aml_bt_platform platform;
@@ -122,15 +123,11 @@ struct aml_bt_dev {
     
     /* Platform-specific data */
     void *priv;
-};
 
-/* Platform driver callbacks */
-struct aml_bt_platform_ops {
-    int (*probe)(struct aml_bt_dev *dev);
-    int (*remove)(struct aml_bt_dev *dev);
-    int (*reset)(struct aml_bt_dev *dev);
-    int (*set_power)(struct aml_bt_dev *dev, bool on);
-    int (*fw_load)(struct aml_bt_dev *dev);
+    /* Transport callbacks */
+    int (*open)(struct aml_bt_dev *dev);
+    int (*close)(struct aml_bt_dev *dev);
+    int (*send)(struct aml_bt_dev *dev, struct sk_buff *skb);
 };
 
 /* Transport callbacks */
@@ -162,6 +159,7 @@ int aml_bt_resume(struct device *dev);
 /* Firmware loading */
 int aml_bt_load_firmware(struct aml_bt_dev *dev);
 void aml_bt_release_firmware(struct aml_bt_dev *dev);
+int aml_bt_dev_reset(struct aml_bt_dev *dev);
 
 /* Interrupt handling */
 irqreturn_t aml_bt_irq_handler(int irq, void *data);

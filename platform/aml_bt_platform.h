@@ -102,24 +102,6 @@ struct aml_bt_platform_device {
 #define AML_BT_FLAG_ERROR          (1 << 2)
 
 /**
- * Platform registration functions
- */
-extern int aml_bt_w2_probe(struct platform_device *pdev);
-extern int aml_bt_w2_remove(struct platform_device *pdev);
-extern int aml_bt_w2_suspend(struct platform_device *pdev, pm_message_t state);
-extern int aml_bt_w2_resume(struct platform_device *pdev);
-
-extern int aml_bt_w2l_probe(struct platform_device *pdev);
-extern int aml_bt_w2l_remove(struct platform_device *pdev);
-extern int aml_bt_w2l_suspend(struct platform_device *pdev, pm_message_t state);
-extern int aml_bt_w2l_resume(struct platform_device *pdev);
-
-extern int aml_bt_w1_probe(struct platform_device *pdev);
-extern int aml_bt_w1_remove(struct platform_device *pdev);
-extern int aml_bt_w1_suspend(struct platform_device *pdev, pm_message_t state);
-extern int aml_bt_w1_resume(struct platform_device *pdev);
-
-/**
  * Platform helper functions
  */
 int aml_bt_platform_get_config(struct platform_device *pdev,

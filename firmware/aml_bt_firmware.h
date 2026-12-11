@@ -2,6 +2,7 @@
 #define __AML_BT_FIRMWARE_H__
 
 #include <linux/types.h>
+#include "../platform/aml_bt_platform.h"
 
 /**
  * struct aml_bt_firmware_header - Amlogic Bluetooth firmware header
@@ -78,10 +79,10 @@ struct aml_bt_firmware_version {
 /**
  * Firmware operations
  */
-struct aml_bt_device; /* Forward declaration */
+struct aml_bt_dev; /* Forward declaration */
 
-int aml_bt_load_firmware(struct aml_bt_device *dev, const char *name);
-int aml_bt_verify_firmware(struct aml_bt_device *dev, const u8 *fw_data, size_t size);
+int aml_bt_load_firmware_image(struct aml_bt_dev *dev, const char *name);
+int aml_bt_verify_firmware(struct aml_bt_dev *dev, const u8 *fw_data, size_t size);
 const char *aml_bt_get_firmware_name(enum aml_bt_platform_type type);
 
 #endif /* __AML_BT_FIRMWARE_H__ */

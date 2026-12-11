@@ -152,7 +152,7 @@ static struct urb *urb_pool_get(struct urb_pool *pool)
     spin_lock_irqsave(&pool->lock, flags);
     
     for (i = 0; i < pool->count; i++) {
-        if (pool->urbs[i] && !usb_urb_is_active(pool->urbs[i])) {
+        if (pool->urbs[i] && atomic_read(&pool->urbs[i]->use_count) == 0) {
             urb = pool->urbs[i];
             spin_unlock_irqrestore(&pool->lock, flags);
             return urb;
@@ -481,9 +481,9 @@ static int aml_bt_usb_probe(struct usb_interface *intf,
     struct aml_bt_dev *dev;
     int ret;
 
-    aml_bt_dbg(NULL, "Probing USB device: %04x:%04x\n",
-               le16_to_cpu(udev->descriptor.idVendor),
-               le16_to_cpu(udev->descriptor.idProduct));
+    dev_info(&intf->dev, "Probing USB device: %04x:%04x\n",
+             le16_to_cpu(udev->descriptor.idVendor),
+             le16_to_cpu(udev->descriptor.idProduct));
 
     /* Allocate device structure */
     ret = aml_bt_alloc_dev(&intf->dev, AML_BT_W2, &dev);
