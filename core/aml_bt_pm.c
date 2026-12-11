@@ -1,0 +1,368 @@
+/*
+ * Amlogic Bluetooth Power Management Implementation
+ * Linux 5.15+ compatible
+ *
+ * SPDX-License-Identifier: GPL-2.0+
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/device.h>
+#include <linux/pm.h>
+#include <linux/timer.h>
+
+#include "aml_bt.h"
+#include "aml_bt_pm.h"
+
+#define pr_fmt(fmt) "aml_bt_pm: " fmt
+
+/* Power management data */
+struct aml_bt_pm_data {
+	enum aml_bt_power_state state;
+	spinlock_t lock;
+	struct timer_list sleep_timer;
+
+	struct {
+		u64 sleep_time;		/* Total sleep time (ms) */
+		u64 active_time;	/* Total active time (ms) */
+		u32 sleep_count;	/* Number of sleep transitions */
+		ktime_t last_transition;
+	} stats;
+};
+
+static void aml_bt_sleep_timeout_handler(struct timer_list *t);
+
+/**
+ * aml_bt_pm_init - Initialize power management
+ */
+int aml_bt_pm_init(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pm_data *pm;
+
+	if (!dev)
+		return -EINVAL;
+
+	pm = devm_kzalloc(dev->dev, sizeof(*pm), GFP_KERNEL);
+	if (!pm)
+		return -ENOMEM;
+
+	pm->state = AML_BT_POWER_ACTIVE;
+	spin_lock_init(&pm->lock);
+
+	timer_setup(&pm->sleep_timer, aml_bt_sleep_timeout_handler, 0);
+
+	pm->stats.last_transition = ktime_get();
+	pm->stats.sleep_count = 0;
+
+	dev->pm_data = pm;
+
+	aml_bt_dbg(dev, "Power management initialized\n");
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_pm_init);
+
+/**
+ * aml_bt_pm_cleanup - Cleanup power management
+ */
+void aml_bt_pm_cleanup(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pm_data *pm;
+
+	if (!dev || !dev->pm_data)
+		return;
+
+	pm = dev->pm_data;
+
+	del_timer_sync(&pm->sleep_timer);
+
+	aml_bt_dbg(dev, "Power management cleaned up\n");
+}
+EXPORT_SYMBOL(aml_bt_pm_cleanup);
+
+/**
+ * aml_bt_enter_sleep - Enter sleep mode
+ */
+int aml_bt_enter_sleep(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pm_data *pm;
+	ktime_t now;
+	s64 delta_ms;
+
+	if (!dev || !dev->pm_data)
+		return -EINVAL;
+
+	pm = dev->pm_data;
+
+	spin_lock_irq(&pm->lock);
+
+	if (pm->state == AML_BT_POWER_SLEEP) {
+		spin_unlock_irq(&pm->lock);
+		return -EALREADY;
+	}
+
+	/* Update statistics */
+	now = ktime_get();
+	delta_ms = ktime_to_ms(ktime_sub(now, pm->stats.last_transition));
+	pm->stats.active_time += delta_ms;
+	pm->stats.last_transition = now;
+
+	/* Transition state */
+	pm->state = AML_BT_POWER_SLEEP;
+	pm->stats.sleep_count++;
+
+	spin_unlock_irq(&pm->lock);
+
+	aml_bt_info(dev, "Entering sleep mode (active: %llums)\n",
+		    pm->stats.active_time);
+
+	/* TODO: Actual power down sequence
+	 * - Save register state
+	 * - Disable interrupts (except wakeup)
+	 * - Lower clock frequency
+	 * - Disable peripheral clocks
+	 */
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_enter_sleep);
+
+/**
+ * aml_bt_exit_sleep - Exit sleep mode
+ */
+int aml_bt_exit_sleep(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pm_data *pm;
+	ktime_t now;
+	s64 delta_ms;
+
+	if (!dev || !dev->pm_data)
+		return -EINVAL;
+
+	pm = dev->pm_data;
+
+	spin_lock_irq(&pm->lock);
+
+	if (pm->state != AML_BT_POWER_SLEEP) {
+		spin_unlock_irq(&pm->lock);
+		return -EALREADY;
+	}
+
+	/* Update statistics */
+	now = ktime_get();
+	delta_ms = ktime_to_ms(ktime_sub(now, pm->stats.last_transition));
+	pm->stats.sleep_time += delta_ms;
+	pm->stats.last_transition = now;
+
+	/* Transition state */
+	pm->state = AML_BT_POWER_ACTIVE;
+
+	spin_unlock_irq(&pm->lock);
+
+	aml_bt_info(dev, "Exiting sleep mode (sleep: %llums)\n",
+		    pm->stats.sleep_time);
+
+	/* TODO: Actual power up sequence
+	 * - Restore clock frequency
+	 * - Enable peripheral clocks
+	 * - Restore register state
+	 * - Re-enable interrupts
+	 */
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_exit_sleep);
+
+/**
+ * aml_bt_set_power_state - Set power state
+ */
+int aml_bt_set_power_state(struct aml_bt_dev *dev,
+			   enum aml_bt_power_state state)
+{
+	struct aml_bt_pm_data *pm;
+	int ret = 0;
+
+	if (!dev || !dev->pm_data)
+		return -EINVAL;
+
+	pm = dev->pm_data;
+
+	switch (state) {
+	case AML_BT_POWER_OFF:
+		if (pm->state == AML_BT_POWER_SLEEP)
+			aml_bt_exit_sleep(dev);
+		pm->state = AML_BT_POWER_OFF;
+		aml_bt_info(dev, "Power off\n");
+		break;
+
+	case AML_BT_POWER_SLEEP:
+		if (pm->state == AML_BT_POWER_ACTIVE)
+			ret = aml_bt_enter_sleep(dev);
+		break;
+
+	case AML_BT_POWER_ACTIVE:
+		if (pm->state == AML_BT_POWER_SLEEP)
+			ret = aml_bt_exit_sleep(dev);
+		pm->state = AML_BT_POWER_ACTIVE;
+		break;
+
+	default:
+		return -EINVAL;
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL(aml_bt_set_power_state);
+
+/**
+ * aml_bt_get_power_state - Get power state
+ */
+enum aml_bt_power_state aml_bt_get_power_state(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pm_data *pm;
+	enum aml_bt_power_state state;
+
+	if (!dev || !dev->pm_data)
+		return AML_BT_POWER_OFF;
+
+	pm = dev->pm_data;
+
+	spin_lock_irq(&pm->lock);
+	state = pm->state;
+	spin_unlock_irq(&pm->lock);
+
+	return state;
+}
+EXPORT_SYMBOL(aml_bt_get_power_state);
+
+/**
+ * aml_bt_wakeup_irq - Handle wakeup interrupt
+ */
+int aml_bt_wakeup_irq(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pm_data *pm;
+
+	if (!dev || !dev->pm_data)
+		return -EINVAL;
+
+	pm = dev->pm_data;
+
+	if (pm->state == AML_BT_POWER_SLEEP) {
+		aml_bt_dbg(dev, "Wakeup interrupt received\n");
+		return aml_bt_exit_sleep(dev);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_wakeup_irq);
+
+/**
+ * aml_bt_sleep_timeout_handler - Sleep timeout handler
+ */
+static void aml_bt_sleep_timeout_handler(struct timer_list *t)
+{
+	/* This would be called when device has been idle */
+	/* Implementation depends on containing structure */
+}
+
+/**
+ * aml_bt_suspend - System suspend
+ */
+int aml_bt_suspend(struct device *dev)
+{
+	struct aml_bt_dev *aml_dev;
+
+	if (!dev)
+		return -EINVAL;
+
+	aml_dev = dev_get_drvdata(dev);
+	if (!aml_dev)
+		return -ENODEV;
+
+	aml_bt_info(aml_dev, "System suspend\n");
+
+	/* Transition to sleep before suspend */
+	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_ACTIVE)
+		aml_bt_enter_sleep(aml_dev);
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_suspend);
+
+/**
+ * aml_bt_resume - System resume
+ */
+int aml_bt_resume(struct device *dev)
+{
+	struct aml_bt_dev *aml_dev;
+
+	if (!dev)
+		return -EINVAL;
+
+	aml_dev = dev_get_drvdata(dev);
+	if (!aml_dev)
+		return -ENODEV;
+
+	aml_bt_info(aml_dev, "System resume\n");
+
+	/* Transition back to active after resume */
+	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_SLEEP)
+		aml_bt_exit_sleep(aml_dev);
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_resume);
+
+/**
+ * aml_bt_runtime_suspend - Runtime suspend
+ */
+int aml_bt_runtime_suspend(struct device *dev)
+{
+	return aml_bt_suspend(dev);
+}
+EXPORT_SYMBOL(aml_bt_runtime_suspend);
+
+/**
+ * aml_bt_runtime_resume - Runtime resume
+ */
+int aml_bt_runtime_resume(struct device *dev)
+{
+	return aml_bt_resume(dev);
+}
+EXPORT_SYMBOL(aml_bt_runtime_resume);
+
+/**
+ * aml_bt_pm_get_stats - Get PM statistics
+ */
+int aml_bt_pm_get_stats(struct aml_bt_dev *dev, u64 *sleep_ms,
+		        u64 *active_ms, u32 *sleep_count)
+{
+	struct aml_bt_pm_data *pm;
+
+	if (!dev || !dev->pm_data || !sleep_ms || !active_ms || !sleep_count)
+		return -EINVAL;
+
+	pm = dev->pm_data;
+
+	spin_lock_irq(&pm->lock);
+	*sleep_ms = pm->stats.sleep_time;
+	*active_ms = pm->stats.active_time;
+	*sleep_count = pm->stats.sleep_count;
+	spin_unlock_irq(&pm->lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_pm_get_stats);
+
+/* Power management operations */
+const struct dev_pm_ops aml_bt_pm_ops = {
+	.suspend = aml_bt_suspend,
+	.resume = aml_bt_resume,
+	.runtime_suspend = aml_bt_runtime_suspend,
+	.runtime_resume = aml_bt_runtime_resume,
+};
+EXPORT_SYMBOL(aml_bt_pm_ops);
+
+MODULE_DESCRIPTION("Amlogic Bluetooth Power Management");
+MODULE_AUTHOR("AML Bluetooth Team");
+MODULE_LICENSE("GPL v2");

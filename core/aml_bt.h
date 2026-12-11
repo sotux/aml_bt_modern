@@ -11,6 +11,7 @@
 
 #include <linux/device.h>
 #include <linux/kernel.h>
+#include <linux/completion.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -110,6 +111,14 @@ struct aml_bt_dev {
     /* Debug and logging */
     struct dentry *debugfs_dir;
     int debug_level;
+    
+    /* Phase 4: HCI command queue */
+    struct aml_bt_cmd_queue *cmd_queue;
+    struct completion cmd_complete;
+    int cmd_result;
+    
+    /* Phase 4: Power management */
+    void *pm_data;
     
     /* Platform-specific data */
     void *priv;
