@@ -18,6 +18,11 @@
 #define AML_BT_DT_PROP_CLK_RATE		"aml,clk-rate"
 #define AML_BT_DT_PROP_POWER_DOMAIN	"aml,power-domain"
 
+/* Legacy compatible property support for backward compatibility with CoreELEC */
+#define AML_BT_DT_COMPAT_LEGACY_SPACE	"amlogic, aml-bt"
+#define AML_BT_DT_COMPAT_LEGACY_NOSPACE	"amlogic,aml-bt"
+/* Legacy properties default to W1 platform for backward compatibility */
+
 /* Platform type strings */
 #define AML_BT_PLATFORM_W1		"w1"
 #define AML_BT_PLATFORM_W1U		"w1u"

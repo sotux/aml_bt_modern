@@ -67,6 +67,20 @@ int aml_bt_get_platform_type(struct device_node *node)
 	if (of_device_is_compatible(node, "aml,w2l-bt"))
 		return AML_BT_W2L;
 
+	/* Legacy compatibility: support old generic "amlogic, aml-bt" property
+	 * This is used in existing CoreELEC common_drivers dts files.
+	 * Default to W1 platform for backward compatibility.
+	 */
+	if (of_device_is_compatible(node, "amlogic, aml-bt")) {
+		pr_info("aml_bt_dt: Using legacy generic 'amlogic, aml-bt' compatible\n");
+		pr_info("aml_bt_dt: Defaulting to W1 platform. Set 'aml,platform' property for explicit platform type\n");
+		return AML_BT_W1;
+	}
+	if (of_device_is_compatible(node, "amlogic,aml-bt")) {
+		pr_info("aml_bt_dt: Using legacy generic 'amlogic,aml-bt' compatible (without space)\n");
+		return AML_BT_W1;
+	}
+
 	pr_err("No matching platform type found\n");
 	return -ENODEV;
 }
