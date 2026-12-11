@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0+
 # Amlogic Bluetooth Modern Driver - Build Configuration
 
-KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build
-KERNEL_BUILD ?= /lib/modules/$(shell uname -r)/build
+KERNEL_SRC ?= $(shell cd ../linux-amlogic 2>/dev/null && pwd || echo "/lib/modules/$(shell uname -r)/build")
+KERNEL_BUILD ?= $(KERNEL_SRC)
 ARCH ?= arm64
 CROSS_COMPILE ?=
 
@@ -16,11 +16,16 @@ MODULES := $(MODULE_NAME).ko
 # Source files
 CORE_SRCS := core/aml_bt_core.c
 TRANSPORT_SRCS := transport/usb/aml_bt_usb.c transport/sdio/aml_bt_sdio.c
-PLATFORM_SRCS := platform/w1/aml_bt_w1.c platform/w2/aml_bt_w2.c platform/w2l/aml_bt_w2l.c
+PLATFORM_SRCS := platform/aml_bt_platform.c platform/aml_bt_w1.c platform/aml_bt_w2.c platform/aml_bt_w2l.c
+FIRMWARE_SRCS := firmware/aml_bt_firmware.c
 
 # All source files for dependency tracking
-ALL_SRCS := $(CORE_SRCS) $(TRANSPORT_SRCS) $(PLATFORM_SRCS)
-ALL_HEADERS := $(shell find core -name "*.h")
+ALL_SRCS := $(CORE_SRCS) $(TRANSPORT_SRCS) $(PLATFORM_SRCS) $(FIRMWARE_SRCS)
+ALL_HEADERS := $(shell find core platform firmware -name "*.h" 2>/dev/null)
+
+# Phase 3 sources for syntax check
+PHASE3_SRCS := $(PLATFORM_SRCS) $(FIRMWARE_SRCS)
+PHASE3_HEADERS := platform/aml_bt_platform.h firmware/aml_bt_firmware.h
 
 # Default target
 .PHONY: all
@@ -76,6 +81,8 @@ help:
 	@echo "  make clean            - Clean build artifacts"
 	@echo "  make config           - Show build configuration"
 	@echo "  make check_kernel     - Verify kernel headers"
+	@echo "  make check-phase3     - Verify Phase 3 (platform & firmware) syntax"
+	@echo "  make build-phase3     - Compile Phase 3 object files"
 	@echo ""
 	@echo "Variables:"
 	@echo "  KERNEL_SRC=path       - Path to kernel source (default: /lib/modules/\$(uname -r)/build)"
@@ -86,6 +93,12 @@ help:
 	@echo "  make                  # Build with default kernel"
 	@echo "  make KERNEL_SRC=/path/to/kernel-5.15  # Specific kernel"
 	@echo "  make ARCH=arm CROSS_COMPILE=arm-linux-"  # Cross-compile"
+
+# Phase 3 Validation
+.PHONY: check-phase3
+check-phase3:
+	@echo "=== Phase 3 Compilation Verification ==="
+	@./check_phase3.sh
 
 .PHONY: tags
 tags:
