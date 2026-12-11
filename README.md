@@ -108,8 +108,15 @@ aml_bt_modern/
 ├── firmware/                   # 固件管理 (Phase 3)
 │   ├── aml_bt_firmware.h
 │   ├── aml_bt_firmware.c      # 固件加载器
-│   ├── Makefile
-│   └── fw_*.bin               # 固件文件 (placeholder)
+│   ├── w1_bt_fw_uart.bin
+│   ├── w1u_bt_fw_uart.bin
+│   ├── w1u_bt_fw_usb.bin
+│   ├── w2_bt_fw_uart.bin
+│   ├── w2_bt_fw_usb.bin
+│   ├── w2l_bt_15p4_fw_uart.bin
+│   ├── w2l_bt_15p4_fw_usb.bin
+│   ├── btd
+│   └── btiw
 │
 ├── tests/                      # 测试
 │   ├── test_core.c
@@ -124,6 +131,14 @@ aml_bt_modern/
     ├── TESTING.md             # 测试指南
     └── TROUBLESHOOTING.md     # 故障排查
 ```
+
+---
+
+## 固件文件说明（legacy 兼容）
+
+- `w1*_fw_*.bin` / `w2*_fw_*.bin`：W1/W1U/W2/W2L 芯片蓝牙固件镜像
+- `btd`、`btiw`：旧栈配套的用户态固件辅助二进制
+- 编译安装位置：`$(get_full_firmware_dir)/aml`（运行时对应 `/lib/firmware/aml`）
 
 ---
 
