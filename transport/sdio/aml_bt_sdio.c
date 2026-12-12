@@ -198,7 +198,7 @@ static int aml_bt_sdio_write_func(struct aml_bt_sdio_data *data,
     int ret;
 
     sdio_claim_host(func);
-    ret = sdio_memcpy_toio(func, buf, addr & 0x1ffff, len);
+    ret = sdio_memcpy_toio(func, addr & 0x1ffff, (void *)buf, len);
     sdio_release_host(func);
     return ret;
 }
