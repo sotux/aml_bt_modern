@@ -252,13 +252,14 @@ static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
     if (!map || !bt)
         return -ENODEV;
 
+    mutex_lock(&data->sdio_lock);
     sdio_claim_host(map);
     sdio_writel(map, base, data->bt_base_reg, &ret);
+    if (!ret)
+        ret = sdio_memcpy_toio(bt, offset, (void *)buf, len);
     sdio_release_host(map);
-    if (ret)
-        return ret;
-
-    return aml_bt_sdio_write_func(data, bt, offset, buf, len);
+    mutex_unlock(&data->sdio_lock);
+    return ret;
 }
 
 static int aml_bt_sdio_map_and_read(struct aml_bt_sdio_data *data,
@@ -273,13 +274,14 @@ static int aml_bt_sdio_map_and_read(struct aml_bt_sdio_data *data,
     if (!map || !bt)
         return -ENODEV;
 
+    mutex_lock(&data->sdio_lock);
     sdio_claim_host(map);
     sdio_writel(map, base, data->bt_base_reg, &ret);
+    if (!ret)
+        ret = sdio_memcpy_fromio(bt, buf, offset, len);
     sdio_release_host(map);
-    if (ret)
-        return ret;
-
-    return aml_bt_sdio_read_func(data, bt, offset, buf, len);
+    mutex_unlock(&data->sdio_lock);
+    return ret;
 }
 
 static int aml_bt_sdio_read_word(struct aml_bt_sdio_data *data,
@@ -587,9 +589,9 @@ static void aml_bt_sdio_irq_handler(struct sdio_func *func)
     sdio_data->irq_count++;
 
     aml_bt_dbg(dev, "SDIO interrupt #%u\n", sdio_data->irq_count);
-
-    /* Schedule RX work */
-    queue_work(system_wq, &dev->rx_work);
+    if (sdio_data->firmware_started)
+        queue_delayed_work(system_wq, &sdio_data->poll_work,
+                           msecs_to_jiffies(1));
 }
 
 /**
@@ -789,18 +791,25 @@ static void aml_bt_sdio_tx_work(struct work_struct *work)
                                msecs_to_jiffies(20));
             break;
         }
-        aml_bt_sdio_map_and_write(sdio_data,
-                                  tx_base + slot * 1032,
-                                  buf, aligned);
-        aml_bt_sdio_write_word(sdio_data,
-                               info_base + slot * 16,
-                               0xffffffff);
-        aml_bt_sdio_write_word(sdio_data,
-                               info_base + slot * 16 + 4,
-                               handle);
-        aml_bt_sdio_write_word(sdio_data,
-                               info_base + slot * 16 + 8,
-                               1);
+        if (aml_bt_sdio_map_and_write(sdio_data,
+                                      tx_base + slot * 1032,
+                                      buf, aligned) ||
+            aml_bt_sdio_write_word(sdio_data,
+                                   info_base + slot * 16,
+                                   0xffffffff) ||
+            aml_bt_sdio_write_word(sdio_data,
+                                   info_base + slot * 16 + 4,
+                                   handle) ||
+            aml_bt_sdio_write_word(sdio_data,
+                                   info_base + slot * 16 + 8,
+                                   1)) {
+            kfree(buf);
+            skb_queue_head(&sdio_data->tx_queue, skb);
+            sdio_data->tx_errors++;
+            queue_delayed_work(system_wq, &sdio_data->recovery_work,
+                               msecs_to_jiffies(20));
+            break;
+        }
         kfree(buf);
         kfree_skb(skb);
     }
@@ -829,9 +838,13 @@ static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
         return -ENODEV;
     }
 
+    if (bt_cb(skb)->pkt_type == HCI_SCODATA_PKT) {
+        kfree_skb(skb);
+        return -ENOTSUPP;
+    }
+
     if (bt_cb(skb)->pkt_type != HCI_COMMAND_PKT &&
-        bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT &&
-        bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) {
+        bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT) {
         kfree_skb(skb);
         return -EINVAL;
     }
@@ -966,7 +979,7 @@ static void aml_bt_sdio_poll_work(struct work_struct *work)
     u8 data_ring[4128];
     u32 type_w, event_w, data_w;
     u32 type_diff, event_diff, data_diff;
-    u32 i, type_count, type_off;
+    u32 i, type_count, type_off, type_consumed = 0;
     int ret;
 
     if (!dev || !data->firmware_started)
@@ -1048,6 +1061,7 @@ static void aml_bt_sdio_poll_work(struct work_struct *work)
                                       data->rx_event_base + 0x13c,
                                       data->rx_event_size);
             event_diff -= consumed;
+            type_consumed += 4;
         } else if (type == HCI_ACLDATA_PKT) {
             u32 data_off = (data->rx_data_r -
                             data->rx_data_base +
@@ -1084,12 +1098,15 @@ static void aml_bt_sdio_poll_work(struct work_struct *work)
                                       data->rx_data_base,
                                       data->rx_data_size);
             data_diff -= consumed;
+            type_consumed += 4;
+        } else {
+            type_consumed += 4;
         }
     }
 
     data->rx_type_r =
         aml_bt_sdio_ring_next(data->rx_type_r,
-                              type_count,
+                              type_consumed,
                               data->rx_event_base + 0x3c,
                               data->rx_type_size);
 
@@ -1140,22 +1157,23 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     sdio_data->irq_count = 0;
     mutex_init(&sdio_data->sdio_lock);
 
-    /* Enable SDIO function */
-    sdio_claim_host(sdio_data->func);
-    ret = sdio_enable_func(sdio_data->func);
-    if (ret) {
-        aml_bt_err(dev, "Failed to enable SDIO function: %d\n", ret);
-        sdio_release_host(sdio_data->func);
-        return ret;
+    if (sdio_data->map_func) {
+        sdio_claim_host(sdio_data->map_func);
+        ret = sdio_enable_func(sdio_data->map_func);
+        if (!ret)
+            ret = sdio_set_block_size(sdio_data->map_func, 512);
+        sdio_release_host(sdio_data->map_func);
+        if (ret)
+            return ret;
     }
-    ret = sdio_set_block_size(sdio_data->func, 512);
-    sdio_release_host(sdio_data->func);
-    if (ret) {
-        aml_bt_err(dev, "Failed to set SDIO block size: %d\n", ret);
-        sdio_claim_host(sdio_data->func);
-        sdio_disable_func(sdio_data->func);
-        sdio_release_host(sdio_data->func);
-        return ret;
+    if (sdio_data->bt_func) {
+        sdio_claim_host(sdio_data->bt_func);
+        ret = sdio_enable_func(sdio_data->bt_func);
+        if (!ret)
+            ret = sdio_set_block_size(sdio_data->bt_func, 512);
+        sdio_release_host(sdio_data->bt_func);
+        if (ret)
+            return ret;
     }
 
     /* Register interrupt handler without touching unknown chip registers */
@@ -1214,11 +1232,18 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
 
     /* Release interrupt handler */
     sdio_release_irq(sdio_data->func);
-
-    /* Disable SDIO function */
-    sdio_disable_func(sdio_data->func);
-
     sdio_release_host(sdio_data->func);
+
+    if (sdio_data->bt_func) {
+        sdio_claim_host(sdio_data->bt_func);
+        sdio_disable_func(sdio_data->bt_func);
+        sdio_release_host(sdio_data->bt_func);
+    }
+    if (sdio_data->map_func) {
+        sdio_claim_host(sdio_data->map_func);
+        sdio_disable_func(sdio_data->map_func);
+        sdio_release_host(sdio_data->map_func);
+    }
 
     aml_bt_info(dev, "SDIO transport closed (IRQs: %u, RX errors: %u, TX errors: %u)\n",
                 sdio_data->irq_count, sdio_data->rx_errors, sdio_data->tx_errors);
