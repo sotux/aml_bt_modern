@@ -18,9 +18,6 @@ obj-m += platform/aml_bt_w1.o
 obj-m += platform/aml_bt_w2.o
 obj-m += platform/aml_bt_w2l.o
 
-# Phase 3: Firmware management
-obj-m += firmware/aml_bt_firmware.o
-
 # Phase 4: Core functionality and HCI command processing
 obj-m += core/aml_bt_hci.o
 obj-m += core/aml_bt_data.o

@@ -25,10 +25,19 @@
 #define SDIO_PRODUCT_ID_AML     0x8888
 #define SDIO_VENDOR_ID_AML_EFUSE ('a' | ('m' << 8))
 #define SDIO_PRODUCT_ID_AML_EFUSE 0x9007
-#define SDIO_VENDOR_ID_AML_W2S 0x1B8E
-#define SDIO_PRODUCT_ID_W2S_A 0x0600
-#define SDIO_PRODUCT_ID_W2S_B 0x0640
-#define SDIO_PRODUCT_ID_W2S_C 0x0680
+#define SDIO_VENDOR_ID_AML_W1U 0x1B8E
+#define SDIO_PRODUCT_ID_W1U_A 0x0500
+#define SDIO_PRODUCT_ID_W1U_B 0x0540
+#define SDIO_VENDOR_ID_AML_W2 0x1B8E
+#define SDIO_PRODUCT_ID_W2_A 0x0600
+#define SDIO_PRODUCT_ID_W2_B 0x0640
+#define SDIO_VENDOR_ID_AML_W2L 0x1B8E
+#define SDIO_PRODUCT_ID_W2L_A 0x0800
+#define SDIO_PRODUCT_ID_W2L_B 0x0810
+#define SDIO_PRODUCT_ID_W2L_C 0x0808
+#define SDIO_PRODUCT_ID_W2L_D 0x0840
+#define SDIO_PRODUCT_ID_W2L_E 0x0848
+#define SDIO_PRODUCT_ID_W2L_F 0x0850
 
 /* SDIO function number */
 #define AML_BT_SDIO_FUNC        0
@@ -101,9 +110,16 @@ enum {
 static const struct sdio_device_id aml_bt_sdio_table[] = {
     { SDIO_DEVICE(SDIO_VENDOR_ID_AML, SDIO_PRODUCT_ID_AML) },
     { SDIO_DEVICE(SDIO_VENDOR_ID_AML_EFUSE, SDIO_PRODUCT_ID_AML_EFUSE) },
-    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2S, SDIO_PRODUCT_ID_W2S_A) },
-    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2S, SDIO_PRODUCT_ID_W2S_B) },
-    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2S, SDIO_PRODUCT_ID_W2S_C) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W1U, SDIO_PRODUCT_ID_W1U_A) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W1U, SDIO_PRODUCT_ID_W1U_B) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2, SDIO_PRODUCT_ID_W2_A) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2, SDIO_PRODUCT_ID_W2_B) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2L, SDIO_PRODUCT_ID_W2L_A) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2L, SDIO_PRODUCT_ID_W2L_B) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2L, SDIO_PRODUCT_ID_W2L_C) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2L, SDIO_PRODUCT_ID_W2L_D) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2L, SDIO_PRODUCT_ID_W2L_E) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2L, SDIO_PRODUCT_ID_W2L_F) },
     { }  /* Terminating entry */
 };
 
@@ -588,10 +604,21 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
              func->vendor, func->device);
 
     /* Allocate device structure */
-    if (id && id->device == SDIO_PRODUCT_ID_W2S_C)
+    if (id && (id->device == SDIO_PRODUCT_ID_W2L_A ||
+               id->device == SDIO_PRODUCT_ID_W2L_B ||
+               id->device == SDIO_PRODUCT_ID_W2L_C ||
+               id->device == SDIO_PRODUCT_ID_W2L_D ||
+               id->device == SDIO_PRODUCT_ID_W2L_E ||
+               id->device == SDIO_PRODUCT_ID_W2L_F))
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2L, &dev);
-    else if (id && id->vendor == SDIO_VENDOR_ID_AML_W2S)
+    else if (id && (id->device == SDIO_PRODUCT_ID_W2_A ||
+                    id->device == SDIO_PRODUCT_ID_W2_B))
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2, &dev);
+    else if (id && (id->device == SDIO_PRODUCT_ID_W1U_A ||
+                    id->device == SDIO_PRODUCT_ID_W1U_B ||
+                    id->vendor == SDIO_VENDOR_ID_AML_EFUSE ||
+                    id->vendor == SDIO_VENDOR_ID_AML))
+        ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1U, &dev);
     else
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1, &dev);
     if (ret)

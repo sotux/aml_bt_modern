@@ -230,10 +230,11 @@ int aml_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
     }
 
     /* Queue packet for transport layer to send */
-    skb_queue_tail(&dev->tx_queue, skb);
-    queue_work(dev->workqueue, &dev->tx_work);
+    if (dev->send)
+        return dev->send(dev, skb);
 
-    return 0;
+    kfree_skb(skb);
+    return -ENODEV;
 }
 EXPORT_SYMBOL(aml_bt_send);
 
@@ -291,6 +292,7 @@ int aml_bt_register_device(struct aml_bt_dev *dev)
     hdev->open = aml_bt_open;
     hdev->close = aml_bt_close;
     hdev->send = aml_bt_send;
+    SET_HCIDEV_DEV(hdev, dev->dev);
     hdev->set_diag = NULL;      /* No diagnostic support yet */
     hdev->set_bdaddr = NULL;    /* No custom BD address yet */
 
