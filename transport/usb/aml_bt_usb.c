@@ -491,7 +491,7 @@ static int aml_bt_usb_probe(struct usb_interface *intf,
              le16_to_cpu(udev->descriptor.idProduct));
 
     /* Allocate device structure */
-    if (id && id->product == USB_PRODUCT_ID_W2U_C)
+    if (id && id->idProduct == USB_PRODUCT_ID_W2U_C)
         ret = aml_bt_alloc_dev(&intf->dev, AML_BT_W2L, &dev);
     else
         ret = aml_bt_alloc_dev(&intf->dev, AML_BT_W2, &dev);
