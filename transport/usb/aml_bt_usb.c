@@ -19,9 +19,12 @@
 
 #include "../core/aml_bt.h"
 
-#define USB_VENDOR_ID_AML       0x18d1
-#define USB_PRODUCT_ID_W2       0x1001
-#define USB_PRODUCT_ID_W2L      0x1002
+#define USB_VENDOR_ID_AML       0x414D
+#define USB_PRODUCT_ID_W2       0x4C55
+#define USB_VENDOR_ID_AML_EFUSE 0x1B8E
+#define USB_PRODUCT_ID_W2U_A    0x0601
+#define USB_PRODUCT_ID_W2U_B    0x0641
+#define USB_PRODUCT_ID_W2U_C    0x0681
 
 /* USB endpoint configuration */
 #define AML_BT_USB_CMD_EP       0x00
@@ -77,7 +80,9 @@ struct aml_bt_usb_data {
 
 static const struct usb_device_id aml_bt_usb_table[] = {
     { USB_DEVICE(USB_VENDOR_ID_AML, USB_PRODUCT_ID_W2) },
-    { USB_DEVICE(USB_VENDOR_ID_AML, USB_PRODUCT_ID_W2L) },
+    { USB_DEVICE(USB_VENDOR_ID_AML_EFUSE, USB_PRODUCT_ID_W2U_A) },
+    { USB_DEVICE(USB_VENDOR_ID_AML_EFUSE, USB_PRODUCT_ID_W2U_B) },
+    { USB_DEVICE(USB_VENDOR_ID_AML_EFUSE, USB_PRODUCT_ID_W2U_C) },
     { }  /* Terminating entry */
 };
 
@@ -486,9 +491,17 @@ static int aml_bt_usb_probe(struct usb_interface *intf,
              le16_to_cpu(udev->descriptor.idProduct));
 
     /* Allocate device structure */
-    ret = aml_bt_alloc_dev(&intf->dev, AML_BT_W2, &dev);
+    if (id && id->product == USB_PRODUCT_ID_W2U_C)
+        ret = aml_bt_alloc_dev(&intf->dev, AML_BT_W2L, &dev);
+    else
+        ret = aml_bt_alloc_dev(&intf->dev, AML_BT_W2, &dev);
     if (ret)
         return ret;
+
+    strlcpy(dev->fw_name,
+            dev->platform == AML_BT_W2L ?
+            "aml/w2l_bt_15p4_fw_usb.bin" : "aml/w2_bt_fw_usb.bin",
+            sizeof(dev->fw_name));
 
     /* Allocate USB-specific data */
     usb_data = devm_kzalloc(&intf->dev, sizeof(*usb_data), GFP_KERNEL);

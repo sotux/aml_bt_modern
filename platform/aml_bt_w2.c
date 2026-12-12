@@ -147,8 +147,9 @@ static int aml_bt_w2_init_clock(struct aml_bt_w2_device *dev)
 
     dev->clk = clk_get(&dev->pdev->dev, "bififo");
     if (IS_ERR(dev->clk)) {
-        dev_err(&dev->pdev->dev, "Failed to get bluetooth clock\n");
-        return PTR_ERR(dev->clk);
+        dev_warn(&dev->pdev->dev, "Bluetooth clock not configured; continuing\n");
+        dev->clk = NULL;
+        return 0;
     }
 
     ret = clk_prepare_enable(dev->clk);
@@ -272,29 +273,29 @@ static int aml_bt_w2_probe(struct platform_device *pdev)
 
     /* Get register resources */
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-    if (!res) {
-        dev_err(&pdev->dev, "No memory resource found\n");
-        return -ENODEV;
+    if (res) {
+        dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+        if (!dev->base)
+            dev_warn(&pdev->dev, "Failed to map register memory; continuing\n");
+    } else {
+        dev_warn(&pdev->dev, "No memory resource found; SDIO/USB transport mode\n");
     }
 
-    dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-    if (!dev->base) {
-        dev_err(&pdev->dev, "Failed to map register memory\n");
-        return -ENOMEM;
+    if (res) {
+        dev->config.reg_base = dev->base;
+        dev->config.reg_phys = res->start;
     }
-
-    dev->config.reg_base = dev->base;
-    dev->config.reg_phys = res->start;
 
     /* Get interrupt resource */
     res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-    if (!res) {
-        dev_err(&pdev->dev, "No interrupt resource found\n");
-        return -ENODEV;
+    if (res) {
+        dev->irq = res->start;
+        dev->config.irq = dev->irq;
+    } else {
+        dev->irq = 0;
+        dev->config.irq = 0;
+        dev_warn(&pdev->dev, "No interrupt resource found; transport IRQ will be used\n");
     }
-
-    dev->irq = res->start;
-    dev->config.irq = dev->irq;
     dev->config.type = AML_BT_PLATFORM_W2;
 
     /* Initialize clock */
@@ -302,15 +303,17 @@ static int aml_bt_w2_probe(struct platform_device *pdev)
     if (ret)
         return ret;
 
-    /* Initialize power management */
-    ret = aml_bt_w2_init_power(dev);
-    if (ret)
-        goto err_clock;
+    if (dev->base) {
+        ret = aml_bt_w2_init_power(dev);
+        if (ret)
+            goto err_clock;
+    }
 
-    /* Initialize interrupt handling */
-    ret = aml_bt_w2_init_interrupt(dev);
-    if (ret)
-        goto err_clock;
+    if (dev->base && dev->irq) {
+        ret = aml_bt_w2_init_interrupt(dev);
+        if (ret)
+            goto err_clock;
+    }
 
     dev_info(&pdev->dev, "W2 platform probe successful\n");
     return 0;
@@ -402,6 +405,7 @@ static int aml_bt_w2_resume(struct platform_device *pdev)
 static const struct of_device_id aml_bt_w2_match[] = {
     { .compatible = "amlogic,meson-bt-w2", },
     { .compatible = "amlogic,aml-t962", },
+    { .compatible = "amlogic, aml-bt", },
     {},
 };
 MODULE_DEVICE_TABLE(of, aml_bt_w2_match);

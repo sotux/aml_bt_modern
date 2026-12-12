@@ -152,6 +152,14 @@ int aml_bt_open(struct hci_dev *hdev)
 
     spin_unlock_irq(&dev->lock);
 
+    if (dev->open) {
+        ret = dev->open(dev);
+        if (ret) {
+            clear_bit(AML_BT_FLAG_RUNNING, &dev->flags);
+            return ret;
+        }
+    }
+
     /* Reset device at startup */
     ret = aml_bt_dev_reset(dev);
     if (ret) {
@@ -178,6 +186,9 @@ int aml_bt_close(struct hci_dev *hdev)
     aml_bt_dbg(dev, "Closing HCI device\n");
 
     clear_bit(AML_BT_FLAG_RUNNING, &dev->flags);
+
+    if (dev->close)
+        dev->close(dev);
 
     /* Flush any pending work */
     flush_workqueue(dev->workqueue);

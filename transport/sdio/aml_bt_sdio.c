@@ -21,9 +21,14 @@
 #include "../core/aml_bt.h"
 
 /* SDIO device IDs */
-#define SDIO_VENDOR_ID_AML      0x022d
-#define SDIO_PRODUCT_ID_W2      0x0001
-#define SDIO_PRODUCT_ID_W2L     0x0002
+#define SDIO_VENDOR_ID_AML      0x8888
+#define SDIO_PRODUCT_ID_AML     0x8888
+#define SDIO_VENDOR_ID_AML_EFUSE ('a' | ('m' << 8))
+#define SDIO_PRODUCT_ID_AML_EFUSE 0x9007
+#define SDIO_VENDOR_ID_AML_W2S 0x1B8E
+#define SDIO_PRODUCT_ID_W2S_A 0x0600
+#define SDIO_PRODUCT_ID_W2S_B 0x0640
+#define SDIO_PRODUCT_ID_W2S_C 0x0680
 
 /* SDIO function number */
 #define AML_BT_SDIO_FUNC        0
@@ -94,8 +99,11 @@ enum {
 };
 
 static const struct sdio_device_id aml_bt_sdio_table[] = {
-    { SDIO_DEVICE(SDIO_VENDOR_ID_AML, SDIO_PRODUCT_ID_W2) },
-    { SDIO_DEVICE(SDIO_VENDOR_ID_AML, SDIO_PRODUCT_ID_W2L) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML, SDIO_PRODUCT_ID_AML) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_EFUSE, SDIO_PRODUCT_ID_AML_EFUSE) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2S, SDIO_PRODUCT_ID_W2S_A) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2S, SDIO_PRODUCT_ID_W2S_B) },
+    { SDIO_DEVICE(SDIO_VENDOR_ID_AML_W2S, SDIO_PRODUCT_ID_W2S_C) },
     { }  /* Terminating entry */
 };
 
@@ -286,8 +294,7 @@ static void aml_bt_sdio_rx_work(struct work_struct *work)
     /* Throttle if too many active RX operations */
     if (atomic_read(&sdio_data->active_rx_urbs) >= 4) {
         sdio_data->flow_control_events++;
-        queue_delayed_work(system_wq, &dev->rx_work, 
-                          msecs_to_jiffies(10));
+        queue_work(system_wq, &dev->rx_work);
         return;
     }
 
@@ -501,17 +508,18 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
         sdio_release_host(sdio_data->func);
         return ret;
     }
-
-    /* Enable interrupts */
-    ret = aml_bt_sdio_write_reg(dev, SDIO_INT_ENABLE_REG, 0x01);
+    ret = sdio_set_block_size(sdio_data->func, 512);
+    sdio_release_host(sdio_data->func);
     if (ret) {
-        aml_bt_err(dev, "Failed to enable interrupts: %d\n", ret);
+        aml_bt_err(dev, "Failed to set SDIO block size: %d\n", ret);
+        sdio_claim_host(sdio_data->func);
         sdio_disable_func(sdio_data->func);
         sdio_release_host(sdio_data->func);
         return ret;
     }
 
-    /* Register interrupt handler */
+    /* Register interrupt handler without touching unknown chip registers */
+    sdio_claim_host(sdio_data->func);
     ret = sdio_claim_irq(sdio_data->func, aml_bt_sdio_irq_handler);
     if (ret) {
         aml_bt_err(dev, "Failed to register IRQ handler: %d\n", ret);
@@ -580,9 +588,17 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
              func->vendor, func->device);
 
     /* Allocate device structure */
-    ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2, &dev);
+    if (id && id->device == SDIO_PRODUCT_ID_W2S_C)
+        ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2L, &dev);
+    else
+        ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2, &dev);
     if (ret)
         return ret;
+
+    strlcpy(dev->fw_name,
+            dev->platform == AML_BT_W2L ?
+            "aml/w2l_bt_15p4_fw_uart.bin" : "aml/w2_bt_fw_uart.bin",
+            sizeof(dev->fw_name));
 
     /* Allocate SDIO-specific data */
     sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data), GFP_KERNEL);
