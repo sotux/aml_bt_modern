@@ -14,7 +14,12 @@
 #include <linux/device.h>
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/sdio_func.h>
+#include <linux/mmc/card.h>
+#include <linux/firmware.h>
+#include <linux/delay.h>
+#include <linux/workqueue.h>
 #include <linux/spinlock.h>
+#include <linux/crc32.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -66,9 +71,45 @@
 #define SDIO_PKT_TYPE_SCO       0x03
 #define SDIO_PKT_TYPE_EVT       0x04
 
+#define AML_BT_REG_DEV_RESET        0xf03058
+#define AML_BT_REG_RAM_PD           0xf03050
+#define AML_BT_REG_PMU_POWER_CFG    0xf03040
+
+#define AML_BT_W1_ICCM_ROM_SIZE     (256 * 1024)
+#define AML_BT_W1_DCCM_SIZE         (64 * 1024)
+#define AML_BT_W1_ICCM_BASE         0x00300000
+#define AML_BT_W1_DCCM_BASE         0x00400000
+#define AML_BT_W1_ADD_BASE          0x00a12800
+#define AML_BT_W1_EVENT_BASE        0x93b260
+#define AML_BT_W1_DATA_BASE         0x938000
+#define AML_BT_W1_CMD_BASE          0x93c260
+#define AML_BT_W2_EVENT_BASE        0x514000
+#define AML_BT_W2_DATA_BASE         0x500000
+#define AML_BT_W2_CMD_BASE          0x518000
+
 /* Device private data for SDIO */
 struct aml_bt_sdio_data {
     struct sdio_func *func;
+    struct sdio_func *bt_func;
+    struct sdio_func *map_func;
+    struct mutex sdio_lock;
+    struct delayed_work poll_work;
+    bool firmware_started;
+    u32 bt_base_reg;
+    u32 misc_ctrl_reg;
+    u32 bt_misc_disable_bit;
+    u32 rx_event_base;
+    u32 rx_data_base;
+    u32 rx_type_size;
+    u32 rx_event_size;
+    u32 rx_data_size;
+    u32 rx_type_r;
+    u32 rx_event_r;
+    u32 rx_data_r;
+    u32 cmd_fifo_base;
+    u32 cmd_fifo_size;
+    u32 cmd_fifo_r;
+    u32 cmd_fifo_w;
     
     /* RX buffer and state */
     u8 *rx_buffer;
@@ -124,6 +165,297 @@ static const struct sdio_device_id aml_bt_sdio_table[] = {
 };
 
 MODULE_DEVICE_TABLE(sdio, aml_bt_sdio_table);
+
+static struct sdio_func *aml_bt_sdio_find_func(struct aml_bt_sdio_data *data,
+                                               unsigned int num)
+{
+    struct mmc_card *card = data->func->card;
+    int i;
+
+    for (i = 0; i < card->sdio_funcs; i++) {
+        if (card->sdio_func[i]->num == num)
+            return card->sdio_func[i];
+    }
+    return NULL;
+}
+
+static int aml_bt_sdio_read_func(struct aml_bt_sdio_data *data,
+                                 struct sdio_func *func,
+                                 u32 addr, u8 *buf, u32 len)
+{
+    int ret;
+
+    sdio_claim_host(func);
+    ret = sdio_memcpy_fromio(func, buf, addr & 0x1ffff, len);
+    sdio_release_host(func);
+    return ret;
+}
+
+static int aml_bt_sdio_write_func(struct aml_bt_sdio_data *data,
+                                  struct sdio_func *func,
+                                  u32 addr, const u8 *buf, u32 len)
+{
+    int ret;
+
+    sdio_claim_host(func);
+    ret = sdio_memcpy_toio(func, buf, addr & 0x1ffff, len);
+    sdio_release_host(func);
+    return ret;
+}
+
+static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
+{
+    struct sdio_func *map = data->map_func;
+    u32 misc;
+    int ret = 0;
+
+    if (!map)
+        return -ENODEV;
+
+    sdio_claim_host(map);
+    misc = sdio_readl(map, data->misc_ctrl_reg, &ret);
+    if (ret)
+        goto out;
+    if (!(misc & BIT(data->bt_misc_disable_bit))) {
+        misc |= BIT(data->bt_misc_disable_bit);
+        sdio_writel(map, misc, data->misc_ctrl_reg, &ret);
+        if (ret)
+            goto out;
+    }
+out:
+    sdio_release_host(map);
+    return ret;
+}
+
+static int aml_bt_sdio_write_map_word(struct aml_bt_sdio_data *data,
+                                      u32 address, u32 value)
+{
+    int ret = 0;
+
+    if (!data->map_func)
+        return -ENODEV;
+    sdio_claim_host(data->map_func);
+    sdio_writel(data->map_func, value, address, &ret);
+    sdio_release_host(data->map_func);
+    return ret;
+}
+
+static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
+                                     u32 address, const u8 *buf, u32 len)
+{
+    struct sdio_func *map = data->map_func;
+    struct sdio_func *bt = data->bt_func;
+    u32 base = address & 0xfffe0000;
+    u32 offset = address & 0x1ffff;
+    int ret = 0;
+
+    if (!map || !bt)
+        return -ENODEV;
+
+    sdio_claim_host(map);
+    sdio_writel(map, base, data->bt_base_reg, &ret);
+    sdio_release_host(map);
+    if (ret)
+        return ret;
+
+    return aml_bt_sdio_write_func(data, bt, offset, buf, len);
+}
+
+static int aml_bt_sdio_map_and_read(struct aml_bt_sdio_data *data,
+                                    u32 address, u8 *buf, u32 len)
+{
+    struct sdio_func *map = data->map_func;
+    struct sdio_func *bt = data->bt_func;
+    u32 base = address & 0xfffe0000;
+    u32 offset = address & 0x1ffff;
+    int ret = 0;
+
+    if (!map || !bt)
+        return -ENODEV;
+
+    sdio_claim_host(map);
+    sdio_writel(map, base, data->bt_base_reg, &ret);
+    sdio_release_host(map);
+    if (ret)
+        return ret;
+
+    return aml_bt_sdio_read_func(data, bt, offset, buf, len);
+}
+
+static int aml_bt_sdio_read_word(struct aml_bt_sdio_data *data,
+                                 u32 address, u32 *value)
+{
+    __le32 raw;
+    int ret = aml_bt_sdio_map_and_read(data, address, (u8 *)&raw, 4);
+    if (!ret)
+        *value = le32_to_cpu(raw);
+    return ret;
+}
+
+static int aml_bt_sdio_write_word(struct aml_bt_sdio_data *data,
+                                  u32 address, u32 value)
+{
+    __le32 raw = cpu_to_le32(value);
+    return aml_bt_sdio_map_and_write(data, address, (u8 *)&raw, 4);
+}
+
+static u32 aml_bt_sdio_le32(const u8 *p)
+{
+    return p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+           ((u32)p[3] << 24);
+}
+
+static int aml_bt_sdio_download_block(struct aml_bt_sdio_data *data,
+                                      u32 target, const u8 *src, u32 len)
+{
+    u8 *check;
+    u32 off = 0;
+    int ret = 0;
+
+    check = kmalloc(4096, GFP_KERNEL);
+    if (!check)
+        return -ENOMEM;
+
+    while (off < len) {
+        u32 chunk = min_t(u32, len - off, 4096);
+        ret = aml_bt_sdio_map_and_write(data, target + off,
+                                        src + off, chunk);
+        if (ret)
+            goto out;
+        ret = aml_bt_sdio_map_and_read(data, target + off,
+                                       check, chunk);
+        if (ret)
+            goto out;
+        if (memcmp(check, src + off, chunk)) {
+            ret = -EIO;
+            goto out;
+        }
+        off += chunk;
+    }
+
+out:
+    kfree(check);
+    return ret;
+}
+
+static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
+{
+    struct aml_bt_sdio_data *data = dev->priv;
+    const struct firmware *fw;
+    u32 iccm_total, dccm_size, rom_size;
+    u32 iccm_len, dccm_len;
+    u32 reg;
+    const u8 *iccm, *dccm, *add = NULL;
+    u32 add_size = 0;
+    int ret;
+
+    if (!dev->fw_name[0])
+        return 0;
+    ret = request_firmware(&fw, dev->fw_name, dev->dev);
+    if (ret)
+        return ret;
+
+    if (fw->size < 8) {
+        ret = -EINVAL;
+        goto out;
+    }
+
+    ret = aml_bt_sdio_setup_map(data);
+    if (ret)
+        goto out;
+
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
+                                 (7 << 16) | 7);
+    if (ret)
+        goto out;
+    msleep(1);
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
+                                 (4 << 16) | 4);
+    if (ret)
+        goto out;
+    msleep(1);
+
+    iccm_total = aml_bt_sdio_le32(fw->data);
+    dccm_size = aml_bt_sdio_le32(fw->data + 4);
+
+    if (dev->platform == AML_BT_W2L)
+        rom_size = 384 * 1024;
+    else
+        rom_size = AML_BT_W1_ICCM_ROM_SIZE;
+
+    if ((dev->platform == AML_BT_W1U ||
+         dev->platform == AML_BT_W1) &&
+        fw->size >= 12) {
+        add_size = aml_bt_sdio_le32(fw->data + 4);
+        dccm_size = aml_bt_sdio_le32(fw->data + 8);
+    }
+
+    if (add_size) {
+        if (fw->size < iccm_total + add_size + 0x10000 + 12) {
+            ret = -EINVAL;
+            goto out;
+        }
+        iccm = fw->data + rom_size + 12;
+        add = fw->data + iccm_total + 12;
+        dccm = fw->data + iccm_total + add_size + 12;
+
+        ret = aml_bt_sdio_write_map_word(
+            data, 0x8150, AML_BT_W1_ADD_BASE & 0xfffe0000);
+        if (ret)
+            goto out;
+        ret = aml_bt_sdio_download_block(data,
+                                         AML_BT_W1_ADD_BASE,
+                                         add, add_size);
+        if (ret)
+            goto out;
+        iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
+        dccm_len = AML_BT_W1_DCCM_SIZE;
+    } else {
+        if (fw->size < rom_size + 8) {
+            ret = -EINVAL;
+            goto out;
+        }
+        iccm = fw->data + rom_size + 8;
+        dccm = fw->data + iccm_total + 8;
+        iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
+        dccm_len = dccm_size;
+        if (fw->size < rom_size + 8 + iccm_len + dccm_len) {
+            ret = -EINVAL;
+            goto out;
+        }
+    }
+
+    ret = aml_bt_sdio_download_block(data,
+                                     AML_BT_W1_ICCM_BASE + rom_size,
+                                     iccm, iccm_len);
+    if (ret)
+        goto out;
+    ret = aml_bt_sdio_download_block(data,
+                                     AML_BT_W1_DCCM_BASE,
+                                     dccm, dccm_len);
+    if (ret)
+        goto out;
+
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_RAM_PD, 0);
+    if (ret)
+        goto out;
+    ret = aml_bt_sdio_read_word(data, AML_BT_REG_PMU_POWER_CFG, &reg);
+    if (ret)
+        goto out;
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_PMU_POWER_CFG, reg);
+    if (ret)
+        goto out;
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET, 0);
+    if (ret)
+        goto out;
+    msleep(50);
+    data->firmware_started = true;
+    aml_bt_info(dev, "Amlogic SDIO firmware downloaded and started\n");
+
+out:
+    release_firmware(fw);
+    return ret;
+}
 
 /**
  * aml_bt_sdio_read_reg - Read SDIO register
@@ -406,45 +738,70 @@ static void aml_bt_sdio_tx_work(struct work_struct *work)
     struct aml_bt_dev *dev = container_of(work, struct aml_bt_dev, tx_work);
     struct aml_bt_sdio_data *sdio_data = dev->priv;
     struct sk_buff *skb;
-    int ret;
-    int tx_count = 0;
+    u32 i, slot = 8, status, handle, aligned;
+    u32 tx_base, info_base;
+    u8 *buf;
 
     if (!sdio_data || !test_bit(AML_BT_FLAG_RUNNING, &dev->flags))
         return;
+    tx_base = dev->platform == AML_BT_W1 ||
+              dev->platform == AML_BT_W1U ? 0x939020 : 0x508000;
+    info_base = dev->platform == AML_BT_W1 ||
+                dev->platform == AML_BT_W1U ? 0x93b078 : 0x510018;
 
-    /* Process queued packets with flow control */
-    while (atomic_read(&sdio_data->active_tx_urbs) < 4 && tx_count < 10) {
+    while (!skb_queue_empty(&sdio_data->tx_queue)) {
         skb = skb_dequeue(&sdio_data->tx_queue);
         if (!skb)
             break;
 
-        aml_bt_dbg(dev, "TX: len=%d (active_tx=%d)\n", skb->len,
-                  atomic_read(&sdio_data->active_tx_urbs));
-
-        /* Validate packet length */
-        if (skb->len > 2048) {
-            aml_bt_err(dev, "Packet too large: %d\n", skb->len);
+        aligned = (skb->len + 3) & ~3U;
+        if (aligned > 1032) {
             kfree_skb(skb);
             sdio_data->tx_errors++;
             continue;
         }
-
-        atomic_inc(&sdio_data->active_tx_urbs);
-
-        /* Copy packet to TX buffer */
-        memcpy(sdio_data->tx_buffer, skb->data, skb->len);
-
-        /* Write to TX FIFO */
-        ret = aml_bt_sdio_write_fifo(dev, sdio_data->tx_buffer, skb->len);
-        if (ret != skb->len) {
-            aml_bt_err(dev, "Failed to write to TX FIFO: got %d bytes\n", ret);
-            sdio_data->tx_errors++;
-            sdio_data->error_count++;
-        } else {
-            tx_count++;
+        handle = skb->len >= 2 ? get_unaligned_le16(skb->data) & 0xfff : 0;
+        buf = kmemdup(skb->data, skb->len, GFP_ATOMIC);
+        if (!buf) {
+            skb_queue_head(&sdio_data->tx_queue, skb);
+            break;
         }
+        if (aligned > skb->len)
+            memset(buf + skb->len, 0, aligned - skb->len);
 
-        atomic_dec(&sdio_data->active_tx_urbs);
+        for (i = 0; i < 8; i++) {
+            if (aml_bt_sdio_read_word(sdio_data,
+                                      info_base + i * 16 + 8,
+                                      &status))
+                status = 1;
+            if (status == 0) {
+                slot = i;
+                break;
+            }
+            if (status == 2)
+                aml_bt_sdio_write_word(sdio_data,
+                                       info_base + i * 16 + 8, 0);
+        }
+        if (slot == 8) {
+            kfree(buf);
+            skb_queue_head(&sdio_data->tx_queue, skb);
+            queue_delayed_work(system_wq, &sdio_data->recovery_work,
+                               msecs_to_jiffies(20));
+            break;
+        }
+        aml_bt_sdio_map_and_write(sdio_data,
+                                  tx_base + slot * 1032,
+                                  buf, aligned);
+        aml_bt_sdio_write_word(sdio_data,
+                               info_base + slot * 16,
+                               0xffffffff);
+        aml_bt_sdio_write_word(sdio_data,
+                               info_base + slot * 16 + 4,
+                               handle);
+        aml_bt_sdio_write_word(sdio_data,
+                               info_base + slot * 16 + 8,
+                               1);
+        kfree(buf);
         kfree_skb(skb);
     }
 
@@ -463,25 +820,98 @@ static void aml_bt_sdio_tx_work(struct work_struct *work)
 static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
 {
     struct aml_bt_sdio_data *sdio_data = dev->priv;
+    u32 r, w, aligned, off, first;
+    u8 *buf;
+    u32 used, free;
 
     if (!dev || !sdio_data || !test_bit(AML_BT_FLAG_RUNNING, &dev->flags)) {
         kfree_skb(skb);
         return -ENODEV;
     }
 
-    /* Apply basic flow control - limit queue depth */
-    if (skb_queue_len(&sdio_data->tx_queue) > 32) {
-        aml_bt_warn(dev, "TX queue full, dropping packet\n");
-        sdio_data->flow_control_events++;
+    if (bt_cb(skb)->pkt_type != HCI_COMMAND_PKT &&
+        bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT &&
+        bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) {
         kfree_skb(skb);
-        return -EBUSY;
+        return -EINVAL;
     }
 
-    /* Queue packet for TX work */
+    if (bt_cb(skb)->pkt_type == HCI_COMMAND_PKT) {
+        aligned = (skb->len + 3) & ~3U;
+        buf = kmalloc(aligned, GFP_KERNEL);
+        if (!buf) {
+            kfree_skb(skb);
+            return -ENOMEM;
+        }
+        memcpy(buf, skb->data, skb->len);
+        if (aligned > skb->len)
+            memset(buf + skb->len, 0, aligned - skb->len);
+
+        if (aml_bt_sdio_read_word(sdio_data,
+                                  dev->platform == AML_BT_W1 ||
+                                  dev->platform == AML_BT_W1U ?
+                                  0x93b060 : 0x510000, &r) ||
+            aml_bt_sdio_read_word(sdio_data,
+                                  dev->platform == AML_BT_W1 ||
+                                  dev->platform == AML_BT_W1U ?
+                                  0x93b064 : 0x510004, &w)) {
+            kfree(buf);
+            kfree_skb(skb);
+            return -EIO;
+        }
+        if (w >= r)
+            used = w - r;
+        else
+            used = sdio_data->cmd_fifo_size - r + w;
+        free = sdio_data->cmd_fifo_size - used - 1;
+        if (aligned > free) {
+            kfree(buf);
+            skb_queue_head(&sdio_data->tx_queue, skb);
+            queue_work(system_wq, &dev->tx_work);
+            return -EBUSY;
+        }
+        off = w - sdio_data->cmd_fifo_base;
+        first = min_t(u32, aligned, sdio_data->cmd_fifo_size - off);
+        if (aml_bt_sdio_map_and_write(sdio_data, w, buf, first) ||
+            (first < aligned &&
+             aml_bt_sdio_map_and_write(sdio_data,
+                                       sdio_data->cmd_fifo_base,
+                                       buf + first, aligned - first))) {
+            kfree(buf);
+            kfree_skb(skb);
+            return -EIO;
+        }
+        w = sdio_data->cmd_fifo_base +
+            ((w - sdio_data->cmd_fifo_base + aligned) %
+             sdio_data->cmd_fifo_size);
+        if (dev->platform == AML_BT_W1 ||
+            dev->platform == AML_BT_W1U)
+            r = 0x93b064;
+        else
+            r = 0x510004;
+        aml_bt_sdio_write_word(sdio_data, r, w);
+        kfree(buf);
+        kfree_skb(skb);
+        return 0;
+    }
+
+    aligned = (skb->len + 3) & ~3U;
+    if (aligned > 1032) {
+        kfree_skb(skb);
+        return -EMSGSIZE;
+    }
+    buf = kmemdup(skb->data, skb->len, GFP_KERNEL);
+    if (!buf) {
+        kfree_skb(skb);
+        return -ENOMEM;
+    }
+    if (aligned > skb->len)
+        memset(buf + skb->len, 0, aligned - skb->len);
+
     skb_queue_tail(&sdio_data->tx_queue, skb);
     set_bit(AML_BT_FLAG_TX_FLOW, &dev->flags);
     queue_work(system_wq, &dev->tx_work);
-
+    kfree(buf);
     return 0;
 }
 
@@ -489,6 +919,199 @@ static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
  * aml_bt_sdio_open - Open SDIO transport
  * @dev: AML BT device
  */
+static u32 aml_bt_sdio_ring_diff(u32 r, u32 w, u32 size)
+{
+    if (w >= r)
+        return w - r;
+    return size - r + w;
+}
+
+static u32 aml_bt_sdio_ring_next(u32 r, u32 consumed, u32 base, u32 size)
+{
+    u64 next = (u64)(r - base) + consumed;
+    next %= size;
+    return base + (u32)next;
+}
+
+static void aml_bt_sdio_deliver_event(struct aml_bt_dev *dev,
+                                      const u8 *packet, u32 len)
+{
+    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
+    if (!skb)
+        return;
+    skb_put_data(skb, packet, len);
+    hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
+    hci_recv_frame(dev->hdev, skb);
+}
+
+static void aml_bt_sdio_deliver_acl(struct aml_bt_dev *dev,
+                                    const u8 *packet, u32 len)
+{
+    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
+    if (!skb)
+        return;
+    skb_put_data(skb, packet, len);
+    hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
+    hci_recv_frame(dev->hdev, skb);
+}
+
+static void aml_bt_sdio_poll_work(struct work_struct *work)
+{
+    struct aml_bt_sdio_data *data =
+        container_of(work, struct aml_bt_sdio_data, poll_work.work);
+    struct aml_bt_dev *dev = sdio_get_drvdata(data->func);
+    u8 meta[2364];
+    u8 type_ring[256];
+    u8 event_ring[2048];
+    u8 data_ring[4128];
+    u32 type_w, event_w, data_w;
+    u32 type_diff, event_diff, data_diff;
+    u32 i, type_count, type_off;
+    int ret;
+
+    if (!dev || !data->firmware_started)
+        goto resched;
+
+    ret = aml_bt_sdio_map_and_read(data, data->rx_event_base,
+                                   meta, 2364);
+    if (ret)
+        goto resched;
+
+    type_w = get_unaligned_le32(meta + 32);
+    event_w = get_unaligned_le32(meta + 36);
+    data_w = get_unaligned_le32(meta + 16);
+
+    type_diff = aml_bt_sdio_ring_diff(data->rx_type_r,
+                                      type_w,
+                                      data->rx_type_size);
+    type_count = type_diff & ~3U;
+    if (!type_count)
+        goto update;
+
+    ret = aml_bt_sdio_map_and_read(data,
+                                   data->rx_event_base + 0x3c,
+                                   type_ring, data->rx_type_size);
+    if (ret)
+        goto resched;
+    type_off = (data->rx_type_r -
+                (data->rx_event_base + 0x3c) +
+                data->rx_type_size) %
+               data->rx_type_size;
+
+    event_diff = aml_bt_sdio_ring_diff(data->rx_event_r,
+                                       event_w,
+                                       data->rx_event_size);
+    data_diff = aml_bt_sdio_ring_diff(data->rx_data_r,
+                                      data_w,
+                                      data->rx_data_size);
+
+    if (event_diff)
+        aml_bt_sdio_map_and_read(data,
+                                 data->rx_event_base + 0x13c,
+                                 event_ring, data->rx_event_size);
+    if (data_diff)
+        aml_bt_sdio_map_and_read(data,
+                                 data->rx_data_base,
+                                 data_ring, data->rx_data_size);
+
+    for (i = 0; i < type_count; i += 4) {
+        u8 type = type_ring[(type_off + i) %
+                            data->rx_type_size];
+        if (type == HCI_EVENT_PKT) {
+            u32 evt_off = (data->rx_event_r -
+                           (data->rx_event_base + 0x13c) +
+                           data->rx_event_size) %
+                          data->rx_event_size;
+            u8 code = event_ring[(evt_off + 1) %
+                                      data->rx_event_size];
+            u8 param_len = event_ring[(evt_off + 2) %
+                                      data->rx_event_size];
+            u32 consumed = (3 + param_len + 3) & ~3U;
+            u8 *pkt;
+            u32 j;
+            if (consumed > event_diff)
+                break;
+            pkt = kmalloc(2 + param_len, GFP_ATOMIC);
+            if (pkt) {
+                pkt[0] = code;
+                pkt[1] = param_len;
+                for (j = 0; j < param_len; j++)
+                    pkt[2 + j] =
+                        event_ring[(evt_off + 3 + j) %
+                                   data->rx_event_size];
+                aml_bt_sdio_deliver_event(dev, pkt, 2 + param_len);
+                kfree(pkt);
+            }
+            data->rx_event_r =
+                aml_bt_sdio_ring_next(data->rx_event_r,
+                                      consumed,
+                                      data->rx_event_base + 0x13c,
+                                      data->rx_event_size);
+            event_diff -= consumed;
+        } else if (type == HCI_ACLDATA_PKT) {
+            u32 data_off = (data->rx_data_r -
+                            data->rx_data_base +
+                            data->rx_data_size) %
+                           data->rx_data_size;
+            u16 dlen = ((u16)data_ring[(data_off + 6) %
+                                       data->rx_data_size]) |
+                       ((u16)data_ring[(data_off + 7) %
+                                       data->rx_data_size] << 8);
+            u32 consumed = ((8 + dlen + 3) & ~3U);
+            u8 *pkt;
+            u32 j;
+            u16 handle;
+            handle = ((u16)data_ring[(data_off + 4) %
+                                     data->rx_data_size]) |
+                     ((u16)data_ring[(data_off + 5) %
+                                     data->rx_data_size] << 8);
+            if (consumed > data_diff)
+                break;
+            pkt = kmalloc(4 + dlen, GFP_ATOMIC);
+            if (pkt) {
+                put_unaligned_le16(handle, pkt);
+                put_unaligned_le16(dlen, pkt + 2);
+                for (j = 0; j < dlen; j++)
+                    pkt[4 + j] =
+                        data_ring[(data_off + 8 + j) %
+                                  data->rx_data_size];
+                aml_bt_sdio_deliver_acl(dev, pkt, 4 + dlen);
+                kfree(pkt);
+            }
+            data->rx_data_r =
+                aml_bt_sdio_ring_next(data->rx_data_r,
+                                      consumed,
+                                      data->rx_data_base,
+                                      data->rx_data_size);
+            data_diff -= consumed;
+        }
+    }
+
+    data->rx_type_r =
+        aml_bt_sdio_ring_next(data->rx_type_r,
+                              type_count,
+                              data->rx_event_base + 0x3c,
+                              data->rx_type_size);
+
+update:
+    {
+        __le32 pointer = cpu_to_le32(data->rx_type_r);
+        aml_bt_sdio_map_and_write(data, data->rx_event_base,
+                                  (u8 *)&pointer, 4);
+        pointer = cpu_to_le32(data->rx_event_r);
+        aml_bt_sdio_map_and_write(data, data->rx_event_base + 4,
+                                  (u8 *)&pointer, 4);
+        pointer = cpu_to_le32(data->rx_data_r);
+        aml_bt_sdio_map_and_write(data, data->rx_event_base + 12,
+                                  (u8 *)&pointer, 4);
+    }
+
+resched:
+    if (data->firmware_started)
+        queue_delayed_work(system_wq, &data->poll_work,
+                           msecs_to_jiffies(20));
+}
+
 static int aml_bt_sdio_open(struct aml_bt_dev *dev)
 {
     struct aml_bt_sdio_data *sdio_data = dev->priv;
@@ -515,6 +1138,7 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     atomic_set(&sdio_data->active_tx_urbs, 0);
     sdio_data->error_count = 0;
     sdio_data->irq_count = 0;
+    mutex_init(&sdio_data->sdio_lock);
 
     /* Enable SDIO function */
     sdio_claim_host(sdio_data->func);
@@ -546,7 +1170,20 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
 
     sdio_release_host(sdio_data->func);
 
-    aml_bt_info(dev, "SDIO transport opened with flow control enabled\n");
+    ret = aml_bt_sdio_load_firmware(dev);
+    if (ret)
+        return ret;
+
+    sdio_data->rx_type_r = sdio_data->rx_event_base;
+    sdio_data->rx_event_r = sdio_data->rx_event_base + 0x13c;
+    sdio_data->rx_data_r = sdio_data->rx_data_base;
+    INIT_DELAYED_WORK(&sdio_data->poll_work,
+                      aml_bt_sdio_poll_work);
+    sdio_data->firmware_started = true;
+    queue_delayed_work(system_wq, &sdio_data->poll_work,
+                       msecs_to_jiffies(20));
+
+    aml_bt_info(dev, "SDIO transport opened with firmware and HCI ring support\n");
 
     return 0;
 }
@@ -565,7 +1202,8 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
 
     aml_bt_info(dev, "Closing SDIO transport\n");
 
-    /* Cancel pending work */
+    sdio_data->firmware_started = false;
+    cancel_delayed_work_sync(&sdio_data->poll_work);
     cancel_delayed_work_sync(&sdio_data->recovery_work);
 
     /* Flush TX queue */
@@ -645,6 +1283,33 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     }
 
     sdio_data->func = func;
+    sdio_data->map_func = aml_bt_sdio_find_func(sdio_data, 1);
+    if (dev->platform == AML_BT_W1 ||
+        dev->platform == AML_BT_W1U) {
+        sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 5);
+        sdio_data->bt_base_reg = 0x8150;
+        sdio_data->misc_ctrl_reg = 0xa05080;
+        sdio_data->bt_misc_disable_bit = 23;
+        sdio_data->rx_event_base = 0x93b260;
+        sdio_data->rx_data_base = 0x938000;
+        sdio_data->rx_type_size = 256;
+        sdio_data->rx_event_size = 2048;
+        sdio_data->rx_data_size = 1032 * 4;
+        sdio_data->cmd_fifo_base = 0x93c260;
+        sdio_data->cmd_fifo_size = 2048;
+    } else {
+        sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 7);
+        sdio_data->bt_base_reg = 0x8170;
+        sdio_data->misc_ctrl_reg = 0xa05080;
+        sdio_data->bt_misc_disable_bit = 25;
+        sdio_data->rx_event_base = 0x514000;
+        sdio_data->rx_data_base = 0x500000;
+        sdio_data->rx_type_size = 256;
+        sdio_data->rx_event_size = 2048;
+        sdio_data->rx_data_size = 4128;
+        sdio_data->cmd_fifo_base = 0x518000;
+        sdio_data->cmd_fifo_size = 4096;
+    }
     dev->priv = sdio_data;
     dev->transport = AML_BT_SDIO;
     dev->open = aml_bt_sdio_open;
@@ -688,11 +1353,20 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
 static void aml_bt_sdio_remove(struct sdio_func *func)
 {
     struct aml_bt_dev *dev = sdio_get_drvdata(func);
+    struct aml_bt_sdio_data *data;
 
     if (!dev)
         return;
 
     aml_bt_info(dev, "SDIO device removed\n");
+    data = dev->priv;
+    if (data) {
+        data->firmware_started = false;
+        cancel_delayed_work_sync(&data->poll_work);
+        cancel_delayed_work_sync(&data->recovery_work);
+        cancel_work_sync(&dev->rx_work);
+        cancel_work_sync(&dev->tx_work);
+    }
 
     /* Unregister from HCI core */
     aml_bt_unregister_device(dev);
