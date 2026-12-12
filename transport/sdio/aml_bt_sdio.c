@@ -590,15 +590,25 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     /* Allocate device structure */
     if (id && id->device == SDIO_PRODUCT_ID_W2S_C)
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2L, &dev);
-    else
+    else if (id && id->vendor == SDIO_VENDOR_ID_AML_W2S)
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2, &dev);
+    else
+        ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1, &dev);
     if (ret)
         return ret;
 
-    strlcpy(dev->fw_name,
-            dev->platform == AML_BT_W2L ?
-            "aml/w2l_bt_15p4_fw_uart.bin" : "aml/w2_bt_fw_uart.bin",
-            sizeof(dev->fw_name));
+    if (dev->platform == AML_BT_W2L)
+        strlcpy(dev->fw_name, "aml/w2l_bt_15p4_fw_uart.bin",
+                sizeof(dev->fw_name));
+    else if (dev->platform == AML_BT_W2)
+        strlcpy(dev->fw_name, "aml/w2_bt_fw_uart.bin",
+                sizeof(dev->fw_name));
+    else if (id && id->vendor == SDIO_VENDOR_ID_AML_EFUSE)
+        strlcpy(dev->fw_name, "aml/w1u_bt_fw_uart.bin",
+                sizeof(dev->fw_name));
+    else
+        strlcpy(dev->fw_name, "aml/w1_bt_fw_uart.bin",
+                sizeof(dev->fw_name));
 
     /* Allocate SDIO-specific data */
     sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data), GFP_KERNEL);

@@ -405,7 +405,6 @@ static int aml_bt_w2_resume(struct platform_device *pdev)
 static const struct of_device_id aml_bt_w2_match[] = {
     { .compatible = "amlogic,meson-bt-w2", },
     { .compatible = "amlogic,aml-t962", },
-    { .compatible = "amlogic, aml-bt", },
     {},
 };
 MODULE_DEVICE_TABLE(of, aml_bt_w2_match);

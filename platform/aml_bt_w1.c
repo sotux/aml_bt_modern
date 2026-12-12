@@ -300,43 +300,46 @@ static int aml_bt_w1_probe(struct platform_device *pdev)
 
     /* Get register resources */
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-    if (!res) {
-        dev_err(&pdev->dev, "No memory resource found\n");
-        return -ENODEV;
+    if (res) {
+        dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+        if (!dev->base)
+            dev_warn(&pdev->dev, "Failed to map register memory; continuing\n");
+    } else {
+        dev_warn(&pdev->dev, "No memory resource found; SDIO/USB transport mode\n");
+        dev->base = NULL;
     }
 
-    dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-    if (!dev->base) {
-        dev_err(&pdev->dev, "Failed to map register memory\n");
-        return -ENOMEM;
+    if (res) {
+        dev->config.reg_base = dev->base;
+        dev->config.reg_phys = res->start;
     }
-
-    dev->config.reg_base = dev->base;
-    dev->config.reg_phys = res->start;
 
     /* Get interrupt resource */
     res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-    if (!res) {
-        dev_err(&pdev->dev, "No interrupt resource found\n");
-        return -ENODEV;
+    if (res) {
+        dev->irq = res->start;
+        dev->config.irq = dev->irq;
+    } else {
+        dev->irq = 0;
+        dev->config.irq = 0;
+        dev_warn(&pdev->dev, "No interrupt resource found; transport IRQ will be used\n");
     }
-
-    dev->irq = res->start;
-    dev->config.irq = dev->irq;
     dev->config.type = AML_BT_PLATFORM_W1;
 
     /* Initialize clock (with graceful fallback) */
     aml_bt_w1_init_clock(dev);
 
-    /* Initialize power management */
-    ret = aml_bt_w1_init_power(dev);
-    if (ret)
-        goto err_cleanup;
+    if (dev->base) {
+        ret = aml_bt_w1_init_power(dev);
+        if (ret)
+            goto err_cleanup;
+    }
 
-    /* Initialize interrupt handling (with deferred processing) */
-    ret = aml_bt_w1_init_interrupt(dev);
-    if (ret)
-        goto err_cleanup;
+    if (dev->base && dev->irq) {
+        ret = aml_bt_w1_init_interrupt(dev);
+        if (ret)
+            goto err_cleanup;
+    }
 
     /* W1 has degraded feature set */
     dev->features = 0; /* No HW acceleration, no DMA, no cache */
@@ -372,7 +375,8 @@ static int aml_bt_w1_remove(struct platform_device *pdev)
     cancel_work_sync(&dev->irq_work);
 
     /* Disable interrupt */
-    free_irq(dev->irq, dev);
+    if (dev->irq)
+        free_irq(dev->irq, dev);
 
     /* Disable clock */
     if (dev->clk) {
@@ -407,11 +411,12 @@ static int aml_bt_w1_suspend(struct platform_device *pdev, pm_message_t state)
     cancel_work_sync(&dev->irq_work);
 
     /* Set to sleep power mode */
-    aml_bt_w1_set_bits(dev, AML_W1_REG_POWER_CTRL,
-                       AML_W1_POWER_MODE_MASK,
-                       AML_W1_POWER_MODE_SLEEP);
-
-    msleep(AML_W1_POWER_SETTLE_MS);
+    if (dev->base) {
+        aml_bt_w1_set_bits(dev, AML_W1_REG_POWER_CTRL,
+                           AML_W1_POWER_MODE_MASK,
+                           AML_W1_POWER_MODE_SLEEP);
+        msleep(AML_W1_POWER_SETTLE_MS);
+    }
 
     return 0;
 }
@@ -432,11 +437,12 @@ static int aml_bt_w1_resume(struct platform_device *pdev)
     dev_dbg(&pdev->dev, "Resuming W1 platform\n");
 
     /* Set back to active power mode */
-    aml_bt_w1_set_bits(dev, AML_W1_REG_POWER_CTRL,
-                       AML_W1_POWER_MODE_MASK,
-                       AML_W1_POWER_MODE_ACTIVE);
-
-    msleep(AML_W1_POWER_SETTLE_MS);
+    if (dev->base) {
+        aml_bt_w1_set_bits(dev, AML_W1_REG_POWER_CTRL,
+                           AML_W1_POWER_MODE_MASK,
+                           AML_W1_POWER_MODE_ACTIVE);
+        msleep(AML_W1_POWER_SETTLE_MS);
+    }
 
     return 0;
 }
@@ -444,6 +450,7 @@ static int aml_bt_w1_resume(struct platform_device *pdev)
 static const struct of_device_id aml_bt_w1_match[] = {
     { .compatible = "amlogic,meson-bt-w1", },
     { .compatible = "amlogic,aml-s905", },
+    { .compatible = "amlogic, aml-bt", },
     {},
 };
 MODULE_DEVICE_TABLE(of, aml_bt_w1_match);
