@@ -385,62 +385,25 @@ static int aml_bt_usb_load_firmware(struct aml_bt_dev *dev)
     iccm_total = aml_bt_usb_le32(fw->data);
     dccm_size = aml_bt_usb_le32(fw->data + 4);
     add_size = 0;
-    if (fw->size >= 12) {
-        u32 candidate_add = aml_bt_usb_le32(fw->data + 4);
-        u32 candidate_dccm = aml_bt_usb_le32(fw->data + 8);
-        if (candidate_dccm <= 0x100000 &&
-            candidate_dccm != 0 &&
-            iccm_total >= 256 * 1024) {
-            add_size = candidate_add;
-            dccm_size = candidate_dccm;
-        }
-    }
-
     if (dev->platform == AML_BT_W2L)
         rom_size = AML_BT_W2L_ICCM_ROM_SIZE;
     else
         rom_size = AML_BT_W2_ICCM_ROM_SIZE;
 
-    if (add_size) {
-        if (fw->size < iccm_total + add_size + dccm_size + 12) {
+    if (fw->size < rom_size + 8) {
+        ret = -EINVAL;
+        goto out;
+    }
+    iccm = fw->data + rom_size + 8;
+    dccm = fw->data + iccm_total + 8;
+    if (dev->platform == AML_BT_W1U) {
+        iccm_len = AML_BT_W1_DCCM_SIZE;
+        dccm_len = AML_BT_W1_DCCM_SIZE;
+        if (fw->size < iccm_total + dccm_len + 8) {
             ret = -EINVAL;
             goto out;
         }
-        iccm = fw->data + rom_size + 12;
-        add = fw->data + iccm_total + 12;
-        dccm = fw->data + iccm_total + add_size + 12;
-
-        if (add_size) {
-            ret = aml_bt_usb_write_word(usb_data,
-                                        AML_BT_W1_DOMAIN_REG,
-                                        AML_BT_W1_ADD_BASE & 0xfffe0000);
-            if (ret)
-                goto out;
-            ret = aml_bt_usb_write_sram(usb_data,
-                                        AML_BT_W1_ADD_BASE & 0x1ffff,
-                                        add, add_size);
-            if (ret)
-                goto out;
-        }
-        iccm_len = min_t(u32, 0x10000, iccm_total - rom_size);
-        dccm_len = min_t(u32, dccm_size, AML_BT_W1_DCCM_SIZE);
-        ret = aml_bt_usb_download_block(usb_data,
-                                        AML_BT_W1_ICCM_BASE + rom_size,
-                                        iccm, iccm_len);
-        if (ret)
-            goto out;
-        ret = aml_bt_usb_download_block(usb_data,
-                                        AML_BT_W1_DCCM_BASE,
-                                        dccm, dccm_len);
     } else {
-        if (fw->size < rom_size + 8 + dccm_size)
-            dccm_size = min_t(u32, dccm_size, fw->size - rom_size - 8);
-        if (fw->size < rom_size + 8) {
-            ret = -EINVAL;
-            goto out;
-        }
-        iccm = fw->data + rom_size + 8;
-        dccm = fw->data + iccm_total + 8;
         iccm_len = iccm_total > rom_size ?
                    iccm_total - rom_size : 0;
         dccm_len = dccm_size;
@@ -448,15 +411,15 @@ static int aml_bt_usb_load_firmware(struct aml_bt_dev *dev)
             ret = -EINVAL;
             goto out;
         }
-        ret = aml_bt_usb_download_block(usb_data,
-                                        AML_BT_W1_ICCM_BASE + rom_size,
-                                        iccm, iccm_len);
-        if (ret)
-            goto out;
-        ret = aml_bt_usb_download_block(usb_data,
-                                        AML_BT_W1_DCCM_BASE,
-                                        dccm, dccm_len);
     }
+    ret = aml_bt_usb_download_block(usb_data,
+                                    AML_BT_W1_ICCM_BASE + rom_size,
+                                    iccm, iccm_len);
+    if (ret)
+        goto out;
+    ret = aml_bt_usb_download_block(usb_data,
+                                    AML_BT_W1_DCCM_BASE,
+                                    dccm, dccm_len);
     if (ret)
         goto out;
 
@@ -490,6 +453,19 @@ static u32 aml_bt_usb_ring_next(u32 r, u32 consumed, u32 base, u32 size)
     u64 next = (u64)(r - base) + consumed;
     next %= size;
     return base + (u32)next;
+}
+
+static u32 aml_bt_usb_ring_space(u32 r, u32 w, u32 base, u32 size)
+{
+    u32 used;
+
+    if (w >= r)
+        used = w - r;
+    else
+        used = size - (r - w);
+    if (used >= size)
+        return 0;
+    return size - used - 1;
 }
 
 static void aml_bt_usb_deliver_event(struct aml_bt_dev *dev,
@@ -626,25 +602,32 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
                         usb_data->rx_data_size;
                     u16 dlen;
                     u32 record_len, consumed;
-                    if (data_off + 8 > usb_data->rx_data_size)
-                        break;
-                    dlen = get_unaligned_le16(data_ring + data_off + 6);
+                    u16 handle;
+                    u32 j;
+                    u8 *pkt;
+
+                    handle = ((u16)data_ring[(data_off + 4) %
+                                             usb_data->rx_data_size]) |
+                             ((u16)data_ring[(data_off + 5) %
+                                             usb_data->rx_data_size] << 8);
+                    dlen = ((u16)data_ring[(data_off + 6) %
+                                           usb_data->rx_data_size]) |
+                           ((u16)data_ring[(data_off + 7) %
+                                           usb_data->rx_data_size] << 8);
                     record_len = 8 + dlen;
                     consumed = (record_len + 3) & ~3U;
                     if (consumed > data_diff)
                         break;
-                    {
-                        u8 *pkt = kmalloc(4 + dlen, GFP_ATOMIC);
-                        if (pkt) {
-                            u32 j;
-                                memcpy(pkt, data_ring + data_off + 4, 4);
-                            for (j = 0; j < dlen; j++)
-                                pkt[4 + j] =
-                                    data_ring[(data_off + 8 + j) %
-                                              usb_data->rx_data_size];
-                            aml_bt_usb_deliver_acl(dev, pkt, 4 + dlen);
-                            kfree(pkt);
-                        }
+                    pkt = kmalloc(4 + dlen, GFP_ATOMIC);
+                    if (pkt) {
+                        put_unaligned_le16(handle, pkt);
+                        put_unaligned_le16(dlen, pkt + 2);
+                        for (j = 0; j < dlen; j++)
+                            pkt[4 + j] =
+                                data_ring[(data_off + 8 + j) %
+                                          usb_data->rx_data_size];
+                        aml_bt_usb_deliver_acl(dev, pkt, 4 + dlen);
+                        kfree(pkt);
                     }
                     usb_data->rx_data_r =
                         aml_bt_usb_ring_next(usb_data->rx_data_r,
@@ -883,6 +866,8 @@ static void aml_bt_usb_tx_work(struct work_struct *work)
         case HCI_COMMAND_PKT: {
             u32 r, w;
             u32 aligned = (skb->len + 3) & ~3U;
+            u32 space;
+            u32 first, off;
             u8 *buf = kzalloc(aligned, GFP_ATOMIC);
             if (!buf) {
                 kfree_skb(skb);
@@ -903,11 +888,35 @@ static void aml_bt_usb_tx_work(struct work_struct *work)
             }
             usb_data->cmd_fifo_r = r;
             usb_data->cmd_fifo_w = w;
-            aml_bt_usb_write_sram(usb_data,
-                                  usb_data->cmd_fifo_base +
-                                  (usb_data->cmd_fifo_w -
-                                   usb_data->cmd_fifo_base),
-                                  buf, aligned);
+            space = aml_bt_usb_ring_space(r, w,
+                                          usb_data->cmd_fifo_base,
+                                          usb_data->cmd_fifo_size);
+            if (aligned > space) {
+                aml_bt_err(dev, "Amlogic command FIFO full\n");
+                kfree(buf);
+                skb_queue_head(&usb_data->tx_queue, skb);
+                queue_delayed_work(system_wq, &usb_data->poll_work,
+                                   msecs_to_jiffies(20));
+                break;
+            }
+            off = w - usb_data->cmd_fifo_base;
+            first = min_t(u32, aligned,
+                          usb_data->cmd_fifo_size - off);
+            if (aml_bt_usb_write_sram(usb_data,
+                                      w, buf, first)) {
+                kfree(buf);
+                kfree_skb(skb);
+                break;
+            }
+            if (first < aligned &&
+                aml_bt_usb_write_sram(usb_data,
+                                      usb_data->cmd_fifo_base,
+                                      buf + first,
+                                      aligned - first)) {
+                kfree(buf);
+                kfree_skb(skb);
+                break;
+            }
             usb_data->cmd_fifo_w =
                 aml_bt_usb_ring_next(usb_data->cmd_fifo_w,
                                      aligned,
@@ -969,6 +978,11 @@ static void aml_bt_usb_tx_work(struct work_struct *work)
                                       1);
             } else {
                 aml_bt_err(dev, "Amlogic TX queue full\n");
+                skb_queue_head(&usb_data->tx_queue, skb);
+                queue_delayed_work(system_wq, &usb_data->poll_work,
+                                   msecs_to_jiffies(20));
+                kfree(buf);
+                break;
             }
             kfree(buf);
             kfree_skb(skb);
