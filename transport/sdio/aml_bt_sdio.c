@@ -1041,8 +1041,12 @@ static void aml_bt_sdio_poll_work(struct work_struct *work)
 
     ret = aml_bt_sdio_map_and_read(data, data->rx_event_base,
                                    meta, 2364);
-    if (ret)
+    if (ret) {
+        data->rx_errors++;
+        if (data->rx_errors > 10)
+            aml_bt_dev_reset(dev);
         goto resched;
+    }
 
     type_w = get_unaligned_le32(meta + 32);
     event_w = get_unaligned_le32(meta + 36);

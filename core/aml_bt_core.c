@@ -56,6 +56,35 @@ static int aml_bt_stats_open(struct inode *inode, struct file *file)
 	return single_open(file, aml_bt_stats_show, inode->i_private);
 }
 
+static int aml_bt_config_show(struct seq_file *s, void *unused)
+{
+	struct aml_bt_dev *dev = s->private;
+
+	seq_printf(s,
+		   "chip=%u\npower_on=%u\nrecovery=%u\nbt_sink=%u\nantenna=%u\nfirmware_mode=%u\npin_mux=%u\nbr_gain=%u\nedr_gain=%u\nfwlog=%u\nfactory=%u\nsystem=%u\nisolation=%u\n",
+		   dev->config.chip_type, dev->config.power_on,
+		   dev->config.recovery, dev->config.bt_sink,
+		   dev->config.antenna, dev->config.firmware_mode,
+		   dev->config.pin_mux, dev->config.br_digit_gain,
+		   dev->config.edr_digit_gain, dev->config.fwlog,
+		   dev->config.factory, dev->config.system,
+		   dev->config.isolation);
+	return 0;
+}
+
+static int aml_bt_config_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, aml_bt_config_show, inode->i_private);
+}
+
+static const struct file_operations aml_bt_config_fops = {
+	.owner = THIS_MODULE,
+	.open = aml_bt_config_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static const struct file_operations aml_bt_stats_fops = {
 	.owner = THIS_MODULE,
 	.open = aml_bt_stats_open,
@@ -71,6 +100,8 @@ static void aml_bt_debugfs_init(struct aml_bt_dev *dev)
 		return;
 	debugfs_create_file("stats", 0444, dev->debugfs_dir,
 			    dev, &aml_bt_stats_fops);
+	debugfs_create_file("config", 0444, dev->debugfs_dir,
+			    dev, &aml_bt_config_fops);
 	debugfs_create_u32("debug_level", 0644, dev->debugfs_dir,
 			   &dev->debug_level);
 }
@@ -458,12 +489,22 @@ EXPORT_SYMBOL(aml_bt_flush);
 static int aml_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 {
 	struct aml_bt_dev *dev = hci_get_drvdata(hdev);
+	struct sk_buff *skb;
+	struct hci_command_hdr *hdr;
 
 	if (!dev || !bdaddr)
 		return -EINVAL;
 	memcpy(dev->config.mac, bdaddr->b, 6);
 	aml_bt_info(dev, "Setting public BD address %pMR\n", bdaddr);
-	return 0;
+	skb = bt_skb_alloc(HCI_COMMAND_HDR_SIZE + 6, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	hdr = (struct hci_command_hdr *)skb_put(skb, HCI_COMMAND_HDR_SIZE);
+	hdr->opcode = cpu_to_le16(0xfc1a);
+	hdr->plen = 6;
+	memcpy(skb_put(skb, 6), bdaddr->b, 6);
+	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
+	return aml_bt_send(hdev, skb);
 }
 
 static int aml_bt_set_diag(struct hci_dev *hdev, bool enable)

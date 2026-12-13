@@ -547,8 +547,12 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
 
     ret = aml_bt_usb_read_sram(usb_data, usb_data->rx_event_base,
                                meta, usb_data->poll_len);
-    if (ret)
+    if (ret) {
+        usb_data->rx_errors++;
+        if (usb_data->rx_errors > 10)
+            aml_bt_dev_reset(dev);
         goto resched;
+    }
 
     type_w = get_unaligned_le32(meta + 32);
     event_w = get_unaligned_le32(meta + 36);
