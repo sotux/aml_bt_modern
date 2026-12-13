@@ -813,41 +813,6 @@ irqreturn_t aml_bt_irq_handler(int irq, void *data)
 }
 EXPORT_SYMBOL(aml_bt_irq_handler);
 
-/* Power management operations */
-int aml_bt_suspend(struct device *dev_)
-{
-    struct aml_bt_dev *dev = dev_get_drvdata(dev_);
-
-    if (!dev)
-        return -ENODEV;
-
-    aml_bt_dbg(dev, "Suspending\n");
-
-    if (test_bit(AML_BT_FLAG_RUNNING, &dev->flags)) {
-        hci_suspend_dev(dev->hdev);
-    }
-
-    return 0;
-}
-EXPORT_SYMBOL(aml_bt_suspend);
-
-int aml_bt_resume(struct device *dev_)
-{
-    struct aml_bt_dev *dev = dev_get_drvdata(dev_);
-
-    if (!dev)
-        return -ENODEV;
-
-    aml_bt_dbg(dev, "Resuming\n");
-
-    if (test_bit(AML_BT_FLAG_RUNNING, &dev->flags)) {
-        hci_resume_dev(dev->hdev);
-    }
-
-    return 0;
-}
-EXPORT_SYMBOL(aml_bt_resume);
-
 static int __init aml_bt_core_init(void)
 {
     pr_info("AML Bluetooth Core Driver v%s loaded\n", AML_BT_VERSION);
