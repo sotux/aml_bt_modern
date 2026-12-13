@@ -516,6 +516,18 @@ static void aml_bt_usb_deliver_sco(struct aml_bt_dev *dev,
     hci_recv_frame(dev->hdev, skb);
 }
 
+static void aml_bt_usb_deliver_15p4(struct aml_bt_dev *dev,
+                                    const u8 *packet, u32 packet_len)
+{
+    struct sk_buff *skb = bt_skb_alloc(packet_len, GFP_ATOMIC);
+
+    if (!skb)
+        return;
+    skb_put_data(skb, packet, packet_len);
+    hci_skb_pkt_type(skb) = 0x10;
+    hci_recv_frame(dev->hdev, skb);
+}
+
 static void aml_bt_usb_poll_work(struct work_struct *work)
 {
     struct aml_bt_usb_data *usb_data =
@@ -676,6 +688,34 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
         read_pointers[3] = cpu_to_le32(usb_data->rx_data_r);
         aml_bt_usb_write_sram(usb_data, usb_data->rx_event_base,
                               (u8 *)read_pointers, sizeof(read_pointers));
+    }
+
+    if (usb_data->ep == 2 && dev->platform == AML_BT_W2L) {
+        u32 r = get_unaligned_le32(meta + 8);
+        u32 w = get_unaligned_le32(meta + 28);
+        u32 diff = (w >= r) ? w - r :
+                   0x800 - r + w;
+        if (diff) {
+            u8 *ring = kzalloc(0x800, GFP_ATOMIC);
+            if (ring) {
+                if (!aml_bt_usb_read_sram(usb_data, 0x72000,
+                                          ring, 0x800)) {
+                    u32 off = r & 0x7ff;
+                    u32 len = min(diff, 0x800U);
+                    u32 j;
+                    u8 *pkt = kmalloc(len, GFP_ATOMIC);
+                    if (pkt) {
+                        for (j = 0; j < len; j++)
+                            pkt[j] = ring[(off + j) & 0x7ff];
+                        aml_bt_usb_deliver_15p4(dev, pkt, len);
+                        kfree(pkt);
+                    }
+                }
+                kfree(ring);
+                r = (r + diff) & 0x7ff;
+                aml_bt_usb_write_word(usb_data, 0x514008, r);
+            }
+        }
     }
 
 resched:
@@ -950,6 +990,37 @@ static void aml_bt_usb_tx_work(struct work_struct *work)
                                   usb_data->ep == 1 ?
                                   0x93b064 : 0x510004,
                                   usb_data->cmd_fifo_w);
+            kfree(buf);
+            kfree_skb(skb);
+            break;
+        }
+        case 0x10:
+        case 0xff: {
+            u32 aligned = (skb->len + 3) & ~3U;
+            u32 r, w, off, first;
+            u8 *buf;
+            if (usb_data->ep != 2) {
+                kfree_skb(skb);
+                break;
+            }
+            buf = kmemdup(skb->data, skb->len, GFP_ATOMIC);
+            if (!buf) {
+                kfree_skb(skb);
+                break;
+            }
+            if (aligned > skb->len)
+                memset(buf + skb->len, 0, aligned - skb->len);
+            if (!aml_bt_usb_read_word(usb_data, 0x514028, &r) &&
+                !aml_bt_usb_read_word(usb_data, 0x51402c, &w)) {
+                off = w & 0x7ff;
+                first = min_t(u32, aligned, 0x800 - off);
+                aml_bt_usb_write_sram(usb_data, 0x73000 + off, buf, first);
+                if (first < aligned)
+                    aml_bt_usb_write_sram(usb_data, 0x73000,
+                                          buf + first, aligned - first);
+                w = (w + aligned) & 0x7ff;
+                aml_bt_usb_write_word(usb_data, 0x51402c, w);
+            }
             kfree(buf);
             kfree_skb(skb);
             break;

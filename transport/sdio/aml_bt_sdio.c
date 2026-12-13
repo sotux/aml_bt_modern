@@ -842,8 +842,41 @@ static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
     if (bt_cb(skb)->pkt_type != HCI_COMMAND_PKT &&
         bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT &&
         bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) {
+        if (bt_cb(skb)->pkt_type != 0x10 &&
+            bt_cb(skb)->pkt_type != 0xff) {
+            kfree_skb(skb);
+            return -EINVAL;
+        }
+        if (dev->platform == AML_BT_W2L) {
+            u32 r, w, aligned, off, first;
+            u8 *buf;
+            aligned = (skb->len + 3) & ~3U;
+            buf = kmemdup(skb->data, skb->len, GFP_KERNEL);
+            if (!buf) {
+                kfree_skb(skb);
+                return -ENOMEM;
+            }
+            if (aligned > skb->len)
+                memset(buf + skb->len, 0, aligned - skb->len);
+            if (!aml_bt_sdio_read_word(sdio_data, 0x514028, &r) &&
+                !aml_bt_sdio_read_word(sdio_data, 0x51402c, &w)) {
+                off = w & 0x7ff;
+                first = min_t(u32, aligned, 0x800 - off);
+                aml_bt_sdio_map_and_write(sdio_data, 0x73000 + off,
+                                          buf, first);
+                if (first < aligned)
+                    aml_bt_sdio_map_and_write(sdio_data, 0x73000,
+                                              buf + first,
+                                              aligned - first);
+                w = (w + aligned) & 0x7ff;
+                aml_bt_sdio_write_word(sdio_data, 0x51402c, w);
+            }
+            kfree(buf);
+            kfree_skb(skb);
+            return 0;
+        }
         kfree_skb(skb);
-        return -EINVAL;
+        return -ENOTSUPP;
     }
 
     if (bt_cb(skb)->pkt_type == HCI_COMMAND_PKT) {
@@ -975,6 +1008,17 @@ static void aml_bt_sdio_deliver_sco(struct aml_bt_dev *dev,
         return;
     skb_put_data(skb, packet, len);
     hci_skb_pkt_type(skb) = HCI_SCODATA_PKT;
+    hci_recv_frame(dev->hdev, skb);
+}
+
+static void aml_bt_sdio_deliver_15p4(struct aml_bt_dev *dev,
+                                     const u8 *packet, u32 len)
+{
+    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
+    if (!skb)
+        return;
+    skb_put_data(skb, packet, len);
+    hci_skb_pkt_type(skb) = 0x10;
     hci_recv_frame(dev->hdev, skb);
 }
 
@@ -1135,6 +1179,32 @@ update:
         pointer = cpu_to_le32(data->rx_data_r);
         aml_bt_sdio_map_and_write(data, data->rx_event_base + 12,
                                   (u8 *)&pointer, 4);
+    }
+    if (dev->platform == AML_BT_W2L) {
+        u32 r = get_unaligned_le32(meta + 8);
+        u32 w = get_unaligned_le32(meta + 28);
+        u32 diff = (w >= r) ? w - r : 0x800 - r + w;
+        if (diff) {
+            u8 *ring = kzalloc(0x800, GFP_ATOMIC);
+            if (ring) {
+                if (!aml_bt_sdio_map_and_read(data, 0x72000,
+                                              ring, 0x800)) {
+                    u32 off = r & 0x7ff;
+                    u32 len = min(diff, 0x800U);
+                    u8 *pkt = kmalloc(len, GFP_ATOMIC);
+                    u32 j;
+                    if (pkt) {
+                        for (j = 0; j < len; j++)
+                            pkt[j] = ring[(off + j) & 0x7ff];
+                        aml_bt_sdio_deliver_15p4(dev, pkt, len);
+                        kfree(pkt);
+                    }
+                }
+                kfree(ring);
+                r = (r + diff) & 0x7ff;
+                aml_bt_sdio_write_word(data, 0x514008, r);
+            }
+        }
     }
 
 resched:

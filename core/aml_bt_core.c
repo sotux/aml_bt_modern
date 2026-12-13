@@ -503,6 +503,9 @@ int aml_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
     case HCI_SCODATA_PKT:
         hdev->stat.sco_tx++;
         break;
+    case 0x10:
+    case 0xff:
+        break;
     default:
         aml_bt_warn(dev, "Unknown packet type: %d\n", bt_cb(skb)->pkt_type);
         return -EINVAL;
