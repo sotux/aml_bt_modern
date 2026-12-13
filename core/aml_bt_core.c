@@ -607,6 +607,9 @@ int aml_bt_register_device(struct aml_bt_dev *dev)
     case AML_BT_UART:
         hdev->bus = HCI_UART;
         break;
+    case AML_BT_PCIE:
+        hdev->bus = HCI_VIRTUAL;
+        break;
     default:
         aml_bt_err(dev, "Unknown transport type: %d\n", dev->transport);
         return -EINVAL;

@@ -11,6 +11,7 @@ obj-m += core/aml_bt_core.o
 # Transport layer
 obj-m += transport/usb/aml_bt_usb.o
 obj-m += transport/sdio/aml_bt_sdio.o
+obj-m += transport/pci/aml_bt_pcie.o
 
 # Phase 3: Platform abstraction layer
 obj-m += platform/aml_bt_platform.o

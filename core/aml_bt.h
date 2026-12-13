@@ -34,6 +34,7 @@ enum aml_bt_transport {
     AML_BT_USB = 0,
     AML_BT_SDIO = 1,
     AML_BT_UART = 2,
+    AML_BT_PCIE = 3,
 };
 
 struct aml_bt_config {
