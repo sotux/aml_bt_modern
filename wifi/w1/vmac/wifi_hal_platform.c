@@ -793,7 +793,7 @@ int mac_addr5 = 0xcc;
 static int vif0opmode = -1;
 static int vif1opmode = -1;
 static char *vmac0 = "wlan0";
-static char *vmac1 = "p2p0";
+static char *vmac1 = "p2p-dev-wlan0";
 static unsigned int con_mode = ((1 << WIFINET_M_STA) | (1 << WIFINET_M_P2P_DEV));
 static int en_rf_test = 0;
 
