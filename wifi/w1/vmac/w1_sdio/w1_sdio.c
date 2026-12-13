@@ -21,7 +21,6 @@ unsigned char w1_wifi_irq_enable = 0;
 unsigned char w1_wifi_hal_probe_done = 0;
 unsigned int  shutdown_i = 0;
 #define  I2C_CLK_QTR   0x4
-#define W1_SDIO_HOST_CLK_HZ 170000000
 
 static DEFINE_MUTEX(wifi_bt_sdio_mutex);
 
@@ -1390,7 +1389,6 @@ int w1_aml_w1_sdio_init(void)
     int err = 0;
     int i;
 
-    amlwifi_set_sdio_host_clk(W1_SDIO_HOST_CLK_HZ);
     for (i = 0; i < ARRAY_SIZE(sdio_dma_buf); i++) {
         sdio_dma_buf[i] = kzalloc(SDIO_DMA_BUF_SIZE, GFP_DMA);
         if (!sdio_dma_buf[i]) {
@@ -1427,7 +1425,6 @@ void  w1_aml_w1_sdio_exit(void)
     int i = 0;
     PRINT("w1_aml_w1_sdio_exit++ \n");
     sdio_unregister_driver(&aml_w1_sdio_driver);
-    amlwifi_set_sdio_host_clk(0);
     w1_w1_sdio_driver_insmoded = 0;
     w1_w1_sdio_after_porbe = 0;
     memset(w1_g_w1_hwif_sdio.sdio_func_if, 0, sizeof(w1_g_w1_hwif_sdio.sdio_func_if));
