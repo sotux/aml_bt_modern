@@ -180,6 +180,11 @@ static struct sdio_func *aml_bt_sdio_find_func(struct aml_bt_sdio_data *data,
     return NULL;
 }
 
+static bool aml_bt_sdio_owns_func(struct aml_bt_dev *dev, struct sdio_func *func)
+{
+    return func && sdio_get_drvdata(func) == dev;
+}
+
 static int aml_bt_sdio_read_func(struct aml_bt_sdio_data *data,
                                  struct sdio_func *func,
                                  u32 addr, u8 *buf, u32 len)
@@ -1227,7 +1232,7 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     sdio_data->irq_count = 0;
     mutex_init(&sdio_data->sdio_lock);
 
-    if (sdio_data->map_func) {
+    if (sdio_data->map_func && aml_bt_sdio_owns_func(dev, sdio_data->map_func)) {
         sdio_claim_host(sdio_data->map_func);
         ret = sdio_enable_func(sdio_data->map_func);
         if (!ret)
@@ -1236,7 +1241,7 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
         if (ret)
             return ret;
     }
-    if (sdio_data->bt_func) {
+    if (sdio_data->bt_func && aml_bt_sdio_owns_func(dev, sdio_data->bt_func)) {
         sdio_claim_host(sdio_data->bt_func);
         ret = sdio_enable_func(sdio_data->bt_func);
         if (!ret)
@@ -1304,12 +1309,12 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
     sdio_release_irq(sdio_data->func);
     sdio_release_host(sdio_data->func);
 
-    if (sdio_data->bt_func) {
+    if (sdio_data->bt_func && aml_bt_sdio_owns_func(dev, sdio_data->bt_func)) {
         sdio_claim_host(sdio_data->bt_func);
         sdio_disable_func(sdio_data->bt_func);
         sdio_release_host(sdio_data->bt_func);
     }
-    if (sdio_data->map_func) {
+    if (sdio_data->map_func && aml_bt_sdio_owns_func(dev, sdio_data->map_func)) {
         sdio_claim_host(sdio_data->map_func);
         sdio_disable_func(sdio_data->map_func);
         sdio_release_host(sdio_data->map_func);

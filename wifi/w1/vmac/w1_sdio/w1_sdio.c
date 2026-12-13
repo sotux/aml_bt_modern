@@ -72,14 +72,9 @@ static bool aml_w1_sdio_func_ready(int func_num)
 
 static bool aml_w1_sdio_all_funcs_ready(void)
 {
-    int func_num;
-
-    for (func_num = SDIO_FUNC1; func_num <= FUNCNUM_SDIO_LAST; func_num++) {
-        if (!aml_w1_sdio_func_ready(func_num))
-            return false;
-    }
-
-    return true;
+    return aml_w1_sdio_func_ready(SDIO_FUNC1) &&
+           aml_w1_sdio_func_ready(SDIO_FUNC2) &&
+           aml_w1_sdio_func_ready(SDIO_FUNC7);
 }
 
 static unsigned int aml_w1_bt_hi_read_word(unsigned int addr)
@@ -888,6 +883,12 @@ static int aml_w1_sdio_probe(struct sdio_func *func, const struct sdio_device_id
 {
     int ret = 0;
     static struct sdio_func sdio_func_0;
+
+    if (func->num == SDIO_FUNC5 && func->card &&
+        func->card->sdio_func[SDIO_FUNC7]) {
+        pr_info("%s: skip SDIO func5 for Bluetooth transport binding\n", __func__);
+        return -ENODEV;
+    }
 
     sdio_claim_host(func);
     ret = sdio_enable_func(func);
