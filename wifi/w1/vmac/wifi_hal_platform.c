@@ -992,6 +992,7 @@ extern unsigned char w1_wifi_in_rmmod;
 static int aml_insmod(void)
 {
     int ret = 0;
+    int retry = 0;
     struct hw_interface * hif = hif_get_hw_interface();
 
 #ifdef SDIO_BUILD_IN
@@ -1018,8 +1019,16 @@ static int aml_insmod(void)
 
     //dma interface or sdio interface init
     ret = aml_sdio_init();
+    while (ret && retry < 10) {
+        retry++;
+        pr_warn("aml_insmod: aml_sdio_init failed (%d), retry %d/10\n", ret, retry);
+        msleep(300);
+        ret = aml_sdio_init();
+    }
+
     if (ret) {
-        goto  insmod_failed;
+        ERROR_DEBUG_OUT("aml_sdio_init failed after retries: %d\n", ret);
+        goto insmod_failed;
     }
 
     if (aml_wifi_is_enable_rf_test()) {
