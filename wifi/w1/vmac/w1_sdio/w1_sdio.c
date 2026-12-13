@@ -884,8 +884,7 @@ static int aml_w1_sdio_probe(struct sdio_func *func, const struct sdio_device_id
     int ret = 0;
     static struct sdio_func sdio_func_0;
 
-    if (func->num == SDIO_FUNC5 && func->card &&
-        func->card->sdio_func[SDIO_FUNC7]) {
+    if (func->num == SDIO_FUNC5) {
         pr_info("%s: skip SDIO func5 for Bluetooth transport binding\n", __func__);
         return -ENODEV;
     }
