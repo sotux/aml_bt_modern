@@ -1465,23 +1465,20 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
 static void aml_bt_sdio_remove(struct sdio_func *func)
 {
     struct aml_bt_dev *dev = sdio_get_drvdata(func);
-    struct aml_bt_sdio_data *data;
 
     if (!dev)
         return;
 
     aml_bt_info(dev, "SDIO device removed\n");
-    data = dev->priv;
-    if (data) {
-        data->firmware_started = false;
-        cancel_delayed_work_sync(&data->poll_work);
-        cancel_delayed_work_sync(&data->recovery_work);
-        cancel_work_sync(&dev->rx_work);
-        cancel_work_sync(&dev->tx_work);
-    }
+
+    /*
+     * close() is called from hci_unregister_dev() and handles IRQ/workqueue
+     * teardown. Duplicating synchronous cancel here can race with that path.
+     */
 
     /* Unregister from HCI core */
     aml_bt_unregister_device(dev);
+    sdio_set_drvdata(func, NULL);
 
     /* Free device */
     aml_bt_free_dev(dev);
