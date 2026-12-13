@@ -1336,6 +1336,17 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     dev_info(&func->dev, "Probing SDIO device: %04x:%04x\n",
              func->vendor, func->device);
 
+    /*
+     * Amlogic SDIO cards expose Wi-Fi and Bluetooth on different functions.
+     * Only function 5 (W1 legacy) or function 7 (W2/W2L) belongs to the BT
+     * transport. Probe must not claim a Wi-Fi function as a BT device.
+     */
+    if (func->num != 5 && func->num != 7) {
+        dev_dbg(&func->dev,
+                "Skipping non-Bluetooth SDIO function %u\n", func->num);
+        return -ENODEV;
+    }
+
     /* Allocate device structure */
     if (id && (id->device == SDIO_PRODUCT_ID_W2L_A ||
                id->device == SDIO_PRODUCT_ID_W2L_B ||
