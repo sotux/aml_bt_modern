@@ -53,6 +53,9 @@ struct aml_bt_config {
     u32 isolation;
     u32 manf_cnt;
     u8 mac[6];
+    u8 rc_list[8][6];
+    u32 rc_count;
+    u32 coex_state;
     u8 apcf_manf_data[256];
     u8 w1u_manf_data[16][16];
 };

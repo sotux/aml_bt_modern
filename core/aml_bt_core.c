@@ -61,14 +61,15 @@ static int aml_bt_config_show(struct seq_file *s, void *unused)
 	struct aml_bt_dev *dev = s->private;
 
 	seq_printf(s,
-		   "chip=%u\npower_on=%u\nrecovery=%u\nbt_sink=%u\nantenna=%u\nfirmware_mode=%u\npin_mux=%u\nbr_gain=%u\nedr_gain=%u\nfwlog=%u\nfactory=%u\nsystem=%u\nisolation=%u\n",
+		   "chip=%u\npower_on=%u\nrecovery=%u\nbt_sink=%u\nantenna=%u\nfirmware_mode=%u\npin_mux=%u\nbr_gain=%u\nedr_gain=%u\nfwlog=%u\nfactory=%u\nsystem=%u\nisolation=%u\nrc_count=%u\ncoex_state=%u\n",
 		   dev->config.chip_type, dev->config.power_on,
 		   dev->config.recovery, dev->config.bt_sink,
 		   dev->config.antenna, dev->config.firmware_mode,
 		   dev->config.pin_mux, dev->config.br_digit_gain,
 		   dev->config.edr_digit_gain, dev->config.fwlog,
 		   dev->config.factory, dev->config.system,
-		   dev->config.isolation);
+		   dev->config.isolation, dev->config.rc_count,
+		   dev->config.coex_state);
 	return 0;
 }
 
