@@ -842,6 +842,10 @@ static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
     if (bt_cb(skb)->pkt_type != HCI_COMMAND_PKT &&
         bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT &&
         bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) {
+        if (bt_cb(skb)->pkt_type == 0x10) {
+            kfree_skb(skb);
+            return -ENOTSUPP;
+        }
         if (bt_cb(skb)->pkt_type != 0x10 &&
             bt_cb(skb)->pkt_type != 0xff) {
             kfree_skb(skb);
@@ -1185,30 +1189,8 @@ update:
                                   (u8 *)&pointer, 4);
     }
     if (dev->platform == AML_BT_W2L) {
-        u32 r = get_unaligned_le32(meta + 8);
-        u32 w = get_unaligned_le32(meta + 28);
-        u32 diff = (w >= r) ? w - r : 0x800 - r + w;
-        if (diff) {
-            u8 *ring = kzalloc(0x800, GFP_ATOMIC);
-            if (ring) {
-                if (!aml_bt_sdio_map_and_read(data, 0x72000,
-                                              ring, 0x800)) {
-                    u32 off = r & 0x7ff;
-                    u32 len = min(diff, 0x800U);
-                    u8 *pkt = kmalloc(len, GFP_ATOMIC);
-                    u32 j;
-                    if (pkt) {
-                        for (j = 0; j < len; j++)
-                            pkt[j] = ring[(off + j) & 0x7ff];
-                        aml_bt_sdio_deliver_15p4(dev, pkt, len);
-                        kfree(pkt);
-                    }
-                }
-                kfree(ring);
-                r = (r + diff) & 0x7ff;
-                aml_bt_sdio_write_word(data, 0x514008, r);
-            }
-        }
+        /* 15.4 record framing remains unsupported until firmware
+         * record-level headers are validated. */
     }
 
 resched:
@@ -1280,7 +1262,7 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     if (ret)
         return ret;
 
-    sdio_data->rx_type_r = sdio_data->rx_event_base;
+    sdio_data->rx_type_r = sdio_data->rx_event_base + 0x3c;
     sdio_data->rx_event_r = sdio_data->rx_event_base + 0x13c;
     sdio_data->rx_data_r = sdio_data->rx_data_base;
     INIT_DELAYED_WORK(&sdio_data->poll_work,

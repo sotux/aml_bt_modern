@@ -13,6 +13,9 @@ obj-m += transport/usb/aml_bt_usb.o
 obj-m += transport/sdio/aml_bt_sdio.o
 obj-m += transport/pci/aml_bt_pcie.o
 
+# Firmware management
+obj-m += firmware/aml_bt_firmware.o
+
 # Phase 3: Platform abstraction layer
 obj-m += platform/aml_bt_platform.o
 obj-m += platform/aml_bt_w1.o

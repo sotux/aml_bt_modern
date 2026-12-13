@@ -18,6 +18,7 @@
 #include <linux/kernel.h>
 #include <linux/crc32.h>
 #include <linux/spinlock.h>
+#include <crypto/hash.h>
 
 #include "../core/aml_bt.h"
 #include "aml_bt_firmware.h"
@@ -123,10 +124,24 @@ static int aml_bt_verify_firmware_crc32(const u8 *fw_data, size_t size,
 static int aml_bt_verify_firmware_sha256(const u8 *fw_data, size_t size,
                                          const u8 *expected_hash)
 {
-    /* Simplified: In production, use full SHA256 crypto operations */
-    u32 simple_hash = crc32_le(~0, fw_data, size);
+    struct crypto_shash *tfm;
+    SHASH_DESC_ON_STACK(desc, tfm);
+    u8 digest[32];
+    int ret;
 
-    pr_debug("SHA256 verification simplified (using CRC32)\n");
+    tfm = crypto_alloc_shash("sha256", 0, 0);
+    if (IS_ERR(tfm))
+        return PTR_ERR(tfm);
+    desc->tfm = tfm;
+    ret = crypto_shash_digest(desc, fw_data, size, digest);
+    crypto_free_shash(tfm);
+    if (ret)
+        return ret;
+    if (memcmp(digest, expected_hash, sizeof(digest))) {
+        pr_err("SHA256 mismatch\n");
+        return -EINVAL;
+    }
+    pr_debug("SHA256 verification passed\n");
     return 0;
 }
 
@@ -205,34 +220,9 @@ static int aml_bt_load_firmware_segments(struct aml_bt_dev *dev,
                                          const struct aml_bt_firmware_header *header,
                                          const u8 *fw_data)
 {
-    const struct aml_bt_fw_segment *segments;
-    u32 i, offset, seg_offset;
-    int ret;
-
-    offset = sizeof(*header);
-    segments = (const struct aml_bt_fw_segment *)(fw_data + offset);
-    seg_offset = offset + header->segment_count * sizeof(*segments);
-
-    for (i = 0; i < header->segment_count; i++) {
-        const u8 *seg_data = fw_data + seg_offset;
-        const struct aml_bt_fw_segment *seg = &segments[i];
-
-        pr_debug("Loading segment %u: addr=0x%08x, size=%u\n",
-                 i, seg->load_addr, seg->size);
-
-        if (seg_offset + seg->size > header->total_size) {
-            pr_err("Segment %u exceeds firmware size\n", i);
-            return -EINVAL;
-        }
-
-        /* In a real implementation, write to device memory here */
-        /* memcpy_io((void __iomem *)seg->load_addr, seg_data, seg->size); */
-
-        seg_offset += seg->size;
-    }
-
-    pr_info("All %u segments loaded successfully\n", header->segment_count);
-    return 0;
+    (void)fw_data;
+    pr_warn("Synthetic aml_bt_firmware header segments are not used by legacy firmware transport\n");
+    return -EOPNOTSUPP;
 }
 
 /**

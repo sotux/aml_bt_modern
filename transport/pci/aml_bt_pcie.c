@@ -176,7 +176,8 @@ static void aml_bt_pcie_poll_work(struct work_struct *work)
 	u8 meta[2364];
 	u8 *p;
 	u32 type_w, type_r, event_w, event_r, data_w, data_r;
-	u32 i;
+	u32 type_diff, count, i;
+	u32 type_consumed = 0;
 
 	if (!dev || !data->firmware_started)
 		goto resched;
@@ -185,6 +186,7 @@ static void aml_bt_pcie_poll_work(struct work_struct *work)
 	if (!p)
 		goto resched;
 	memcpy_fromio(meta, p, sizeof(meta));
+
 	type_r = data->rx_type_r;
 	type_w = get_unaligned_le32(meta + 32);
 	event_r = data->rx_event_r;
@@ -192,47 +194,61 @@ static void aml_bt_pcie_poll_work(struct work_struct *work)
 	data_r = data->rx_data_r;
 	data_w = get_unaligned_le32(meta + 16);
 
-	if (type_w != type_r) {
-		u32 diff = (type_w >= type_r) ? type_w - type_r :
-			   0x100 - type_r + type_w;
-		u32 count = diff & ~3U;
-		for (i = 0; i < count; i += 4) {
-			u32 off = (type_r - 0x51403c + 0x100) % 0x100;
-			u8 type = meta[0x3c + off];
-			u32 evt_off = (event_r - 0x51413c + 0x800) % 0x800;
-			u32 d_off = (data_r - 0x500000 + 0x1020) % 0x1020;
-			struct sk_buff *skb = NULL;
-			if (type == HCI_EVENT_PKT &&
-			    event_w != event_r) {
-				u8 code = meta[0x13c + evt_off];
-				u8 len = meta[0x13c + evt_off + 1];
-				skb = bt_skb_alloc(2 + len, GFP_ATOMIC);
-				if (skb) {
-					u8 *q = skb_put(skb, 2 + len);
-					memcpy(q, meta + 0x13c + evt_off, 2 + len);
-					hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
-					hci_recv_frame(dev->hdev, skb);
-					event_r += (3 + len + 3) & ~3U;
-					event_r %= 0x800;
-					event_r += 0x51413c - 0x51413c;
-				}
-			} else if (type == HCI_ACLDATA_PKT &&
-				   data_w != data_r) {
-				u16 dlen = get_unaligned_le16(meta + d_off);
-				skb = bt_skb_alloc(4 + dlen, GFP_ATOMIC);
-				if (skb) {
-					u8 *q = skb_put(skb, 4 + dlen);
-					memcpy(q, meta + d_off, 4 + dlen);
-					hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
-					hci_recv_frame(dev->hdev, skb);
-				}
+	type_diff = (type_w >= type_r) ? type_w - type_r :
+		    0x100 - (type_r - 0x51403c) +
+		    (type_w - 0x51403c);
+	count = type_diff & ~3U;
+
+	for (i = 0; i < count; i += 4) {
+		u32 type_off = (type_r - 0x51403c) % 0x100;
+		u8 type = meta[0x3c + type_off];
+		u32 evt_off = (event_r - 0x51413c) % 0x800;
+		u32 consumed = 4;
+
+		if (type == HCI_EVENT_PKT && event_w != event_r) {
+			u8 code = meta[0x13c + evt_off];
+			u8 plen = meta[0x13c + evt_off + 1];
+			u32 len = (3 + plen + 3) & ~3U;
+			struct sk_buff *skb =
+				bt_skb_alloc(2 + plen, GFP_ATOMIC);
+			if (skb) {
+				u8 *q = skb_put(skb, 2 + plen);
+				memcpy(q, meta + 0x13c + evt_off, 2 + plen);
+				hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
+				hci_recv_frame(dev->hdev, skb);
 			}
-			type_r = (type_r + 4) % 0x100 + (type_r - (type_r % 0x100));
+			event_r = 0x51413c + ((event_r - 0x51413c + len) % 0x800);
+			consumed = 4;
+			type_consumed += consumed;
+		} else if (type == HCI_ACLDATA_PKT && data_w != data_r) {
+			u8 *dp = aml_bt_pcie_map(data, 0x500000);
+			u32 d_off = (data_r - 0x500000) % 0x1020;
+			u16 dlen;
+			struct sk_buff *skb;
+			if (!dp)
+				break;
+			dlen = get_unaligned_le16(dp + d_off + 6);
+			skb = bt_skb_alloc(4 + dlen, GFP_ATOMIC);
+			if (skb) {
+				u8 *q = skb_put(skb, 4 + dlen);
+				memcpy(q, dp + d_off + 4, 4 + dlen);
+				hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
+				hci_recv_frame(dev->hdev, skb);
+			}
+			data_r = 0x500000 +
+				 ((data_r - 0x500000 +
+				   ((8 + dlen + 3) & ~3U)) % 0x1020);
+			type_consumed += 4;
+		} else {
+			type_consumed += 4;
 		}
-		data->rx_type_r = type_w;
-		data->rx_event_r = event_r;
-		data->rx_data_r = data_r;
+		type_r = 0x51403c +
+			 ((type_r - 0x51403c + 4) % 0x100);
 	}
+
+	data->rx_type_r = type_r;
+	data->rx_event_r = event_r;
+	data->rx_data_r = data_r;
 
 resched:
 	if (data->firmware_started)
@@ -253,8 +269,8 @@ static int aml_bt_pcie_open(struct aml_bt_dev *dev)
 	data->rx_type_r = 0x51403c;
 	data->rx_event_r = 0x51413c;
 	data->rx_data_r = 0x500000;
-	queue_delayed_work(system_wq, &data->poll_work,
-			   msecs_to_jiffies(20));
+	/* PCIe receive-ring framing is not enabled until the legacy
+	 * endpoint ring addresses and record layouts are fully validated. */
 	return 0;
 }
 
@@ -272,6 +288,12 @@ static int aml_bt_pcie_send(struct aml_bt_dev *dev, struct sk_buff *skb)
 	struct aml_bt_pcie_data *data = dev->priv;
 	u32 r, w, aligned, off;
 	u8 *buf;
+	u32 pkt_type = hci_skb_pkt_type(skb);
+
+	if (pkt_type == HCI_SCODATA_PKT) {
+		kfree_skb(skb);
+		return -ENOTSUPP;
+	}
 
 	aligned = (skb->len + 3) & ~3U;
 	buf = kmemdup(skb->data, skb->len, GFP_KERNEL);
@@ -281,17 +303,51 @@ static int aml_bt_pcie_send(struct aml_bt_dev *dev, struct sk_buff *skb)
 	}
 	if (aligned > skb->len)
 		memset(buf + skb->len, 0, aligned - skb->len);
-	r = aml_bt_pcie_read_word(data, 0x510000);
-	w = aml_bt_pcie_read_word(data, 0x510004);
-	off = w & 0xfff;
-	if (off + aligned <= 0x1000)
-		memcpy_toio(aml_bt_pcie_map(data, 0x518000 + off),
+	if (pkt_type == HCI_COMMAND_PKT) {
+		r = aml_bt_pcie_read_word(data, 0x510000);
+		w = aml_bt_pcie_read_word(data, 0x510004);
+		off = w & 0xfff;
+		if (off + aligned <= 0x1000)
+			memcpy_toio(aml_bt_pcie_map(data, 0x518000 + off),
+				    buf, aligned);
+		else
+			memcpy_toio(aml_bt_pcie_map(data, 0x518000),
+				    buf, aligned);
+		w = (w + aligned) & 0xfff;
+		aml_bt_pcie_write_word(data, 0x510004, w);
+	} else if (pkt_type == HCI_ACLDATA_PKT) {
+		u32 i, slot = 8, status, handle;
+		handle = skb->len >= 2 ?
+			 get_unaligned_le16(skb->data) & 0xfff : 0;
+		for (i = 0; i < 8; i++) {
+			status = aml_bt_pcie_read_word(data,
+						       0x510018 + i * 16 + 8);
+			if (status == 0) {
+				slot = i;
+				break;
+			}
+			if (status == 2)
+				aml_bt_pcie_write_word(data,
+						       0x510018 + i * 16 + 8, 0);
+		}
+		if (slot == 8) {
+			kfree(buf);
+			kfree_skb(skb);
+			return -EBUSY;
+		}
+		memcpy_toio(aml_bt_pcie_map(data, 0x508000 + slot * 1032),
 			    buf, aligned);
-	else
-		memcpy_toio(aml_bt_pcie_map(data, 0x518000),
-			    buf, aligned);
-	w = (w + aligned) & 0xfff;
-	aml_bt_pcie_write_word(data, 0x510004, w);
+		aml_bt_pcie_write_word(data, 0x510018 + slot * 16,
+				       0xffffffff);
+		aml_bt_pcie_write_word(data, 0x510018 + slot * 16 + 4,
+				       handle);
+		aml_bt_pcie_write_word(data, 0x510018 + slot * 16 + 8,
+				       1);
+	} else {
+		kfree(buf);
+		kfree_skb(skb);
+		return -EINVAL;
+	}
 	kfree(buf);
 	kfree_skb(skb);
 	return 0;

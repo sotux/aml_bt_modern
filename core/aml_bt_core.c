@@ -282,6 +282,10 @@ static void aml_bt_parse_config_line(struct aml_bt_dev *dev, char *line)
         dev->config.manf_cnt = aml_bt_parse_manf(value,
                                                  dev->config.apcf_manf_data,
                                                  sizeof(dev->config.apcf_manf_data));
+    else if (!strcmp(line, "ManfData"))
+        dev->config.manf_cnt = aml_bt_parse_manf(value,
+                                                 dev->config.apcf_manf_data,
+                                                 sizeof(dev->config.apcf_manf_data));
     else if (!strcmp(line, "W1UManfData")) {
         u32 row = 0;
         char *text = value;

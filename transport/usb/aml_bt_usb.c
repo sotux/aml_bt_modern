@@ -587,6 +587,7 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
                                      data_ring,
                                      usb_data->rx_data_size);
 
+            u32 type_consumed = 0;
             for (i = 0; i < type_count; i += 4) {
                 u8 type = type_ring[(type_off + i) &
                                     (usb_data->rx_type_size - 1)];
@@ -628,6 +629,7 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
                                              0x13c,
                                              usb_data->rx_event_size);
                     event_diff -= consumed;
+                    type_consumed += 4;
                 } else if (type == HCI_ACLDATA_PKT ||
                            type == HCI_SCODATA_PKT) {
                     u32 data_off =
@@ -675,10 +677,13 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
                                              usb_data->rx_data_base,
                                              usb_data->rx_data_size);
                     data_diff -= consumed;
+                    type_consumed += 4;
+                } else {
+                    type_consumed += 4;
                 }
             }
             usb_data->rx_type_r =
-                aml_bt_usb_ring_next(type_r, type_count,
+                aml_bt_usb_ring_next(type_r, type_consumed,
                                      usb_data->rx_event_base + 0x3c,
                                      usb_data->rx_type_size);
         }
@@ -695,31 +700,8 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
     }
 
     if (usb_data->ep == 2 && dev->platform == AML_BT_W2L) {
-        u32 r = get_unaligned_le32(meta + 8);
-        u32 w = get_unaligned_le32(meta + 28);
-        u32 diff = (w >= r) ? w - r :
-                   0x800 - r + w;
-        if (diff) {
-            u8 *ring = kzalloc(0x800, GFP_ATOMIC);
-            if (ring) {
-                if (!aml_bt_usb_read_sram(usb_data, 0x72000,
-                                          ring, 0x800)) {
-                    u32 off = r & 0x7ff;
-                    u32 len = min(diff, 0x800U);
-                    u32 j;
-                    u8 *pkt = kmalloc(len, GFP_ATOMIC);
-                    if (pkt) {
-                        for (j = 0; j < len; j++)
-                            pkt[j] = ring[(off + j) & 0x7ff];
-                        aml_bt_usb_deliver_15p4(dev, pkt, len);
-                        kfree(pkt);
-                    }
-                }
-                kfree(ring);
-                r = (r + diff) & 0x7ff;
-                aml_bt_usb_write_word(usb_data, 0x514008, r);
-            }
-        }
+        /* 15.4 framing remains unsupported until record-level
+         * firmware headers are validated against the hardware. */
     }
 
 resched:
@@ -999,6 +981,10 @@ static void aml_bt_usb_tx_work(struct work_struct *work)
             break;
         }
         case 0x10:
+        {
+            kfree_skb(skb);
+            break;
+        }
         case 0xff: {
             u32 aligned = (skb->len + 3) & ~3U;
             u32 r, w, off, first;
