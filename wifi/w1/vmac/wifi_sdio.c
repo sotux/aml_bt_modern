@@ -1533,6 +1533,7 @@ extern void  w1_aml_w1_sdio_exit(void);
 int aml_sdio_init(void)
 {
     int ret = 0;
+    int retry = 0;
     struct hw_interface * hif = hif_get_hw_interface();
     struct hal_private * hal_priv = hal_get_priv();
     struct sdio_func *func;
@@ -1559,7 +1560,28 @@ int aml_sdio_init(void)
         return -ENODEV;
     }
 
+    while (retry < 30) {
+        if (w1_w1_sdio_after_porbe &&
+            aml_priv_to_func(SDIO_FUNC1) &&
+            aml_priv_to_func(SDIO_FUNC2) &&
+            aml_priv_to_func(SDIO_FUNC7)) {
+            break;
+        }
+
+        msleep(100);
+        retry++;
+    }
+
+    if (retry >= 30) {
+        ERROR_DEBUG_OUT("sdio funcs not ready after timeout\n");
+        return -ENODEV;
+    }
+
     func = aml_priv_to_func(SDIO_FUNC7);
+    if (!func || !func->card || func->num != SDIO_FUNC7) {
+        ERROR_DEBUG_OUT("invalid sdio func7: %p\n", func);
+        return -ENODEV;
+    }
     w1_set_wifi_bt_sdio_driver_bit(AML_W1_WIFI_POWER_ON, WIFI_POWER_CHANGE_SHIFT);
 
     tx_status_list_init(&(hif->tx_status_list), WIFI_MAX_TXFRAME*2);

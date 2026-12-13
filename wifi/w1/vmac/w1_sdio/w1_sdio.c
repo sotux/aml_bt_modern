@@ -59,6 +59,29 @@ static struct sdio_func *aml_priv_to_func(int func_n)
     return w1_g_w1_hwif_sdio.sdio_func_if[func_n];
 }
 
+static bool aml_w1_sdio_func_ready(int func_num)
+{
+    struct sdio_func *func;
+
+    if (func_num <= SDIO_FUNC0 || func_num > FUNCNUM_SDIO_LAST)
+        return false;
+
+    func = aml_priv_to_func(func_num);
+    return func && func->card && func->num == func_num;
+}
+
+static bool aml_w1_sdio_all_funcs_ready(void)
+{
+    int func_num;
+
+    for (func_num = SDIO_FUNC1; func_num <= FUNCNUM_SDIO_LAST; func_num++) {
+        if (!aml_w1_sdio_func_ready(func_num))
+            return false;
+    }
+
+    return true;
+}
+
 static unsigned int aml_w1_bt_hi_read_word(unsigned int addr)
 {
     unsigned int regdata = 0;
@@ -155,9 +178,11 @@ static int _aml_w1_sdio_request_byte(unsigned char func_num,
     getnstimeofday(&before);
 #endif /* End of DBG_PRINT_COST_TIME */
 
-    ASSERT(func != NULL);
     ASSERT(byte != NULL);
-    ASSERT(func->num == func_num);
+    if (!byte || !func || !func->card || func->num != func_num) {
+        ERROR_DEBUG_OUT("%s invalid sdio func:%u func=%p\n", __func__, func_num, func);
+        return SDIOH_API_RC_FAIL;
+    }
 
     AML_W1_BT_WIFI_MUTEX_ON();
 
@@ -218,9 +243,11 @@ static int _aml_w1_sdio_request_buffer(unsigned char func_num,
     bool fifo = (fix_incr == SDIO_OPMODE_FIXED);
 
     ASSERT(buf != NULL);
-    ASSERT(func != NULL);
     ASSERT(fix_incr == SDIO_OPMODE_FIXED|| fix_incr == SDIO_OPMODE_INCREMENT);
-    ASSERT(func->num == func_num);
+    if (!buf || !func || !func->card || func->num != func_num) {
+        ERROR_DEBUG_OUT("%s invalid sdio func:%u func=%p\n", __func__, func_num, func);
+        return SDIOH_API_RC_FAIL;
+    }
 
     if (write && !fifo)
     {
@@ -259,6 +286,10 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
     bool need_free_buf = false;
 
     ASSERT(func_num != SDIO_FUNC0);
+    if (!func || !func->card || func->num != func_num) {
+        ERROR_DEBUG_OUT("%s invalid sdio func:%u func=%p\n", __func__, func_num, func);
+        return SDIOH_API_RC_FAIL;
+    }
 
     if (!w1_wifi_sdio_access) {
         if (func_num == SDIO_FUNC5) {
@@ -396,6 +427,11 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
 
     w1_aml_wifi_sdio_power_lock();
     ASSERT(func_num != SDIO_FUNC0);
+    if (!func || !func->card || func->num != func_num) {
+        w1_aml_wifi_sdio_power_unlock();
+        ERROR_DEBUG_OUT("%s invalid sdio func:%u func=%p\n", __func__, func_num, func);
+        return SDIOH_API_RC_FAIL;
+    }
 
     if (w1_host_wake_w1_req != NULL)
     {
@@ -875,14 +911,8 @@ static int aml_w1_sdio_probe(struct sdio_func *func, const struct sdio_device_id
 
     sdio_release_host(func);
     sdio_set_drvdata(func, (void *)(&w1_g_w1_hwif_sdio));
-    if (func->num != FUNCNUM_SDIO_LAST)
-    {
-        pr_debug("%s(%d):func_num=%d, last func num=%d\n", __func__, __LINE__,
-            func->num, FUNCNUM_SDIO_LAST);
-        return 0;
-    }
-
-    aml_w1_sdio_init_ops();
+    if (!w1_w1_sdio_after_porbe && aml_w1_sdio_all_funcs_ready())
+        aml_w1_sdio_init_ops();
 
     return ret;
 
@@ -907,6 +937,12 @@ static void  aml_w1_sdio_remove(struct sdio_func *func)
     sdio_claim_host(func);
     sdio_disable_func(func);
     sdio_release_host(func);
+
+    w1_g_w1_hwif_sdio.sdio_func_if[func->num] = NULL;
+    if (func->num == SDIO_FUNC1)
+        w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC0] = NULL;
+    if (!aml_w1_sdio_all_funcs_ready())
+        w1_w1_sdio_after_porbe = 0;
 
     w1_host_wake_w1_req = NULL;
     w1_host_suspend_req = NULL;
@@ -1362,6 +1398,9 @@ int w1_aml_w1_sdio_init(void)
         }
     }
 
+    w1_w1_sdio_after_porbe = 0;
+    memset(w1_g_w1_hwif_sdio.sdio_func_if, 0, sizeof(w1_g_w1_hwif_sdio.sdio_func_if));
+
     err = sdio_register_driver(&aml_w1_sdio_driver);
     w1_w1_sdio_driver_insmoded = 1;
     w1_wifi_in_insmod = 0;
@@ -1389,6 +1428,7 @@ void  w1_aml_w1_sdio_exit(void)
     sdio_unregister_driver(&aml_w1_sdio_driver);
     w1_w1_sdio_driver_insmoded = 0;
     w1_w1_sdio_after_porbe = 0;
+    memset(w1_g_w1_hwif_sdio.sdio_func_if, 0, sizeof(w1_g_w1_hwif_sdio.sdio_func_if));
     PRINT("*****************aml sdio common driver is rmmoded********************\n");
     for (i = 0; i < ARRAY_SIZE(sdio_dma_buf); i++)
         kfree(sdio_dma_buf[i]);
