@@ -20,10 +20,16 @@
 #include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/firmware.h>
+#include <linux/ctype.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
 #include "aml_bt.h"
+#include "aml_bt_hci.h"
+#include "aml_bt_pm.h"
+#include "aml_bt_data.h"
 
 MODULE_DESCRIPTION("Amlogic Bluetooth Driver (Modern Implementation)");
 MODULE_AUTHOR("AML Bluetooth Team");
@@ -33,6 +39,41 @@ MODULE_VERSION(AML_BT_VERSION);
 /* Global device list (for sysfs enumeration) */
 static DEFINE_MUTEX(aml_bt_devices_lock);
 static LIST_HEAD(aml_bt_devices_list);
+
+static int aml_bt_stats_show(struct seq_file *s, void *unused)
+{
+	struct aml_bt_dev *dev = s->private;
+
+	seq_printf(s, "tx_pkts=%u\nrx_pkts=%u\ntx_errors=%u\nrx_errors=%u\ninterrupts=%u\n",
+		   dev->stats.tx_pkts, dev->stats.rx_pkts,
+		   dev->stats.tx_errors, dev->stats.rx_errors,
+		   dev->stats.interrupts);
+	return 0;
+}
+
+static int aml_bt_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, aml_bt_stats_show, inode->i_private);
+}
+
+static const struct file_operations aml_bt_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = aml_bt_stats_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void aml_bt_debugfs_init(struct aml_bt_dev *dev)
+{
+	dev->debugfs_dir = debugfs_create_dir("aml_btz", NULL);
+	if (IS_ERR_OR_NULL(dev->debugfs_dir))
+		return;
+	debugfs_create_file("stats", 0444, dev->debugfs_dir,
+			    dev, &aml_bt_stats_fops);
+	debugfs_create_u32("debug_level", 0644, dev->debugfs_dir,
+			   &dev->debug_level);
+}
 
 /**
  * aml_bt_alloc_dev - Allocate and initialize a new Bluetooth device
@@ -60,6 +101,7 @@ int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
 
     dev->dev = pdev;
     dev->platform = platform;
+    dev->wake_irq = -1;
 
     /* Allocate HCI device */
     hdev = hci_alloc_dev();
@@ -77,6 +119,8 @@ int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
     /* Initialize packet queues */
     skb_queue_head_init(&dev->rx_queue);
     skb_queue_head_init(&dev->tx_queue);
+    INIT_LIST_HEAD(&dev->acl_channels);
+    spin_lock_init(&dev->acl_channels_lock);
 
     /* Create workqueue for async operations */
     dev->workqueue = create_singlethread_workqueue("aml_bt_work");
@@ -88,15 +132,188 @@ int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
 
     INIT_WORK(&dev->rx_work, NULL);  /* Will be set by transport layer */
     INIT_WORK(&dev->tx_work, NULL);
+    INIT_WORK(&dev->wake_work, NULL);
     INIT_DELAYED_WORK(&dev->fw_load_work, NULL);
 
     /* Debug level default */
     dev->debug_level = 2;  /* INFO */
 
+    dev->config.chip_type = AML_BT_W1U;
+    dev->config.power_on = 2;
+    dev->config.antenna = 2;
+    dev->config.firmware_mode = 1;
+    dev->config.br_digit_gain = 66;
+    dev->config.edr_digit_gain = 98;
+    dev->config.system = 0;
+
+    aml_bt_debugfs_init(dev);
+
+    if (aml_bt_pm_init(dev) || aml_bt_cmd_queue_init(dev)) {
+        hci_free_dev(hdev);
+        devm_kfree(pdev, dev);
+        return -ENOMEM;
+    }
+
     *out_dev = dev;
     return 0;
 }
 EXPORT_SYMBOL(aml_bt_alloc_dev);
+
+static int aml_bt_hex_byte(const char *p)
+{
+    char c0 = p[0], c1 = p[1];
+    int h0, h1;
+
+    if (c0 >= '0' && c0 <= '9') h0 = c0 - '0';
+    else if (c0 >= 'a' && c0 <= 'f') h0 = c0 - 'a' + 10;
+    else if (c0 >= 'A' && c0 <= 'F') h0 = c0 - 'A' + 10;
+    else return -1;
+    if (c1 >= '0' && c1 <= '9') h1 = c1 - '0';
+    else if (c1 >= 'a' && c1 <= 'f') h1 = c1 - 'a' + 10;
+    else if (c1 >= 'A' && c1 <= 'F') h1 = c1 - 'A' + 10;
+    else return -1;
+    return (h0 << 4) | h1;
+}
+
+static u32 aml_bt_parse_manf(const char *text, u8 *out, u32 max)
+{
+    u32 count = 0;
+
+    while (*text && count < max) {
+        if (*text == ' ' || *text == '\t' || *text == '\r' ||
+            *text == '\n') {
+            text++;
+            continue;
+        }
+        if (!isxdigit(text[0]) || !isxdigit(text[1]))
+            break;
+        if (text[0] && text[1]) {
+            int v = aml_bt_hex_byte(text);
+            if (v < 0)
+                break;
+            out[count++] = (u8)v;
+            text += 2;
+        }
+    }
+    return count;
+}
+
+static void aml_bt_parse_config_line(struct aml_bt_dev *dev, char *line)
+{
+    char *eq, *value;
+
+    while (*line == ' ' || *line == '\t')
+        line++;
+    if (!*line || *line == '#')
+        return;
+    eq = strchr(line, '=');
+    if (!eq)
+        return;
+    *eq = '\0';
+    value = eq + 1;
+    while (*value == ' ' || *value == '\t')
+        value++;
+    strim(line);
+    strim(value);
+
+    if (!strcmp(line, "BtChip"))
+        dev->config.chip_type = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "BtPowerOn"))
+        dev->config.power_on = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "BtRecovery"))
+        dev->config.recovery = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "BtSink"))
+        dev->config.bt_sink = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "BtAntenna"))
+        dev->config.antenna = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "FirmwareMode"))
+        dev->config.firmware_mode = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "ChangePinMux"))
+        dev->config.pin_mux = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "BrDigitGain"))
+        dev->config.br_digit_gain = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "EdrDigitGain"))
+        dev->config.edr_digit_gain = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "Btfwlog"))
+        dev->config.fwlog = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "Btfactory"))
+        dev->config.factory = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "Btsystem"))
+        dev->config.system = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "CanSwitchSBT"))
+        dev->config.can_switch_sbt = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "BtIsolation"))
+        dev->config.isolation = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "Manfcnt"))
+        dev->config.manf_cnt = simple_strtoul(value, NULL, 0);
+    else if (!strcmp(line, "APCF_config_manf_data"))
+        dev->config.manf_cnt = aml_bt_parse_manf(value,
+                                                 dev->config.apcf_manf_data,
+                                                 sizeof(dev->config.apcf_manf_data));
+    else if (!strcmp(line, "W1UManfData")) {
+        u32 row = 0;
+        char *text = value;
+        while (*text && row < 16) {
+            u32 col = 0;
+            while (*text == ' ' || *text == '\t')
+                text++;
+            if (!*text)
+                break;
+            while (*text && *text != ' ' && *text != '\t' &&
+                   row < 16 && col < 16) {
+                if (isxdigit(text[0]) && isxdigit(text[1])) {
+                    int v = aml_bt_hex_byte(text);
+                    if (v >= 0)
+                        dev->config.w1u_manf_data[row][col++] = (u8)v;
+                    text += 2;
+                } else {
+                    text++;
+                }
+            }
+            row++;
+        }
+    }
+}
+
+int aml_bt_load_config(struct aml_bt_dev *dev)
+{
+    const struct firmware *fw;
+    char *copy, *line, *p;
+    int ret;
+
+    if (!dev)
+        return -EINVAL;
+
+    ret = request_firmware(&fw, "aml/aml_bt.conf", dev->dev);
+    if (ret) {
+        aml_bt_dbg(dev, "No aml_bt.conf found, using defaults\n");
+        return 0;
+    }
+
+    copy = kmalloc(fw->size + 1, GFP_KERNEL);
+    if (!copy) {
+        release_firmware(fw);
+        return -ENOMEM;
+    }
+    memcpy(copy, fw->data, fw->size);
+    copy[fw->size] = '\0';
+
+    p = copy;
+    while ((line = strsep(&p, "\n")) != NULL)
+        aml_bt_parse_config_line(dev, line);
+
+    kfree(copy);
+    release_firmware(fw);
+    aml_bt_info(dev,
+                "Bluetooth config: chip=%u antenna=%u fw_mode=%u gain=%u/%u system=%u\n",
+                dev->config.chip_type, dev->config.antenna,
+                dev->config.firmware_mode,
+                dev->config.br_digit_gain,
+                dev->config.edr_digit_gain,
+                dev->config.system);
+    return 0;
+}
+EXPORT_SYMBOL(aml_bt_load_config);
 
 /**
  * aml_bt_free_dev - Free and cleanup a Bluetooth device
@@ -106,6 +323,17 @@ void aml_bt_free_dev(struct aml_bt_dev *dev)
 {
     if (!dev)
         return;
+
+    debugfs_remove_recursive(dev->debugfs_dir);
+    if (dev->wake_irq >= 0)
+        free_irq(dev->wake_irq, dev);
+    if (dev->wakeup_source) {
+        wakeup_source_unregister(dev->wakeup_source);
+        dev->wakeup_source = NULL;
+    }
+    aml_bt_cmd_queue_cleanup(dev);
+    aml_bt_pm_cleanup(dev);
+    aml_bt_data_cleanup(dev);
 
     /* Clean up workqueue */
     if (dev->workqueue) {
@@ -152,6 +380,8 @@ int aml_bt_open(struct hci_dev *hdev)
 
     spin_unlock_irq(&dev->lock);
 
+    aml_bt_load_config(dev);
+
     if (dev->open) {
         ret = dev->open(dev);
         if (ret) {
@@ -196,6 +426,55 @@ int aml_bt_close(struct hci_dev *hdev)
     return 0;
 }
 EXPORT_SYMBOL(aml_bt_close);
+
+int aml_bt_setup(struct hci_dev *hdev)
+{
+	struct aml_bt_dev *dev = hci_get_drvdata(hdev);
+
+	if (!dev)
+		return -ENODEV;
+	return aml_bt_dev_reset(dev);
+}
+EXPORT_SYMBOL(aml_bt_setup);
+
+int aml_bt_shutdown(struct hci_dev *hdev)
+{
+	return aml_bt_close(hdev);
+}
+EXPORT_SYMBOL(aml_bt_shutdown);
+
+int aml_bt_flush(struct hci_dev *hdev)
+{
+	struct aml_bt_dev *dev = hci_get_drvdata(hdev);
+
+	if (!dev)
+		return -ENODEV;
+	skb_queue_purge(&dev->rx_queue);
+	skb_queue_purge(&dev->tx_queue);
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_flush);
+
+static int aml_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
+{
+	struct aml_bt_dev *dev = hci_get_drvdata(hdev);
+
+	if (!dev || !bdaddr)
+		return -EINVAL;
+	memcpy(dev->config.mac, bdaddr->b, 6);
+	aml_bt_info(dev, "Setting public BD address %pMR\n", bdaddr);
+	return 0;
+}
+
+static int aml_bt_set_diag(struct hci_dev *hdev, bool enable)
+{
+	struct aml_bt_dev *dev = hci_get_drvdata(hdev);
+
+	if (!dev)
+		return -ENODEV;
+	dev->debug_level = enable ? 8 : 2;
+	return 0;
+}
 
 /**
  * aml_bt_send - HCI packet send callback
@@ -292,9 +571,12 @@ int aml_bt_register_device(struct aml_bt_dev *dev)
     hdev->open = aml_bt_open;
     hdev->close = aml_bt_close;
     hdev->send = aml_bt_send;
+    hdev->setup = aml_bt_setup;
+    hdev->shutdown = aml_bt_shutdown;
+    hdev->flush = aml_bt_flush;
     SET_HCIDEV_DEV(hdev, dev->dev);
-    hdev->set_diag = NULL;      /* No diagnostic support yet */
-    hdev->set_bdaddr = NULL;    /* No custom BD address yet */
+    hdev->set_diag = aml_bt_set_diag;
+    hdev->set_bdaddr = aml_bt_set_bdaddr;
 
     /* Register with HCI core */
     ret = hci_register_dev(hdev);

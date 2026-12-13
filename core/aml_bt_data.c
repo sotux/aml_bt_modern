@@ -19,10 +19,6 @@
 
 #define pr_fmt(fmt) "aml_bt_data: " fmt
 
-/* Data channel management */
-static DEFINE_SPINLOCK(acl_channels_lock);
-static LIST_HEAD(acl_channels_list);
-
 /**
  * aml_bt_data_chan_add - Add ACL channel
  */
@@ -46,9 +42,9 @@ int aml_bt_data_chan_add(struct aml_bt_dev *dev, u16 handle,
 	memset(&chan->stats, 0, sizeof(chan->stats));
 
 	/* Store in device */
-	spin_lock_irq(&acl_channels_lock);
-	list_add(&chan->list, &acl_channels_list);
-	spin_unlock_irq(&acl_channels_lock);
+	spin_lock_irq(&dev->acl_channels_lock);
+	list_add(&chan->list, &dev->acl_channels);
+	spin_unlock_irq(&dev->acl_channels_lock);
 
 	aml_bt_dbg(dev,
 		   "Added ACL channel handle=0x%04x tx_mtu=%u rx_mtu=%u\n",
@@ -68,12 +64,12 @@ int aml_bt_data_chan_remove(struct aml_bt_dev *dev, u16 handle)
 	if (!dev)
 		return -EINVAL;
 
-	spin_lock_irq(&acl_channels_lock);
+	spin_lock_irq(&dev->acl_channels_lock);
 
-	list_for_each_entry_safe(chan, tmp, &acl_channels_list, list) {
+	list_for_each_entry_safe(chan, tmp, &dev->acl_channels, list) {
 		if (chan->handle == handle) {
 			list_del(&chan->list);
-			spin_unlock_irq(&acl_channels_lock);
+			spin_unlock_irq(&dev->acl_channels_lock);
 
 			aml_bt_dbg(dev, "Removed ACL channel handle=0x%04x\n",
 				   handle);
@@ -82,7 +78,7 @@ int aml_bt_data_chan_remove(struct aml_bt_dev *dev, u16 handle)
 		}
 	}
 
-	spin_unlock_irq(&acl_channels_lock);
+	spin_unlock_irq(&dev->acl_channels_lock);
 	return -ENOENT;
 }
 EXPORT_SYMBOL(aml_bt_data_chan_remove);
@@ -109,13 +105,10 @@ int aml_bt_data_send_acl(struct aml_bt_dev *dev, struct sk_buff *skb)
 		   handle, skb->len);
 
 	/* Queue for transmission */
-	skb_queue_tail(&dev->tx_queue, skb);
-
-	/* Trigger TX worker */
-	if (dev->workqueue)
-		queue_work(dev->workqueue, &dev->tx_work);
-
-	return 0;
+	if (dev->send)
+		return dev->send(dev, skb);
+	kfree_skb(skb);
+	return -ENODEV;
 }
 EXPORT_SYMBOL(aml_bt_data_send_acl);
 
@@ -141,8 +134,8 @@ int aml_bt_data_recv_acl(struct aml_bt_dev *dev, struct sk_buff *skb)
 		   handle, skb->len);
 
 	/* Update channel statistics */
-	spin_lock_irq(&acl_channels_lock);
-	list_for_each_entry(chan, &acl_channels_list, list) {
+	spin_lock_irq(&dev->acl_channels_lock);
+	list_for_each_entry(chan, &dev->acl_channels, list) {
 		if (chan->handle == handle) {
 			spin_lock(&chan->lock);
 			chan->stats.rx_pkts++;
@@ -151,7 +144,7 @@ int aml_bt_data_recv_acl(struct aml_bt_dev *dev, struct sk_buff *skb)
 			break;
 		}
 	}
-	spin_unlock_irq(&acl_channels_lock);
+	spin_unlock_irq(&dev->acl_channels_lock);
 
 	/* Send to HCI layer */
 	hci_recv_frame(dev->hdev, skb);
@@ -181,14 +174,10 @@ int aml_bt_data_send_sco(struct aml_bt_dev *dev, struct sk_buff *skb)
 		   "Sending SCO data handle=0x%04x len=%u\n",
 		   handle, skb->len);
 
-	/* Real-time transmission - queue with high priority */
-	skb_queue_head(&dev->tx_queue, skb);
-
-	/* Trigger TX worker */
-	if (dev->workqueue)
-		queue_work(dev->workqueue, &dev->tx_work);
-
-	return 0;
+	if (dev->send)
+		return dev->send(dev, skb);
+	kfree_skb(skb);
+	return -ENODEV;
 }
 EXPORT_SYMBOL(aml_bt_data_send_sco);
 
@@ -231,9 +220,9 @@ int aml_bt_data_get_chan_stats(struct aml_bt_dev *dev, u16 handle,
 	if (!dev || !tx_pkts || !rx_pkts || !tx_bytes || !rx_bytes)
 		return -EINVAL;
 
-	spin_lock_irq(&acl_channels_lock);
+	spin_lock_irq(&dev->acl_channels_lock);
 
-	list_for_each_entry(chan, &acl_channels_list, list) {
+	list_for_each_entry(chan, &dev->acl_channels, list) {
 		if (chan->handle == handle) {
 			spin_lock(&chan->lock);
 			*tx_pkts = chan->stats.tx_pkts;
@@ -242,12 +231,12 @@ int aml_bt_data_get_chan_stats(struct aml_bt_dev *dev, u16 handle,
 			*rx_bytes = chan->stats.rx_bytes;
 			spin_unlock(&chan->lock);
 
-			spin_unlock_irq(&acl_channels_lock);
+			spin_unlock_irq(&dev->acl_channels_lock);
 			return 0;
 		}
 	}
 
-	spin_unlock_irq(&acl_channels_lock);
+	spin_unlock_irq(&dev->acl_channels_lock);
 	return -ENOENT;
 }
 EXPORT_SYMBOL(aml_bt_data_get_chan_stats);
@@ -262,9 +251,9 @@ int aml_bt_data_clear_stats(struct aml_bt_dev *dev, u16 handle)
 	if (!dev)
 		return -EINVAL;
 
-	spin_lock_irq(&acl_channels_lock);
+	spin_lock_irq(&dev->acl_channels_lock);
 
-	list_for_each_entry(chan, &acl_channels_list, list) {
+	list_for_each_entry(chan, &dev->acl_channels, list) {
 		if (handle == 0 || chan->handle == handle) {
 			spin_lock(&chan->lock);
 			memset(&chan->stats, 0, sizeof(chan->stats));
@@ -275,7 +264,7 @@ int aml_bt_data_clear_stats(struct aml_bt_dev *dev, u16 handle)
 		}
 	}
 
-	spin_unlock_irq(&acl_channels_lock);
+	spin_unlock_irq(&dev->acl_channels_lock);
 
 	aml_bt_dbg(dev, "Statistics cleared handle=0x%04x\n", handle);
 
@@ -293,13 +282,13 @@ void aml_bt_data_cleanup(struct aml_bt_dev *dev)
 	if (!dev)
 		return;
 
-	spin_lock_irq(&acl_channels_lock);
+	spin_lock_irq(&dev->acl_channels_lock);
 
-	list_for_each_entry_safe(chan, tmp, &acl_channels_list, list) {
+	list_for_each_entry_safe(chan, tmp, &dev->acl_channels, list) {
 		list_del(&chan->list);
 	}
 
-	spin_unlock_irq(&acl_channels_lock);
+	spin_unlock_irq(&dev->acl_channels_lock);
 
 	aml_bt_dbg(dev, "Data channels cleaned up\n");
 }

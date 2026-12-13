@@ -24,6 +24,7 @@
 #include <net/bluetooth/hci_core.h>
 
 #include "../core/aml_bt.h"
+#include "../core/aml_bt_hci.h"
 
 /* SDIO device IDs */
 #define SDIO_VENDOR_ID_AML      0x8888
@@ -838,13 +839,9 @@ static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
         return -ENODEV;
     }
 
-    if (bt_cb(skb)->pkt_type == HCI_SCODATA_PKT) {
-        kfree_skb(skb);
-        return -ENOTSUPP;
-    }
-
     if (bt_cb(skb)->pkt_type != HCI_COMMAND_PKT &&
-        bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT) {
+        bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT &&
+        bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) {
         kfree_skb(skb);
         return -EINVAL;
     }
@@ -954,6 +951,8 @@ static void aml_bt_sdio_deliver_event(struct aml_bt_dev *dev,
         return;
     skb_put_data(skb, packet, len);
     hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
+    if (len >= 2)
+        aml_bt_cmd_process_event(dev, packet[0], skb);
     hci_recv_frame(dev->hdev, skb);
 }
 
@@ -965,6 +964,17 @@ static void aml_bt_sdio_deliver_acl(struct aml_bt_dev *dev,
         return;
     skb_put_data(skb, packet, len);
     hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
+    hci_recv_frame(dev->hdev, skb);
+}
+
+static void aml_bt_sdio_deliver_sco(struct aml_bt_dev *dev,
+                                     const u8 *packet, u32 len)
+{
+    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
+    if (!skb)
+        return;
+    skb_put_data(skb, packet, len);
+    hci_skb_pkt_type(skb) = HCI_SCODATA_PKT;
     hci_recv_frame(dev->hdev, skb);
 }
 
@@ -1062,7 +1072,8 @@ static void aml_bt_sdio_poll_work(struct work_struct *work)
                                       data->rx_event_size);
             event_diff -= consumed;
             type_consumed += 4;
-        } else if (type == HCI_ACLDATA_PKT) {
+        } else if (type == HCI_ACLDATA_PKT ||
+                   type == HCI_SCODATA_PKT) {
             u32 data_off = (data->rx_data_r -
                             data->rx_data_base +
                             data->rx_data_size) %
@@ -1089,7 +1100,10 @@ static void aml_bt_sdio_poll_work(struct work_struct *work)
                     pkt[4 + j] =
                         data_ring[(data_off + 8 + j) %
                                   data->rx_data_size];
-                aml_bt_sdio_deliver_acl(dev, pkt, 4 + dlen);
+                if (type == HCI_SCODATA_PKT)
+                    aml_bt_sdio_deliver_sco(dev, pkt, 4 + dlen);
+                else
+                    aml_bt_sdio_deliver_acl(dev, pkt, 4 + dlen);
                 kfree(pkt);
             }
             data->rx_data_r =

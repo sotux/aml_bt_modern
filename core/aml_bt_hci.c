@@ -81,7 +81,8 @@ void aml_bt_cmd_queue_cleanup(struct aml_bt_dev *dev)
 
 	list_for_each_entry_safe(entry, tmp, &q->active, list) {
 		list_del(&entry->list);
-		kfree_skb(entry->skb);
+		if (entry->skb)
+			kfree_skb(entry->skb);
 		devm_kfree(dev->dev, entry);
 	}
 
@@ -100,6 +101,7 @@ int aml_bt_cmd_send(struct aml_bt_dev *dev, struct sk_buff *skb, u8 flags)
 	struct aml_bt_cmd_entry *entry;
 	struct hci_command_hdr *hdr;
 	u16 opcode;
+	int ret;
 
 	if (!dev || !dev->cmd_queue || !skb)
 		return -EINVAL;
@@ -142,7 +144,17 @@ int aml_bt_cmd_send(struct aml_bt_dev *dev, struct sk_buff *skb, u8 flags)
 
 		/* Call transport layer */
 		if (dev->hdev->send) {
-			dev->hdev->send(dev->hdev, skb);
+			ret = dev->hdev->send(dev->hdev, skb);
+			if (ret) {
+				spin_lock_irq(&q->lock);
+				list_del(&entry->list);
+				q->num_pending--;
+				q->total_errors++;
+				spin_unlock_irq(&q->lock);
+				devm_kfree(dev->dev, entry);
+				return ret;
+			}
+			entry->skb = NULL;
 		} else {
 			aml_bt_err(dev, "No transport layer send function\n");
 			spin_lock_irq(&q->lock);

@@ -22,6 +22,7 @@
 #include <net/bluetooth/hci_core.h>
 
 #include "../core/aml_bt.h"
+#include "../core/aml_bt_hci.h"
 
 #define USB_VENDOR_ID_AML_EFUSE 0x1B8E
 #define USB_PRODUCT_ID_W1U_A    0x4C55
@@ -480,6 +481,8 @@ static void aml_bt_usb_deliver_event(struct aml_bt_dev *dev,
         return;
     skb_put_data(skb, packet, packet_len);
     hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
+    if (packet_len >= 2)
+        aml_bt_cmd_process_event(dev, packet[0], skb);
     hci_recv_frame(dev->hdev, skb);
 }
 
@@ -495,6 +498,21 @@ static void aml_bt_usb_deliver_acl(struct aml_bt_dev *dev,
         return;
     skb_put_data(skb, packet, packet_len);
     hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
+    hci_recv_frame(dev->hdev, skb);
+}
+
+static void aml_bt_usb_deliver_sco(struct aml_bt_dev *dev,
+                                   const u8 *packet, u32 packet_len)
+{
+    struct sk_buff *skb;
+
+    if (packet_len < 3)
+        return;
+    skb = bt_skb_alloc(packet_len, GFP_ATOMIC);
+    if (!skb)
+        return;
+    skb_put_data(skb, packet, packet_len);
+    hci_skb_pkt_type(skb) = HCI_SCODATA_PKT;
     hci_recv_frame(dev->hdev, skb);
 }
 
@@ -594,7 +612,8 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
                                              0x13c,
                                              usb_data->rx_event_size);
                     event_diff -= consumed;
-                } else if (type == HCI_ACLDATA_PKT) {
+                } else if (type == HCI_ACLDATA_PKT ||
+                           type == HCI_SCODATA_PKT) {
                     u32 data_off =
                         (usb_data->rx_data_r -
                          usb_data->rx_data_base +
@@ -626,7 +645,12 @@ static void aml_bt_usb_poll_work(struct work_struct *work)
                             pkt[4 + j] =
                                 data_ring[(data_off + 8 + j) %
                                           usb_data->rx_data_size];
-                        aml_bt_usb_deliver_acl(dev, pkt, 4 + dlen);
+                        if (type == HCI_SCODATA_PKT)
+                            aml_bt_usb_deliver_sco(dev, pkt,
+                                                   4 + dlen);
+                        else
+                            aml_bt_usb_deliver_acl(dev, pkt,
+                                                   4 + dlen);
                         kfree(pkt);
                     }
                     usb_data->rx_data_r =

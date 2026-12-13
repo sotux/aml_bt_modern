@@ -12,6 +12,8 @@
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/completion.h>
+#include <linux/gpio/consumer.h>
+#include <linux/pm_wakeup.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -32,6 +34,27 @@ enum aml_bt_transport {
     AML_BT_USB = 0,
     AML_BT_SDIO = 1,
     AML_BT_UART = 2,
+};
+
+struct aml_bt_config {
+    u32 chip_type;
+    u32 power_on;
+    u32 recovery;
+    u32 bt_sink;
+    u32 antenna;
+    u32 firmware_mode;
+    u32 pin_mux;
+    u32 br_digit_gain;
+    u32 edr_digit_gain;
+    u32 fwlog;
+    u32 factory;
+    u32 system;
+    u32 can_switch_sbt;
+    u32 isolation;
+    u32 manf_cnt;
+    u8 mac[6];
+    u8 apcf_manf_data[256];
+    u8 w1u_manf_data[16][16];
 };
 
 /* Device state flags */
@@ -85,6 +108,12 @@ struct aml_bt_dev {
     struct regulator *vddio;
     struct gpio_desc *reset_gpio;
     struct gpio_desc *enable_gpio;
+    struct gpio_desc *btwakeup_gpio;
+    struct gpio_desc *hostwake_gpio;
+    int wake_irq;
+    struct wakeup_source *wakeup_source;
+    struct work_struct wake_work;
+    struct aml_bt_config config;
     
     /* Firmware management */
     const struct firmware *fw;
@@ -99,6 +128,8 @@ struct aml_bt_dev {
     /* RX/TX buffers */
     struct sk_buff_head rx_queue;
     struct sk_buff_head tx_queue;
+    struct list_head acl_channels;
+    spinlock_t acl_channels_lock;
     
     /* Statistics */
     struct {
@@ -146,6 +177,9 @@ int aml_bt_unregister_device(struct aml_bt_dev *dev);
 int aml_bt_open(struct hci_dev *hdev);
 int aml_bt_close(struct hci_dev *hdev);
 int aml_bt_send(struct hci_dev *hdev, struct sk_buff *skb);
+int aml_bt_setup(struct hci_dev *hdev);
+int aml_bt_shutdown(struct hci_dev *hdev);
+int aml_bt_flush(struct hci_dev *hdev);
 
 /* Common utilities */
 int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
@@ -160,6 +194,7 @@ int aml_bt_resume(struct device *dev);
 int aml_bt_load_firmware(struct aml_bt_dev *dev);
 void aml_bt_release_firmware(struct aml_bt_dev *dev);
 int aml_bt_dev_reset(struct aml_bt_dev *dev);
+int aml_bt_load_config(struct aml_bt_dev *dev);
 
 /* Interrupt handling */
 irqreturn_t aml_bt_irq_handler(int irq, void *data);

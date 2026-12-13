@@ -13,9 +13,13 @@
 #include <linux/of_gpio.h>
 #include <linux/clk.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/workqueue.h>
+#include <linux/pm_wakeup.h>
 
 #include "aml_bt.h"
 #include "aml_bt_dt.h"
+#include "aml_bt_pm.h"
 
 #define pr_fmt(fmt) "aml_bt_dt: " fmt
 
@@ -183,6 +187,28 @@ struct clk *aml_bt_get_clk(struct device *dev, const char *name)
 }
 EXPORT_SYMBOL(aml_bt_get_clk);
 
+static void aml_bt_wake_work(struct work_struct *work)
+{
+	struct aml_bt_dev *dev =
+		container_of(work, struct aml_bt_dev, wake_work);
+
+	if (dev->wakeup_source)
+		__pm_stay_awake(dev->wakeup_source);
+	aml_bt_wakeup_irq(dev);
+	if (dev->wakeup_source)
+		__pm_relax(dev->wakeup_source);
+}
+
+static irqreturn_t aml_bt_wakeup_isr(int irq, void *data)
+{
+	struct aml_bt_dev *dev = data;
+
+	if (!dev)
+		return IRQ_NONE;
+	queue_work(dev->workqueue, &dev->wake_work);
+	return IRQ_HANDLED;
+}
+
 /**
  * aml_bt_parse_dt - Parse device tree
  */
@@ -191,7 +217,7 @@ int aml_bt_parse_dt(struct device_node *node, struct aml_bt_dev *dev)
 	int platform_type;
 	int irq;
 	unsigned long clk_rate;
-	struct gpio_desc *reset_gpio, *enable_gpio;
+	struct gpio_desc *reset_gpio, *enable_gpio, *btwakeup_gpio, *hostwake_gpio;
 	struct clk *clk_core, *clk_peri;
 	char fw_name[256];
 
@@ -240,6 +266,32 @@ int aml_bt_parse_dt(struct device_node *node, struct aml_bt_dev *dev)
 	enable_gpio = aml_bt_get_gpio(dev->dev, "enable");
 	if (!IS_ERR_OR_NULL(enable_gpio))
 		dev->enable_gpio = enable_gpio;
+	else {
+		enable_gpio = aml_bt_get_gpio(dev->dev, "bt_en");
+		if (!IS_ERR_OR_NULL(enable_gpio))
+			dev->enable_gpio = enable_gpio;
+	}
+
+	btwakeup_gpio = aml_bt_get_gpio(dev->dev, "btwakeup");
+	if (!IS_ERR_OR_NULL(btwakeup_gpio)) {
+		dev->btwakeup_gpio = btwakeup_gpio;
+		dev->wake_irq = gpiod_to_irq(btwakeup_gpio);
+		if (dev->wake_irq >= 0 && dev->workqueue) {
+			INIT_WORK(&dev->wake_work, aml_bt_wake_work);
+			if (!request_irq(dev->wake_irq, aml_bt_wakeup_isr,
+					 IRQF_TRIGGER_FALLING,
+					 "aml_bt_wakeup", dev)) {
+				device_init_wakeup(dev->dev, true);
+				dev->wakeup_source =
+					wakeup_source_register(dev->dev,
+							       "aml_bt_wakeup");
+			}
+		}
+	}
+
+	hostwake_gpio = aml_bt_get_gpio(dev->dev, "hostwake");
+	if (!IS_ERR_OR_NULL(hostwake_gpio))
+		dev->hostwake_gpio = hostwake_gpio;
 
 	/* Get firmware name */
 	if (aml_bt_get_firmware_name(node, fw_name, sizeof(fw_name)) == 0) {

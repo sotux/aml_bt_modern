@@ -10,6 +10,8 @@
 #include <linux/device.h>
 #include <linux/pm.h>
 #include <linux/timer.h>
+#include <linux/clk.h>
+#include <linux/gpio/consumer.h>
 
 #include "aml_bt.h"
 #include "aml_bt_pm.h"
@@ -113,15 +115,17 @@ int aml_bt_enter_sleep(struct aml_bt_dev *dev)
 
 	spin_unlock_irq(&pm->lock);
 
+	if (dev->hdev)
+		hci_suspend_dev(dev->hdev);
+
 	aml_bt_info(dev, "Entering sleep mode (active: %llums)\n",
 		    pm->stats.active_time);
-
-	/* TODO: Actual power down sequence
-	 * - Save register state
-	 * - Disable interrupts (except wakeup)
-	 * - Lower clock frequency
-	 * - Disable peripheral clocks
-	 */
+	if (dev->enable_gpio)
+		gpiod_set_value_cansleep(dev->enable_gpio, 0);
+	if (dev->clk_core)
+		clk_disable_unprepare(dev->clk_core);
+	if (dev->clk_peri)
+		clk_disable_unprepare(dev->clk_peri);
 
 	return 0;
 }
@@ -159,15 +163,17 @@ int aml_bt_exit_sleep(struct aml_bt_dev *dev)
 
 	spin_unlock_irq(&pm->lock);
 
+	if (dev->hdev)
+		hci_resume_dev(dev->hdev);
+
 	aml_bt_info(dev, "Exiting sleep mode (sleep: %llums)\n",
 		    pm->stats.sleep_time);
-
-	/* TODO: Actual power up sequence
-	 * - Restore clock frequency
-	 * - Enable peripheral clocks
-	 * - Restore register state
-	 * - Re-enable interrupts
-	 */
+	if (dev->clk_core)
+		clk_prepare_enable(dev->clk_core);
+	if (dev->clk_peri)
+		clk_prepare_enable(dev->clk_peri);
+	if (dev->enable_gpio)
+		gpiod_set_value_cansleep(dev->enable_gpio, 1);
 
 	return 0;
 }
