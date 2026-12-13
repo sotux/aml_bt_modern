@@ -1451,7 +1451,7 @@ int aml_driv_attach( struct drv_private *drv_priv, struct wifi_mac *wmac)
     drv_priv->drv_config.cfg_aggr_prot = DEFAULT_TXAGG_PROT;
     drv_priv->drv_config.cfg_disratecontrol = DEFAULT_RATECONTROL_DIS;
     drv_priv->drv_config.cfg_haswme = DEFAULT_WMMSUPPORT;
-    drv_priv->drv_config.cfg_dynamic_bw = ~DEFAULT_SUPPORT_DYNAMIC_BW;
+    drv_priv->drv_config.cfg_dynamic_bw = DEFAULT_SUPPORT_DYNAMIC_BW;
     drv_priv->drv_config.cfg_wifi_bt_coexist_support = DEFAULT_SUPPORT_WIFI_BT_COEXIST;
 
     /* 11n Capabilities */
