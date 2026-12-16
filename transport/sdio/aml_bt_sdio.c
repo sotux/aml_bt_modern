@@ -1207,6 +1207,9 @@ resched:
 static int aml_bt_sdio_open(struct aml_bt_dev *dev)
 {
     struct aml_bt_sdio_data *sdio_data = dev->priv;
+    bool map_enabled = false;
+    bool bt_enabled = false;
+    bool irq_claimed = false;
     int ret;
 
     if (!sdio_data || !sdio_data->func)
@@ -1239,7 +1242,8 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
             ret = sdio_set_block_size(sdio_data->map_func, 512);
         sdio_release_host(sdio_data->map_func);
         if (ret)
-            return ret;
+            goto err_cleanup;
+        map_enabled = true;
     }
     if (sdio_data->bt_func && aml_bt_sdio_owns_func(dev, sdio_data->bt_func)) {
         sdio_claim_host(sdio_data->bt_func);
@@ -1248,7 +1252,8 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
             ret = sdio_set_block_size(sdio_data->bt_func, 512);
         sdio_release_host(sdio_data->bt_func);
         if (ret)
-            return ret;
+            goto err_cleanup;
+        bt_enabled = true;
     }
 
     /* Register interrupt handler without touching unknown chip registers */
@@ -1256,16 +1261,17 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     ret = sdio_claim_irq(sdio_data->func, aml_bt_sdio_irq_handler);
     if (ret) {
         aml_bt_err(dev, "Failed to register IRQ handler: %d\n", ret);
-        sdio_disable_func(sdio_data->func);
         sdio_release_host(sdio_data->func);
-        return ret;
+        goto err_cleanup;
     }
-
+    irq_claimed = true;
     sdio_release_host(sdio_data->func);
 
     ret = aml_bt_sdio_load_firmware(dev);
-    if (ret)
-        return ret;
+    if (ret) {
+        aml_bt_err(dev, "Failed to load/start SDIO firmware: %d\n", ret);
+        goto err_cleanup;
+    }
 
     sdio_data->rx_type_r = sdio_data->rx_event_base + 0x3c;
     sdio_data->rx_event_r = sdio_data->rx_event_base + 0x13c;
@@ -1279,6 +1285,24 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     aml_bt_info(dev, "SDIO transport opened with firmware and HCI ring support\n");
 
     return 0;
+
+err_cleanup:
+    if (irq_claimed) {
+        sdio_claim_host(sdio_data->func);
+        sdio_release_irq(sdio_data->func);
+        sdio_release_host(sdio_data->func);
+    }
+    if (bt_enabled) {
+        sdio_claim_host(sdio_data->bt_func);
+        sdio_disable_func(sdio_data->bt_func);
+        sdio_release_host(sdio_data->bt_func);
+    }
+    if (map_enabled) {
+        sdio_claim_host(sdio_data->map_func);
+        sdio_disable_func(sdio_data->map_func);
+        sdio_release_host(sdio_data->map_func);
+    }
+    return ret;
 }
 
 /**
