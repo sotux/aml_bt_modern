@@ -59,6 +59,26 @@ static struct sdio_func *aml_priv_to_func(int func_n)
     return w1_g_w1_hwif_sdio.sdio_func_if[func_n];
 }
 
+static void aml_w1_sdio_sync_bt_func(struct sdio_func *func)
+{
+    struct sdio_func *bt_func = NULL;
+    int i;
+
+    if (!func || !func->card)
+        return;
+
+    for (i = 0; i < func->card->sdio_funcs; i++) {
+        if (func->card->sdio_func[i] &&
+            func->card->sdio_func[i]->num == SDIO_FUNC5) {
+            bt_func = func->card->sdio_func[i];
+            break;
+        }
+    }
+
+    if (bt_func)
+        w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC5] = bt_func;
+}
+
 static bool aml_w1_sdio_func_ready(int func_num)
 {
     struct sdio_func *func;
@@ -888,6 +908,10 @@ static int aml_w1_sdio_probe(struct sdio_func *func, const struct sdio_device_id
 {
     int ret = 0;
     static struct sdio_func sdio_func_0;
+
+    aml_w1_sdio_sync_bt_func(func);
+    if (func->num == SDIO_FUNC5)
+        return -ENODEV;
 
     sdio_claim_host(func);
     ret = sdio_enable_func(func);
