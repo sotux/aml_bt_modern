@@ -257,21 +257,40 @@ static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
     return ret;
 }
 
+static int aml_bt_sdio_inc_write(struct aml_bt_sdio_data *data,
+                                 struct sdio_func *func,
+                                 u32 addr, const void *buf, u32 len)
+{
+    int ret;
+
+    if (!func || !data->dma_buf || !data->dma_buf_size)
+        return -ENODEV;
+    if (len > data->dma_buf_size)
+        return -EINVAL;
+
+    memcpy(data->dma_buf, buf, len);
+
+    sdio_claim_host(func);
+    ret = sdio_memcpy_toio(func, addr & 0x1ffff, data->dma_buf, len);
+    sdio_release_host(func);
+    return ret;
+}
+
 static int aml_bt_sdio_write_map_word(struct aml_bt_sdio_data *data,
                                       u32 address, u32 value)
 {
     if (!data->map_func)
         return -ENODEV;
-    return aml_bt_sdio_xfer_write(data, data->map_func, address,
-                                  &value, sizeof(value));
+    return aml_bt_sdio_inc_write(data, data->map_func, address,
+                                 &value, sizeof(value));
 }
 
 static int aml_bt_sdio_set_base(struct aml_bt_sdio_data *data, u32 base)
 {
     if (!data->map_func)
         return -ENODEV;
-    return aml_bt_sdio_xfer_write(data, data->map_func,
-                                  data->bt_base_reg, &base, sizeof(base));
+    return aml_bt_sdio_inc_write(data, data->map_func,
+                                 data->bt_base_reg, &base, sizeof(base));
 }
 
 static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
