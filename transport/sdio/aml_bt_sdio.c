@@ -431,6 +431,12 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         dccm_size = aml_bt_sdio_le32(fw->data + 8);
     }
 
+    if (dccm_size == 0x0cc0006f) {
+        data->firmware_started = true;
+        aml_bt_info(dev, "firmware has no SRAM image to download, skipping\n");
+        goto out;
+    }
+
     if (add_size) {
         if (fw->size < iccm_total + add_size + 0x10000 + 12) {
             aml_bt_err(dev, "firmware size invalid (add): %zu\n", fw->size);
@@ -1449,7 +1455,8 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     else if (dev->platform == AML_BT_W2)
         strlcpy(dev->fw_name, "aml/w2_bt_fw_uart.bin",
                 sizeof(dev->fw_name));
-    else if (id && id->vendor == SDIO_VENDOR_ID_AML_EFUSE)
+    else if (dev->platform == AML_BT_W1U ||
+             (id && id->vendor == SDIO_VENDOR_ID_AML_EFUSE))
         strlcpy(dev->fw_name, "aml/w1u_bt_fw_uart.bin",
                 sizeof(dev->fw_name));
     else
