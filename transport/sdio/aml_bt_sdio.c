@@ -506,6 +506,11 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         }
     }
 
+    if (dev->platform == AML_BT_W1U && add_size) {
+        aml_bt_info(dev, "W1U: skipping ICCM/DCCM download (ROM + ADD patch)\n");
+        goto post_download;
+    }
+
     aml_bt_info(dev, "downloading ICCM: addr=%#x len=%#x\n",
                 AML_BT_W1_ICCM_BASE + rom_size, iccm_len);
     ret = aml_bt_sdio_download_block(data,
@@ -525,6 +530,21 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         goto out;
     }
 
+post_download:
+    aml_bt_info(dev, "fw download done, starting BT core\n");
+
+    ret = aml_bt_sdio_read_word(data, 0xf000d4, &reg);
+    if (ret) {
+        aml_bt_err(dev, "read AON_A53 failed: %d\n", ret);
+        goto out;
+    }
+    reg &= ~BIT(23);
+    reg |= (dev->config.system & 1) << 23;
+    ret = aml_bt_sdio_write_word(data, 0xf000d4, reg);
+    if (ret) {
+        aml_bt_err(dev, "write AON_A53 failed: %d\n", ret);
+        goto out;
+    }
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_RAM_PD, 0);
     if (ret) {
         aml_bt_err(dev, "write RAM_PD failed: %d\n", ret);
