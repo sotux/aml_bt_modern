@@ -62,7 +62,7 @@ static struct sdio_func *aml_priv_to_func(int func_n)
 static void aml_w1_sdio_sync_bt_func(struct sdio_func *func)
 {
     struct sdio_func *bt_func = NULL;
-    int i;
+    int i, ret;
 
     if (!func || !func->card)
         return;
@@ -75,8 +75,19 @@ static void aml_w1_sdio_sync_bt_func(struct sdio_func *func)
         }
     }
 
-    if (bt_func)
-        w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC5] = bt_func;
+    if (!bt_func)
+        return;
+
+    w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC5] = bt_func;
+
+    sdio_claim_host(bt_func);
+    ret = sdio_enable_func(bt_func);
+    if (!ret)
+        sdio_set_block_size(bt_func, 512);
+    sdio_release_host(bt_func);
+
+    if (ret)
+        pr_err("%s: failed to enable SDIO func5: %d\n", __func__, ret);
 }
 
 static bool aml_w1_sdio_func_ready(int func_num)

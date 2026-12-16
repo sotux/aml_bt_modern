@@ -360,27 +360,38 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
     if (!dev->fw_name[0])
         return 0;
     ret = request_firmware(&fw, dev->fw_name, dev->dev);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "request_firmware(%s) failed: %d\n",
+                   dev->fw_name, ret);
         return ret;
+    }
 
     if (fw->size < 8) {
+        aml_bt_err(dev, "firmware %s too small: %zu\n",
+                   dev->fw_name, fw->size);
         ret = -EINVAL;
         goto out;
     }
 
     ret = aml_bt_sdio_setup_map(data);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "setup_map failed: %d\n", ret);
         goto out;
+    }
 
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
                                  (7 << 16) | 7);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "dev_reset stage1 failed: %d\n", ret);
         goto out;
+    }
     msleep(1);
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
                                  (4 << 16) | 4);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "dev_reset stage2 failed: %d\n", ret);
         goto out;
+    }
     msleep(1);
 
     iccm_total = aml_bt_sdio_le32(fw->data);
@@ -400,6 +411,7 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
 
     if (add_size) {
         if (fw->size < iccm_total + add_size + 0x10000 + 12) {
+            aml_bt_err(dev, "firmware size invalid (add): %zu\n", fw->size);
             ret = -EINVAL;
             goto out;
         }
@@ -409,17 +421,22 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
 
         ret = aml_bt_sdio_write_map_word(
             data, 0x8150, AML_BT_W1_ADD_BASE & 0xfffe0000);
-        if (ret)
+        if (ret) {
+            aml_bt_err(dev, "write map word failed: %d\n", ret);
             goto out;
+        }
         ret = aml_bt_sdio_download_block(data,
                                          AML_BT_W1_ADD_BASE,
                                          add, add_size);
-        if (ret)
+        if (ret) {
+            aml_bt_err(dev, "download ADD block failed: %d\n", ret);
             goto out;
+        }
         iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
         dccm_len = AML_BT_W1_DCCM_SIZE;
     } else {
         if (fw->size < rom_size + 8) {
+            aml_bt_err(dev, "firmware size invalid (rom): %zu\n", fw->size);
             ret = -EINVAL;
             goto out;
         }
@@ -428,6 +445,8 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
         dccm_len = dccm_size;
         if (fw->size < rom_size + 8 + iccm_len + dccm_len) {
+            aml_bt_err(dev, "firmware size invalid (iccm/dccm): size=%zu need=%u\n",
+                       fw->size, rom_size + 8 + iccm_len + dccm_len);
             ret = -EINVAL;
             goto out;
         }
@@ -436,26 +455,38 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
     ret = aml_bt_sdio_download_block(data,
                                      AML_BT_W1_ICCM_BASE + rom_size,
                                      iccm, iccm_len);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "download ICCM failed: %d\n", ret);
         goto out;
+    }
     ret = aml_bt_sdio_download_block(data,
                                      AML_BT_W1_DCCM_BASE,
                                      dccm, dccm_len);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "download DCCM failed: %d\n", ret);
         goto out;
+    }
 
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_RAM_PD, 0);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "write RAM_PD failed: %d\n", ret);
         goto out;
+    }
     ret = aml_bt_sdio_read_word(data, AML_BT_REG_PMU_POWER_CFG, &reg);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "read PMU_POWER_CFG failed: %d\n", ret);
         goto out;
+    }
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_PMU_POWER_CFG, reg);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "write PMU_POWER_CFG failed: %d\n", ret);
         goto out;
+    }
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET, 0);
-    if (ret)
+    if (ret) {
+        aml_bt_err(dev, "dev_reset release failed: %d\n", ret);
         goto out;
+    }
     msleep(50);
     data->firmware_started = true;
     aml_bt_info(dev, "Amlogic SDIO firmware downloaded and started\n");
@@ -1207,8 +1238,6 @@ resched:
 static int aml_bt_sdio_open(struct aml_bt_dev *dev)
 {
     struct aml_bt_sdio_data *sdio_data = dev->priv;
-    bool map_enabled = false;
-    bool bt_enabled = false;
     bool irq_claimed = false;
     int ret;
 
@@ -1243,7 +1272,6 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
         sdio_release_host(sdio_data->map_func);
         if (ret)
             goto err_cleanup;
-        map_enabled = true;
     }
     if (sdio_data->bt_func && aml_bt_sdio_owns_func(dev, sdio_data->bt_func)) {
         sdio_claim_host(sdio_data->bt_func);
@@ -1253,7 +1281,6 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
         sdio_release_host(sdio_data->bt_func);
         if (ret)
             goto err_cleanup;
-        bt_enabled = true;
     }
 
     /* Register interrupt handler without touching unknown chip registers */
@@ -1292,16 +1319,11 @@ err_cleanup:
         sdio_release_irq(sdio_data->func);
         sdio_release_host(sdio_data->func);
     }
-    if (bt_enabled) {
-        sdio_claim_host(sdio_data->bt_func);
-        sdio_disable_func(sdio_data->bt_func);
-        sdio_release_host(sdio_data->bt_func);
-    }
-    if (map_enabled) {
-        sdio_claim_host(sdio_data->map_func);
-        sdio_disable_func(sdio_data->map_func);
-        sdio_release_host(sdio_data->map_func);
-    }
+    /*
+     * Do not disable bt_func/map_func here. On W1/W1U, function 5
+     * (bt_func) and function 1 (map_func) are shared with the Wi-Fi
+     * SDIO stack, which relies on them remaining enabled.
+     */
     return ret;
 }
 
@@ -1333,16 +1355,7 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
     sdio_release_irq(sdio_data->func);
     sdio_release_host(sdio_data->func);
 
-    if (sdio_data->bt_func && aml_bt_sdio_owns_func(dev, sdio_data->bt_func)) {
-        sdio_claim_host(sdio_data->bt_func);
-        sdio_disable_func(sdio_data->bt_func);
-        sdio_release_host(sdio_data->bt_func);
-    }
-    if (sdio_data->map_func && aml_bt_sdio_owns_func(dev, sdio_data->map_func)) {
-        sdio_claim_host(sdio_data->map_func);
-        sdio_disable_func(sdio_data->map_func);
-        sdio_release_host(sdio_data->map_func);
-    }
+    /* bt_func/map_func are shared with the Wi-Fi SDIO stack; keep enabled */
 
     aml_bt_info(dev, "SDIO transport closed (IRQs: %u, RX errors: %u, TX errors: %u)\n",
                 sdio_data->irq_count, sdio_data->rx_errors, sdio_data->tx_errors);
