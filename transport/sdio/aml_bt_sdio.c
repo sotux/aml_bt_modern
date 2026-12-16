@@ -361,6 +361,7 @@ static int aml_bt_sdio_download_block(struct aml_bt_sdio_data *data,
             goto out;
         }
         off += chunk;
+        pr_info("aml_bt_sdio: download 0x%x at 0x%08x ok\n", chunk, target);
     }
 
 out:
@@ -415,6 +416,7 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         goto out;
     }
     msleep(1);
+    aml_bt_info(dev, "DEV_RESET done\n");
 
     iccm_total = aml_bt_sdio_le32(fw->data);
     dccm_size = aml_bt_sdio_le32(fw->data + 4);
@@ -437,6 +439,9 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         goto out;
     }
 
+    aml_bt_info(dev, "fw parsed: iccm=%#x add=%#x dccm=%#x size=%zu\n",
+                iccm_total, add_size, dccm_size, fw->size);
+
     if (add_size) {
         if (fw->size < iccm_total + add_size + 0x10000 + 12) {
             aml_bt_err(dev, "firmware size invalid (add): %zu\n", fw->size);
@@ -447,6 +452,8 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         add = fw->data + iccm_total + 12;
         dccm = fw->data + iccm_total + add_size + 12;
 
+        aml_bt_info(dev, "downloading ADD block: addr=%#x len=%#x\n",
+                    AML_BT_W1_ADD_BASE, add_size);
         ret = aml_bt_sdio_write_map_word(
             data, 0x8150, AML_BT_W1_ADD_BASE & 0xfffe0000);
         if (ret) {
@@ -480,6 +487,8 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         }
     }
 
+    aml_bt_info(dev, "downloading ICCM: addr=%#x len=%#x\n",
+                AML_BT_W1_ICCM_BASE + rom_size, iccm_len);
     ret = aml_bt_sdio_download_block(data,
                                      AML_BT_W1_ICCM_BASE + rom_size,
                                      iccm, iccm_len);
@@ -487,6 +496,8 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         aml_bt_err(dev, "download ICCM failed: %d\n", ret);
         goto out;
     }
+    aml_bt_info(dev, "downloading DCCM: addr=%#x len=%#x\n",
+                AML_BT_W1_DCCM_BASE, dccm_len);
     ret = aml_bt_sdio_download_block(data,
                                      AML_BT_W1_DCCM_BASE,
                                      dccm, dccm_len);
@@ -1326,6 +1337,7 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     }
     irq_claimed = true;
     sdio_release_host(sdio_data->func);
+    aml_bt_info(dev, "SDIO IRQ registered, loading firmware\n");
 
     ret = aml_bt_sdio_load_firmware(dev);
     if (ret) {
