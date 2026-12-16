@@ -93,6 +93,7 @@ struct aml_bt_sdio_data {
     struct sdio_func *func;
     struct sdio_func *bt_func;
     struct sdio_func *map_func;
+    struct sdio_func *sram_func;
     struct mutex sdio_lock;
     struct delayed_work poll_work;
     bool firmware_started;
@@ -209,39 +210,82 @@ static int aml_bt_sdio_write_func(struct aml_bt_sdio_data *data,
     return ret;
 }
 
+static int aml_bt_sdio_small_read(struct sdio_func *func, u32 addr,
+                                  void *buf, u32 len)
+{
+    int ret;
+
+    sdio_claim_host(func);
+    if (len > 8)
+        ret = sdio_memcpy_fromio(func, buf, addr & 0x1ffff, len);
+    else
+        ret = sdio_readsb(func, buf, addr & 0x1ffff, len);
+    sdio_release_host(func);
+    return ret;
+}
+
+static int aml_bt_sdio_small_write(struct sdio_func *func, u32 addr,
+                                   const void *buf, u32 len)
+{
+    int ret;
+
+    sdio_claim_host(func);
+    if (len > 8)
+        ret = sdio_memcpy_toio(func, addr & 0x1ffff, (void *)buf, len);
+    else
+        ret = sdio_writesb(func, addr & 0x1ffff, (void *)buf, len);
+    sdio_release_host(func);
+    return ret;
+}
+
 static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
 {
-    struct sdio_func *map = data->map_func;
+    struct sdio_func *reg_func = data->sram_func ?
+                                data->sram_func : data->map_func;
     u32 misc;
     int ret = 0;
 
-    if (!map)
+    if (!reg_func)
         return -ENODEV;
 
-    sdio_claim_host(map);
-    misc = sdio_readl(map, data->misc_ctrl_reg, &ret);
+    ret = aml_bt_sdio_small_read(reg_func, data->misc_ctrl_reg,
+                                 &misc, sizeof(misc));
     if (ret)
-        goto out;
+        return ret;
     if (!(misc & BIT(data->bt_misc_disable_bit))) {
         misc |= BIT(data->bt_misc_disable_bit);
-        sdio_writel(map, misc, data->misc_ctrl_reg, &ret);
-        if (ret)
-            goto out;
+        ret = aml_bt_sdio_small_write(reg_func, data->misc_ctrl_reg,
+                                      &misc, sizeof(misc));
     }
-out:
-    sdio_release_host(map);
     return ret;
 }
 
 static int aml_bt_sdio_write_map_word(struct aml_bt_sdio_data *data,
                                       u32 address, u32 value)
 {
-    int ret = 0;
+    int ret;
 
     if (!data->map_func)
         return -ENODEV;
+
     sdio_claim_host(data->map_func);
-    sdio_writel(data->map_func, value, address, &ret);
+    ret = sdio_memcpy_toio(data->map_func, address & 0x1ffff,
+                           &value, sizeof(value));
+    sdio_release_host(data->map_func);
+    return ret;
+}
+
+static int aml_bt_sdio_set_base(struct aml_bt_sdio_data *data, u32 base)
+{
+    int ret;
+
+    if (!data->map_func)
+        return -ENODEV;
+
+    sdio_claim_host(data->map_func);
+    ret = sdio_memcpy_toio(data->map_func,
+                           data->bt_base_reg & 0x1ffff,
+                           &base, sizeof(base));
     sdio_release_host(data->map_func);
     return ret;
 }
@@ -249,21 +293,18 @@ static int aml_bt_sdio_write_map_word(struct aml_bt_sdio_data *data,
 static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
                                      u32 address, const u8 *buf, u32 len)
 {
-    struct sdio_func *map = data->map_func;
     struct sdio_func *bt = data->bt_func;
     u32 base = address & 0xfffe0000;
     u32 offset = address & 0x1ffff;
-    int ret = 0;
+    int ret;
 
-    if (!map || !bt)
+    if (!data->map_func || !bt)
         return -ENODEV;
 
     mutex_lock(&data->sdio_lock);
-    sdio_claim_host(map);
-    sdio_writel(map, base, data->bt_base_reg, &ret);
+    ret = aml_bt_sdio_set_base(data, base);
     if (!ret)
-        ret = sdio_memcpy_toio(bt, offset, (void *)buf, len);
-    sdio_release_host(map);
+        ret = aml_bt_sdio_small_write(bt, offset, buf, len);
     mutex_unlock(&data->sdio_lock);
     return ret;
 }
@@ -271,21 +312,18 @@ static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
 static int aml_bt_sdio_map_and_read(struct aml_bt_sdio_data *data,
                                     u32 address, u8 *buf, u32 len)
 {
-    struct sdio_func *map = data->map_func;
     struct sdio_func *bt = data->bt_func;
     u32 base = address & 0xfffe0000;
     u32 offset = address & 0x1ffff;
-    int ret = 0;
+    int ret;
 
-    if (!map || !bt)
+    if (!data->map_func || !bt)
         return -ENODEV;
 
     mutex_lock(&data->sdio_lock);
-    sdio_claim_host(map);
-    sdio_writel(map, base, data->bt_base_reg, &ret);
+    ret = aml_bt_sdio_set_base(data, base);
     if (!ret)
-        ret = sdio_memcpy_fromio(bt, buf, offset, len);
-    sdio_release_host(map);
+        ret = aml_bt_sdio_small_read(bt, offset, buf, len);
     mutex_unlock(&data->sdio_lock);
     return ret;
 }
@@ -1441,8 +1479,9 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     if (dev->platform == AML_BT_W1 ||
         dev->platform == AML_BT_W1U) {
         sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 5);
+        sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
         sdio_data->bt_base_reg = 0x8150;
-        sdio_data->misc_ctrl_reg = 0xa05080;
+        sdio_data->misc_ctrl_reg = 0x5080;
         sdio_data->bt_misc_disable_bit = 23;
         sdio_data->rx_event_base = 0x93b260;
         sdio_data->rx_data_base = 0x938000;
@@ -1454,7 +1493,7 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     } else {
         sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 7);
         sdio_data->bt_base_reg = 0x8170;
-        sdio_data->misc_ctrl_reg = 0xa05080;
+        sdio_data->misc_ctrl_reg = 0x5080;
         sdio_data->bt_misc_disable_bit = 25;
         sdio_data->rx_event_base = 0x514000;
         sdio_data->rx_data_base = 0x500000;
