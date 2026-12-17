@@ -217,7 +217,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
   3. `TCI_UPDATE_UART_BAUDRATE (0xfef2)`，参数 `[0x28,0x01,0xa3,0x00,0x09,0x70,0x00,0x00]`（写 `0x00a30128=0x00007009`），关闭流控后主机切 4M 再开流控；随后 TCI 写 `0xa70014=0x01000000`（bit24 置位，旧代码字节为 `00 00 00 01`）、`0xf03050=0` 并回读验证；
   4. `TCI_DOWNLOAD_BT_FW (0xfef3)` 以 248 字节包下载 ICCM 到 `0x000000+ROM_BASE`、DCCM 到 `0xd00000`；
   5. 写 `0xa70014=0`（清除 bit24，disable_event）、写 `0xf03040`（RF 参数：antenna<<28 / sink<<25）、写 `0xa7000c=0x08000000`、通过 `0xfef2` 写 `0xf03058=0x700` 启动 CPU、msleep(600)；
-  6. `HCI_VSC_WRITE_BD_ADDR (0xfc1a)` 写随机 BDADDR（旧工具优先级：efuse → `/etc/bluetooth/aml/bt_addr` → `/dev/urandom`，固定 22:22 前缀）；
+  6. `HCI_VSC_WRITE_BD_ADDR (0xfc1a)` 写 BDADDR（优先级：`aml_bt.conf` MAC → W1 eFuse BT MAC → `/etc/bluetooth/aml/bt_addr` / CoreELEC `/storage/.config/bt_addr` → 随机 22:22 前缀并持久化）；
   7. `HCI_OP_RESET`；注册 H4 `hci_dev`（Bus=UART），TX 走 tty write，RX ldisc 解析后 `hci_recv_frame()`。
 - **旧工具对应**：`aml_hciattach` 的 `aml_init()` 还执行 `amlbt_get_mod()`、`amlbt_load_conf()`、`hw_config_set_rf_params()`（读 `aml_bt_rf.txt`/`a2dp_mode_cfg.txt`）、`W1U` 需先打开 `/dev/stpbt` 触发 SDIO 补丁、`aml_set_wakeup_para()`（0xfc22 写 ManfData/APCF）、`aml_hci_reset()`。
 - **缺口**：现代 UART 固件名固定 `aml/w1_bt_fw_uart.bin`，头解析按 8 字节/256K ROM，不支持 W1U 12 字节头+ADD、W2/W2L 384K ROM；缺少上述参数下发/efuse MAC/15.4 coex 分流/`/dev/aml_thread`/`/dev/aml_zigbee`/`/dev/bt_logctrl`。
@@ -317,7 +317,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 剩余缺口：
 1. USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 确认、CBW 内联数据细节；W2L 15.4 RX；URB 轮询之外的异步数据面。
 2. SDIO：系统 suspend/resume 与 WiFi 驱动 `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 唤醒按键（`RG_AON_A17` bit5/6）与 input 上报。
-3. UART：efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC；15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`。
+3. UART：15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`。
 4. PM/平台：`platform/aml_bt_w*.c` 仍为旧 SoC MMIO 模型；`core/aml_bt_pm.c` 未直接操作真实 PMU/AON；WiFi 协同标志管理未实现。
 5. `core/aml_bt_dt.c` 唤醒处理仍需读取 A17 按键位并通过 input 设备上报 `KEY_POWER`/`KEY_NETFLIX`。
 6. PCIe BAR 映射与旧 WiFi 公共驱动的协同仍需实机验证。

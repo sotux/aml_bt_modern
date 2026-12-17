@@ -29,11 +29,15 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/bitops.h>
+#include <linux/etherdevice.h>
+#include <linux/namei.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci.h>
 #include <net/bluetooth/hci_core.h>
 
 #include "aml_bt_uart.h"
+
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 #define AML_BT_UART_TTY_NAME        "ttyS1"
 #define AML_BT_UART_LDISC           28      /* unused ldisc slot */
@@ -50,10 +54,11 @@
 
 #define HCI_OP_READ_LINK_QUALITY            0x1403
 #define HCI_OP_READ_FAILED_CONTACT_COUNTER  0x1401
-#define AML_BT_HCI_OP_READ_AFH_MAP          0x0c06
+#define AML_BT_HCI_OP_READ_AFH_MAP          0x1406
 
 /* Optional W1 SDIO PMU register snapshot used by the gap probe. */
 extern int aml_bt_sdio_w1_read_pmu(struct aml_bt_dev *dev, u32 regs[4]);
+extern int aml_bt_sdio_w1_read_efuse_mac(struct aml_bt_dev *dev, u8 mac[6]);
 
 struct aml_bt_hci_rp_read_link_quality {
     u8 status;
@@ -1380,21 +1385,142 @@ static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
                                  params, 5);
 }
 
+#define AML_BT_ADDR_DIR             "/etc/bluetooth/aml"
+#define AML_BT_ADDR_PATH            "/etc/bluetooth/aml/bt_addr"
+#define AML_BT_STORAGE_DIR          "/storage/.config"
+#define AML_BT_ADDR_PATH_STORAGE    "/storage/.config/bt_addr"
+
+static bool aml_bt_uart_valid_mac(const u8 addr[6])
+{
+    return !is_zero_ether_addr(addr) && !is_broadcast_ether_addr(addr) &&
+           !is_multicast_ether_addr(addr);
+}
+
+static int aml_bt_uart_read_mac_file(const char *path, u8 addr[6])
+{
+    struct file *fp;
+    char buf[32];
+    loff_t pos = 0;
+    ssize_t n;
+
+    fp = filp_open(path, O_RDONLY, 0);
+    if (IS_ERR(fp))
+        return PTR_ERR(fp);
+
+    n = kernel_read(fp, buf, sizeof(buf) - 1, &pos);
+    filp_close(fp, NULL);
+    if (n <= 0)
+        return n < 0 ? (int)n : -EIO;
+
+    buf[n] = '\0';
+    if (sscanf(buf, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+               &addr[0], &addr[1], &addr[2],
+               &addr[3], &addr[4], &addr[5]) != 6 ||
+        !aml_bt_uart_valid_mac(addr))
+        return -EINVAL;
+
+    return 0;
+}
+
+static int aml_bt_uart_store_mac_file(const char *path, const u8 addr[6])
+{
+    struct file *fp;
+    char buf[20];
+    loff_t pos = 0;
+    int len;
+    ssize_t n;
+
+    len = snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+    fp = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (IS_ERR(fp))
+        return PTR_ERR(fp);
+
+    n = kernel_write(fp, buf, len, &pos);
+    filp_close(fp, NULL);
+    if (n != len)
+        return n < 0 ? (int)n : -EIO;
+
+    return 0;
+}
+
+static bool aml_bt_uart_dir_exists(const char *path)
+{
+    struct path p;
+
+    if (kern_path(path, LOOKUP_DIRECTORY, &p))
+        return false;
+    path_put(&p);
+    return true;
+}
+
+static int aml_bt_uart_read_persisted_mac(u8 addr[6])
+{
+    if (!aml_bt_uart_read_mac_file(AML_BT_ADDR_PATH, addr))
+        return 0;
+    return aml_bt_uart_read_mac_file(AML_BT_ADDR_PATH_STORAGE, addr);
+}
+
+static int aml_bt_uart_persist_mac(const u8 addr[6])
+{
+    int ret = -ENOENT;
+
+    if (aml_bt_uart_dir_exists(AML_BT_ADDR_DIR)) {
+        ret = aml_bt_uart_store_mac_file(AML_BT_ADDR_PATH, addr);
+        if (!ret)
+            return 0;
+    }
+    if (aml_bt_uart_dir_exists(AML_BT_STORAGE_DIR)) {
+        ret = aml_bt_uart_store_mac_file(AML_BT_ADDR_PATH_STORAGE, addr);
+        if (!ret)
+            return 0;
+    }
+    return ret;
+}
+
+static int aml_bt_uart_read_efuse_mac(struct aml_bt_uart *u, u8 addr[6])
+{
+    int (*efuse_get)(struct aml_bt_dev *, u8 *) =
+        symbol_get(aml_bt_sdio_w1_read_efuse_mac);
+    int ret;
+
+    if (!efuse_get)
+        return -ENODEV;
+
+    ret = efuse_get(u->bt, addr);
+    symbol_put(aml_bt_sdio_w1_read_efuse_mac);
+    return ret;
+}
+
 static int aml_bt_uart_set_bdaddr(struct aml_bt_uart *u)
 {
     u8 addr[6];
     u8 params[6];
+    int ret;
 
     if (u->bt->config.mac[0] || u->bt->config.mac[1] ||
         u->bt->config.mac[2] || u->bt->config.mac[3] ||
         u->bt->config.mac[4] || u->bt->config.mac[5]) {
         memcpy(addr, u->bt->config.mac, sizeof(addr));
+        aml_bt_info(u->bt, "BD address from config: %pM\n", addr);
+    } else if (!aml_bt_uart_read_efuse_mac(u, addr)) {
+        aml_bt_info(u->bt, "BD address from eFuse: %pM\n", addr);
+    } else if (!aml_bt_uart_read_persisted_mac(addr)) {
+        aml_bt_info(u->bt, "BD address from persistent file: %pM\n", addr);
     } else {
         get_random_bytes(addr, sizeof(addr));
         addr[0] = 0x22;
         addr[1] = 0x22;
         addr[0] &= 0xfe;
         addr[0] |= 0x02;
+        ret = aml_bt_uart_persist_mac(addr);
+        if (ret)
+            aml_bt_warn(u->bt,
+                        "Generated BD address %pM but persist failed: %d\n",
+                        addr, ret);
+        else
+            aml_bt_info(u->bt, "Generated and persisted BD address: %pM\n",
+                        addr);
     }
 
     params[0] = addr[5];

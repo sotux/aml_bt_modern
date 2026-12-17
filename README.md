@@ -28,7 +28,7 @@
 - **仍存在的缺口**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - `platform/aml_bt_w*.c` 的通用 MMIO 寄存器模型仍只适用于旧 SoC 集成式 BT；combo 芯片真实 PMU/AON 只能通过传输层访问；
   - SDIO/USB 的系统 suspend/resume 与 WiFi 驱动 `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 唤醒按键（`RG_AON_A17` bit5/6）与 input 上报尚未实现；
-  - UART 缺少 efuse/持久化 MAC 读取（`/etc/bluetooth/aml/bt_addr`）、15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`；
+  - UART 缺少 15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`（已实现 W1 eFuse BT MAC 读取与 `/etc/bluetooth/aml/bt_addr` / CoreELEC `/storage/.config/bt_addr` 持久化回退）；
   - USB 缺少 W2 `BT_INTR_TRANS_FLAG`/`rxrd` 确认、CBW 内联数据细节；W2L 15.4 RX 未实现；
   - USB/SDIO/PCIe 数据面为 20ms 轮询共享 rings（非硬件数据中断）；`core/aml_bt_pm.c` 仍未直接操作真实 PMU/AON；
   - PCIe BAR 地址映射与旧 WiFi 公共驱动的协同仍需在实机验证。

@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
 #include <linux/crc32.h>
+#include <linux/etherdevice.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -1716,6 +1717,12 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
 #define AML_BT_W1_RG_BT_PMU_A20     0xf03050
 #define AML_BT_W1_RG_BT_PMU_A22     0xf03058
 
+#define AML_BT_W1_EFUSE_CNTL1       0xf04004
+#define AML_BT_W1_EFUSE_CNTL3       0xf0400c
+#define AML_BT_W1_EFUSE_CNTL4       0xf04010
+#define AML_BT_W1_EFUSE_BT_MAC_L    0x2
+#define AML_BT_W1_EFUSE_BT_MAC_H    0x3
+
 /* SDIO function1 (cmd52) BT PMU host request register */
 #define AML_BT_W1_RG_PMU_HOST_REQ   0x231
 
@@ -2048,6 +2055,108 @@ static int aml_bt_sdio_w1_power_off(struct aml_bt_dev *dev)
     aml_bt_info(dev, "W1: BT PMU powered off\n");
     return 0;
 }
+
+static int aml_bt_sdio_w1_efuse_read_word(struct aml_bt_sdio_data *data,
+                                          u32 addr, u32 *value)
+{
+    u32 tmp, rdata = 0;
+    int i, ret;
+
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL4, 0x1f1f01be);
+    if (ret)
+        goto out;
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL1, 0x80000000);
+    if (ret)
+        goto out;
+    udelay(2);
+
+    tmp = 0xe0000000;
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL3, tmp);
+    if (ret)
+        goto out;
+    udelay(1);
+
+    tmp &= ~BIT(31);
+    tmp |= BIT(30) | BIT(29);
+    tmp &= ~BIT(28);
+    tmp |= addr & 0x1fff;
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL3, tmp);
+    if (ret)
+        goto out;
+
+    tmp |= BIT(28);
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL3, tmp);
+    if (ret)
+        goto out;
+    udelay(1);
+
+    tmp &= ~BIT(28);
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL3, tmp);
+    if (ret)
+        goto out;
+
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL1, 0);
+    if (ret)
+        goto out;
+    ret = aml_bt_sdio_read_word(data, AML_BT_W1_EFUSE_CNTL3, &tmp);
+    if (ret)
+        goto out;
+
+    for (i = 0; i < 4; i++) {
+        tmp = (tmp & ~(0x7 << 24)) | ((u32)i << 24);
+        ret = aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL3, tmp);
+        if (ret)
+            goto out;
+        ret = aml_bt_sdio_read_word(data, AML_BT_W1_EFUSE_CNTL3, &tmp);
+        if (ret)
+            goto out;
+        rdata |= ((tmp >> 16) & 0xff) << (8 * i);
+    }
+
+    *value = rdata;
+
+out:
+    aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL3, 0xe0000000);
+    aml_bt_sdio_write_word(data, AML_BT_W1_EFUSE_CNTL1, 0x88000000);
+    return ret;
+}
+
+int aml_bt_sdio_w1_read_efuse_mac(struct aml_bt_dev *dev, u8 mac[6])
+{
+    struct aml_bt_sdio_data *data;
+    u32 word2, word3;
+    int ret;
+
+    if (!dev || dev->platform != AML_BT_W1 || !mac)
+        return -EOPNOTSUPP;
+
+    data = dev->priv;
+    if (!data || !data->bt_func || !data->map_func)
+        return -ENODEV;
+
+    ret = aml_bt_sdio_w1_efuse_read_word(data, AML_BT_W1_EFUSE_BT_MAC_L,
+                                         &word2);
+    if (ret)
+        return ret;
+    ret = aml_bt_sdio_w1_efuse_read_word(data, AML_BT_W1_EFUSE_BT_MAC_H,
+                                         &word3);
+    if (ret)
+        return ret;
+
+    mac[0] = (word3 >> 24) & 0xff;
+    mac[1] = (word3 >> 16) & 0xff;
+    mac[2] = (word3 >> 8) & 0xff;
+    mac[3] = word3 & 0xff;
+    mac[4] = (word2 >> 24) & 0xff;
+    mac[5] = (word2 >> 16) & 0xff;
+
+    if (is_zero_ether_addr(mac) || is_broadcast_ether_addr(mac) ||
+        is_multicast_ether_addr(mac))
+        return -ENOENT;
+
+    return 0;
+}
+EXPORT_SYMBOL_GPL(aml_bt_sdio_w1_read_efuse_mac);
 
 int aml_bt_sdio_w1_read_pmu(struct aml_bt_dev *dev, u32 regs[4])
 {

@@ -329,7 +329,7 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
         若 2M 仍卡，再测试 `uart_baud=1000000`。同时观察 serial 统计中的 `fe/pe/oe`（framing/parity/overrun）计数是否增长。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
-- 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
+- BDADDR 已支持 W1 eFuse BT MAC 读取（`BD address from eFuse: ...`），并回退到 `/etc/bluetooth/aml/bt_addr` 或 CoreELEC `/storage/.config/bt_addr`；无有效地址时生成 22:22 前缀随机地址并写入持久化文件；
 - 缺少 15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`；
 - 系统 suspend/resume 的 AON/PMU 与 WiFi `bus_suspend_cnt` 握手尚未接入。
 

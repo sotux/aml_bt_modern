@@ -99,7 +99,7 @@
     - 缺少 `hw_config_set_rf_params`（`aml_bt_rf.txt`/`a2dp_mode_cfg.txt` 及对应厂商命令）；
     - 已修正 `aml_bt_uart_update_baudrate()`：下载前写 `0xa70014=0x01000000`（bit24 置位，与旧 `aml_tci_write_reg` 字节 `00 00 00 01` 一致）而非错误的 `0x01`；下载后 `aml_disable_event` 写 `0xa70014=0` 清除 bit24；
     - `aml_bt_uart_set_rf_params()` 直接覆盖 `0xf03040` 整个寄存器（旧代码也是写 `reg_data` 到 0xf03040，但 `aml_get_config_params` 可能包含更多位；旧 W1U USB 用掩码 `0xedffffff` 修改）。需确认位定义（antenna<<28, sink<<25 是 W2/W2L，W1U 还有 can_switch_SBT 等）。
-    - `aml_bt_uart_set_bdaddr()` 每次随机生成 MAC（固定 22:22 前缀），未读取 efuse/持久化文件（旧 `aml_set_bdaddr` 会先检查 efuse、读 `/etc/bluetooth/aml/bt_addr`，再写 `HCI_VSC_WRITE_BD_ADDR`）；
+    - `aml_bt_uart_set_bdaddr()` 已实现 W1 eFuse BT MAC 读取：优先使用 `aml_bt_sdio_w1_read_efuse_mac()` 从 eFuse word2[31:16]+word3 取得地址，其次读取 `/etc/bluetooth/aml/bt_addr` / CoreELEC `/storage/.config/bt_addr`，无有效地址时生成 22:22 前缀随机地址并持久化到可写路径，最后写 `HCI_VSC_WRITE_BD_ADDR`；
     - 缺少 15.4 / HCI_UART_LL / coex 分流与字符设备（`/dev/aml_thread`, `/dev/aml_zigbee`, `/dev/bt_logctrl`）；
     - 现代 ldisc 直接自己写 tty 和注册 hci_dev，不经过内核 `hci_uart` 框架（旧架构用 hci_uart + proto "AML"）；需确认 tty 速率设置/流控（CRTSCTS）与 `TCSETS` 调用正确（`aml_bt_uart_set_termios` 中 baud 参数需正确编码）。
 
@@ -135,7 +135,7 @@
 2. **传输层 FIFO/协议对齐**：
    - USB：按旧 `amlbt_res_init` 完整写初始 FIFO 指针/8 TX 队列/DRIVER_FW_STATUS 位；实现 CMD FIFO 与 ACL TX 队列（prio/index/status）及读指针回写；校验 RX 指针/记录格式；补齐 W2 的 CBW 细节与 WiFi 共享接口协调。
    - SDIO：补齐 W2/W2L func7 + func2 路径、下载回读校验、misc_ctrl/base 地址设置、PMU 上电/下电、AON 低功耗位。
-   - UART：按平台选 fw、统一头解析、补 APCF/wakeup/RF 参数、EFUSE/MAC 持久化、/dev/stpbt 触发、15.4/coex 支持。
+   - UART：按平台选 fw、统一头解析、补 APCF/wakeup/RF 参数、/dev/stpbt 触发、15.4/coex 支持（EFUSE/MAC 持久化已完成）。
    - PCIe：补全固件下载与寄存器配置。
 3. **上电/PMU 时序**：把旧 `config_bt_pmu_reg`（上电+下电）以及各平台 `AON_A24/A52`/`A17`/`A16`/`PMU_A15/16` 序列落到平台/传输层；去掉虚构 MMIO 寄存器。
 4. **HCI 数据面**：完成 event/ACL/SCO/15.4 skb 组装、TX 队列与流控、驱动状态恢复/重下、SCO 支持。
@@ -154,4 +154,4 @@
 - PCIe：下载后配置、FIFO/TX 初始化、RX ring 偏移解析与读指针回写。
 - 配置解析：修正 `APCF_config_manf_data` 误覆盖 `Manfcnt` 的问题，补充 `W1UManfData` 行数记录。
 
-仍未完成：系统 suspend/resume 与 WiFi `bus_suspend_cnt` 握手、GPIO 按键上报、UART efuse/持久化 MAC 与 15.4/coex 字符设备、USB W2 私有 CBW 细节与 W2L 15.4 RX、平台层虚构 MMIO 清理、PCIe BAR 映射实机验证。
+仍未完成：系统 suspend/resume 与 WiFi `bus_suspend_cnt` 握手、GPIO 按键上报、UART 15.4/coex 字符设备、USB W2 私有 CBW 细节与 W2L 15.4 RX、平台层虚构 MMIO 清理、PCIe BAR 映射实机验证。
