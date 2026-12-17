@@ -1591,18 +1591,6 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
     u->bt = dev;
     u->antenna = antenna_override >= 0 ? antenna_override : dev->config.antenna;
     u->bt_sink = bt_sink_override >= 0 ? bt_sink_override : dev->config.bt_sink;
-    /*
-     * W1 is a combo device sharing its 2.4GHz RF front-end between WiFi and
-     * BT.  Leaving BtAntenna=2 enables firmware antenna diversity, which on
-     * shared-antenna boards causes intermittent long ACL completion stalls.
-     * Default W1 to single-antenna mode; boards/users that really need the
-     * double-antenna setting can still pass antenna_override=2.
-     */
-    if (antenna_override < 0 && dev->platform == AML_BT_W1 && u->antenna == 2) {
-        u->antenna = 1;
-        aml_bt_info(u->bt,
-                    "W1: forcing single antenna mode (BtAntenna=2 config ignored)\n");
-    }
     if (antenna_override >= 0 || bt_sink_override >= 0)
         aml_bt_info(u->bt, "UART RF override: antenna=%u bt_sink=%u\n",
                     u->antenna, u->bt_sink);

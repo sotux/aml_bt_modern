@@ -313,13 +313,20 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
         ```
         重点看 `pmu_a15` 低 4 位：`0x6`=ACT（控制器未睡眠），`0x8`=SLEEP；同时可确认 `pmu_a14` 是否被固件清掉、`aon_a53` 是否异常。
       - 实测 `pmu_a14=0x1f`、`pmu_a15=0x6`（ACT）始终不变，排除控制器 PMU 睡眠/掉电。`keepalive_ms=20` 会抢占 HCI command credit 导致无法连接耳机，不要使用。
-      - **单天线模式为最终修复**：`options aml_bt_uart antenna_override=1` 后 `pmu_a16` 从 `0xa1000000`（bit29 双天线）变为 `0x95000000`（bit28 单天线），`Read Link Quality` 从 0 变为 255；长测日志中只在 A2DP 启动时出现一次约 752ms 的初始 gap probe，之后不再出现周期性 completion gap，卡顿消失。驱动已默认对 W1 使用单天线（忽略 `aml_bt.conf` 的 `BtAntenna=2`），需要双天线的板卡可显式 `antenna_override=2`。
-      - UART 波特率测试（备选，当前无需使用）：
+      - 单天线测试长测仍卡且 RSSI 明显变差（双天线约 -55dBm → 单天线约 -78~-83dBm），已恢复默认双天线。
+      - **UART 波特率/时钟方向**（当前优先测试）：控制器 TCI 假设 40MHz 时钟计算 baud 分频，而主机 ttyS1 使用 Linux meson UART 时钟；若 4M 下存在波特率偏差或 RX/TX 丢字节，会表现为 HCI event 丢失和控制器命令超时。使用当前镜像测试：
         ```bash
-        printf 'options aml_bt_uart uart_baud=2000000\n' > /storage/.config/modprobe.d/aml_bt_uart.conf
+        cat >/storage/.config/modprobe.d/aml_bt_uart.conf <<'EOF'
+        options aml_bt_uart antenna_override=2 uart_baud=2000000
+        EOF
         reboot
         ```
-        也可测试 `1000000`/`3000000`（注意不要与 BT-only 的 `wifi_init_disable` 冲突，可先恢复 WiFi 或保持 BT-only）。
+        播放前后各采集一次：
+        ```bash
+        cat /proc/tty/driver/serial 2>/dev/null
+        dmesg | grep -E 'UART RF override|operational baud|completion gap|gap probe'
+        ```
+        若 2M 仍卡，再测试 `uart_baud=1000000`。同时观察 serial 统计中的 `fe/pe/oe`（framing/parity/overrun）计数是否增长。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
