@@ -140,7 +140,7 @@ aml_hciattach -d 1                      # 打开调试日志
   5. 可选 `CHECK_FW`：`check_download_fwiccm()`/`check_download_dccmfw()` 用 `TCI_READ_REG (0xfef0)` 逐 8/4 字节回读比对；
   6. 完成后执行回调 `func`（下载阶段为 `aml_disable_event`，之后再 `aml_set_bdaddr` 或 `aml_hci_reset`）。
 
-`aml_disable_event()`：发送 `TCI_WRITE_REG (0xfef1)`，参数 `addr=0x00a70014, value=0`，结束下载使能/事件。
+`aml_disable_event()`：发送 `TCI_WRITE_REG (0xfef1)`，参数 `addr=0x00a70014, value=0`，清除 bit24，结束下载使能/事件。
 
 ### 3.4 启动 CPU 与 BDADDR
 
@@ -194,7 +194,7 @@ aml_hciattach -d 1                      # 打开调试日志
 3. `aml_download_firmware()`（在 `#if 0` 分支）：
    - 读 bin 文件头 8 字节（iccm_size, dccm_size），`malloc` 缓冲区；
    - `aml_usb_download_fw_img()` 以 `RW_OPERATION_SIZE=248` 通过 `aml_tci_load_bt_fw_cmd(TCI_DOWNLOAD_BT_FW=0xfef3, ...)` 写入字符设备（每次写后 `read_event`）；
-   - 写 `TCI_WRITE_REG(0xa70014, 0)` 关闭下载；
+   - 下载前 `aml_tci_write_reg()` 先写 `TCI_WRITE_REG(0xa70014)`，字节 `00 00 00 01` 即 `value=0x01000000`（bit24 置位，进入下载/RF 控制状态）；下载完成后 `aml_disable_event` 写 `0xa70014=0` 清除 bit24；
    - 写 `REG_PMU_POWER_CFG (0xf03040) = aml_get_config_params()`；
    - 写 `REG_DEV_RESET (0xf03058) = 0` 启动 CPU。
 4. 字符设备侧由 `usb_driver_bt/amlbt.c` 的 `amlbt_usb_char_write_fw()` 解析 `0xfef3/0xfef1/0xfef2` 等自定义包（详见 USB 文档第 7 节）。

@@ -633,7 +633,12 @@ static int aml_bt_uart_update_baudrate(struct aml_bt_uart *u)
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, false);
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, true);
 
-    ret = aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x01);
+    /*
+     * Legacy hciattach sends 00 00 00 01 for this register, i.e. bit24
+     * (0x01000000), not bit0.  The boot ROM needs this RF/download-control
+     * bit set before it accepts TCI_DOWNLOAD_BT_FW (0xfef3) blocks.
+     */
+    ret = aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x01000000);
     if (ret)
         return ret;
 
@@ -691,6 +696,10 @@ static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
     u32 total = 0;
     u8 cnt = 0;
     int row;
+
+    /* W1 has no 0xFC22 wakeup/APCF parameter block in the vendor flow. */
+    if (u->bt->platform == AML_BT_W1)
+        return 0;
 
     if (u->bt->platform == AML_BT_W1U && u->bt->config.manf_cnt &&
         u->bt->config.w1u_manf_rows) {

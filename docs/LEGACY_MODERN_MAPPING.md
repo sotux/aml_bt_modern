@@ -97,7 +97,7 @@
     - 固件头解析固定 8 字节/256K ROM，不支持 W1U 12 字节头/add 区、W2L 384K ROM；W1U 还需打开 `/dev/stpbt`（SDIO 侧补丁）或由 SDIO 驱动提前完成；
     - 缺少 `aml_set_wakeup_para`（ManfData/W1UManfData/APCF 通过 0xfc22 写入）；
     - 缺少 `hw_config_set_rf_params`（`aml_bt_rf.txt`/`a2dp_mode_cfg.txt` 及对应厂商命令）；
-    - `aml_bt_uart_update_baudrate()` 中额外写 `0xa70014=0x01` 和 `0xf03050=0x00` 的顺序与旧 `aml_update_baudrate()` 不同（旧流程只做 0xfef2 切换+流控+`tci_write_reg`/`tci_read_reg` 测试），需核对 0xa70014 在下载前写的含义（旧 `aml_disable_event` 是写 0xa70014=0；RF calibrate 是写 0xa70014 bit24=0）；
+    - 已修正 `aml_bt_uart_update_baudrate()`：下载前写 `0xa70014=0x01000000`（bit24 置位，与旧 `aml_tci_write_reg` 字节 `00 00 00 01` 一致）而非错误的 `0x01`；下载后 `aml_disable_event` 写 `0xa70014=0` 清除 bit24；
     - `aml_bt_uart_set_rf_params()` 直接覆盖 `0xf03040` 整个寄存器（旧代码也是写 `reg_data` 到 0xf03040，但 `aml_get_config_params` 可能包含更多位；旧 W1U USB 用掩码 `0xedffffff` 修改）。需确认位定义（antenna<<28, sink<<25 是 W2/W2L，W1U 还有 can_switch_SBT 等）。
     - `aml_bt_uart_set_bdaddr()` 每次随机生成 MAC（固定 22:22 前缀），未读取 efuse/持久化文件（旧 `aml_set_bdaddr` 会先检查 efuse、读 `/etc/bluetooth/aml/bt_addr`，再写 `HCI_VSC_WRITE_BD_ADDR`）；
     - 缺少 15.4 / HCI_UART_LL / coex 分流与字符设备（`/dev/aml_thread`, `/dev/aml_zigbee`, `/dev/bt_logctrl`）；
