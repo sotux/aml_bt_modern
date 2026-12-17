@@ -1,476 +1,367 @@
-# AML 蓝牙驱动现代化项目 - 实现完整手册
+# AML 蓝牙驱动现代化项目 - 实现完整手册（已按旧驱动核对）
+
+> 修订说明（2026-12-17）：本文档已根据 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧驱动实现修正文件路径、传输协议、固件格式、上电时序与模块模型。硬件协议细节详见 [LEGACY_* 文档](./INDEX.md)。
 
 ## 项目概述
 
-**目标**: 重新实现Amlogic蓝牙驱动以支持Linux 5.15.196内核，提供稳定、高兼容性的蓝牙驱动。
+**目标**：在 Linux 5.15+ 内核上重新实现 Amlogic W1/W1U/W2/W2L 蓝牙驱动，支持 USB/SDIO/UART/PCIe 传输，兼容既有 Amlogic 固件与配置格式（`aml_bt.conf`、`w*_bt_fw_*.bin`）。
 
-**预期成果**:
-- ✅ 编译通过（零警告）
-- ✅ Linux 5.15 LTS 完全兼容
-- ✅ 支持W1/W2/W2L平台
-- ✅ USB/SDIO传输接口
-- ✅ 完整的功耗管理
-- ✅ 生产环境稳定性
+**当前状态**：
+- 核心、传输层、平台层、固件加载、HCI 命令队列、数据通道、PM、DT 模块均已建立并可编译。
+- **尚未与真实硬件完全对齐的部分**（详见 [LEGACY_MODERN_MAPPING.md](./LEGACY_MODERN_MAPPING.md)）：
+  - 真实固件格式为裸头（W1/W2/W2L 8 字节，W1U 12 字节 + ADD），与 `firmware/aml_bt_firmware.h` 中自造的 magic/segment 结构不同；
+  - combo 芯片 BT PMU/AON 寄存器只能通过传输层命令访问，不能当普通 SoC MMIO 直接映射；
+  - USB/SDIO ring 指针为环内偏移；USB 初始化握手、W2 CBW 细节、W1U 固件头偏移、SDIO PMU 下电/休眠握手、GPIO 按键上报、UART 参数下发、W2L 15.4 等仍需补齐；
+  - 真实硬件细节以 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)、[LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md) 和各传输文档为准。
 
 ---
 
-## 第一部分：架构设计
+## 第一部分：整体架构
 
-### 1.1 整体架构
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                   Bluetooth Stack (HCI)                         │
-│                 net/bluetooth/hci_core.h                         │
-└─────────────────────────────────────────────────────────────────┘
-                              ▲
-                              │ HCI Device Interface
-                              │
-┌─────────────────────────────┼─────────────────────────────────────┐
-│          AML BT Core Driver (aml_bt_core.ko)                      │
-│  ├─ Device Management (probe/remove)                             │
-│  ├─ HCI Callbacks (open/close/send)                              │
-│  ├─ Packet Queue Management                                      │
-│  ├─ Interrupt Handling                                           │
-│  ├─ Firmware Management                                          │
-│  └─ Power Management (suspend/resume)                            │
-└──────────┬──────────────────────────┬─────────────────────────────┘
-           │                          │
-      ┌────▼─────────┐          ┌────▼──────────┐
-      │ Transport    │          │ Platform     │
-      │ Drivers      │          │ Drivers      │
-      ├──USB         │          ├──W1/W2/W2L   │
-      └──SDIO        │          └──Specific    │
-                     │               Config    │
-                     │
-┌────────────────────▼──────────────────────────────────────────────┐
-│                  Hardware Interface Layer                         │
-│  ├─ Register I/O & Memory Mapping                                │
-│  ├─ Interrupt Configuration                                      │
-│  ├─ GPIO Management (Reset/Enable)                               │
-│  ├─ Clock & Power Domain Control                                 │
-│  └─ Firmware Download to Device                                  │
-└────────────────────────────────────────────────────────────────────┘
-```
-
-### 1.2 模块依赖关系
+详见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
 
 ```
-用户态应用
-  ↓
-/dev/rfcomm* (BlueZ)
-  ↓
-Kernel Bluetooth Stack (net/bluetooth/)
-  ↓
-aml_bt_core.ko (Core driver)
-  ↓
-├→ aml_bt_w2.ko (Platform: W2)
-├→ aml_bt_w2l.ko (Platform: W2L)
-├→ aml_bt_w1.ko (Platform: W1)
-  ↓
-├→ aml_bt_usb.ko (Transport: USB)
-├→ aml_bt_sdio.ko (Transport: SDIO)
-  ↓
-Hardware (Bluetooth Chip)
+BlueZ (hci_core)
+   │
+   ▼
+core/: aml_bt_core.c（设备/HCI 回调/配置/debugfs）
+       aml_bt_hci.c（命令队列，最多 10 条，3s 超时，重试上限 3）
+       aml_bt_data.c（ACL/SCO 通道管理与统计）
+       aml_bt_pm.c（OFF/SLEEP/ACTIVE 状态机与统计）
+       aml_bt_dt.c（DT 解析：platform/firmware/GPIO/IRQ/时钟）
+   │ open/close/send
+   ▼
+transport/: usb/aml_bt_usb.c   sdio/aml_bt_sdio.c
+            uart/aml_bt_uart.c pci/aml_bt_pcie.c
+   │ 通过 CBW / SDIO func / tty ldisc / PCIe BAR
+   ▼
+硬件: BT PMU(0xf03000) / AON(0xf00000) / ICCM(0x00300000) /
+      DCCM(0x00400000) / 共享 SRAM rings / 15.4 FIFO
 ```
 
-### 1.3 关键数据结构
+### 1.1 模块依赖关系（Kbuild 实际模块）
 
-#### `struct aml_bt_dev` - 设备私有结构
-包含所有设备相关的状态和资源。
+`Kbuild` 中每个 `.c` 编译为独立模块：
 
-#### 状态管理
-- `AML_BT_FLAG_RUNNING` - 设备运行中
-- `AML_BT_FLAG_RESET` - 重置进行中
-- `AML_BT_FLAG_TX_FLOW` - 发送流控
-- `AML_BT_FLAG_RX_FLOW` - 接收流控
+| 模块 | 源文件 | 说明 |
+|------|--------|------|
+| `core/aml_bt_core.ko` | `core/aml_bt_core.c` | 核心设备/HCI 回调/配置/debugfs |
+| `core/aml_bt_hci.ko` | `core/aml_bt_hci.c` | HCI 命令队列与超时 |
+| `core/aml_bt_data.ko` | `core/aml_bt_data.c` | ACL/SCO 通道管理与统计 |
+| `core/aml_bt_dt.ko` | `core/aml_bt_dt.c` | 设备树解析与唤醒中断 |
+| `core/aml_bt_pm.ko` | `core/aml_bt_pm.c` | 软件电源状态机与 PM ops |
+| `transport/usb/aml_bt_usb.ko` | `transport/usb/aml_bt_usb.c` | USB CBW + SRAM rings |
+| `transport/sdio/aml_bt_sdio.ko` | `transport/sdio/aml_bt_sdio.c` | SDIO func1/2/5/7 + rings，W1 走 UART |
+| `transport/uart/aml_bt_uart.ko` | `transport/uart/aml_bt_uart.c` | ttyS1 H4 + TCI 固件下载 |
+| `transport/pci/aml_bt_pcie.ko` | `transport/pci/aml_bt_pcie.c` | W2/W2L PCIe |
+| `platform/aml_bt_platform.ko` | `platform/aml_bt_platform.c` | 平台检测/配置抽象 |
+| `platform/aml_bt_w1.ko` / `aml_bt_w2.ko` / `aml_bt_w2l.ko` | `platform/aml_bt_w*.c` | 平台驱动（注意其自有 MMIO 模型不适用于 combo 芯片真实 PMU） |
+| `firmware/aml_bt_firmware.ko` | `firmware/aml_bt_firmware.c` | 固件加载/校验框架（格式需修正） |
+
+### 1.2 关键数据结构
+
+`struct aml_bt_dev`（`core/aml_bt.h`）包含：
+- `hci_dev *hdev`, `device *dev`, `list_head list`
+- `enum aml_bt_platform platform`（W1/W1U/W2/W2L）、`enum aml_bt_transport transport`（USB/SDIO/UART/PCIE）
+- 资源：`base`, `irq`, `mem_res`, `clk_core/clk_peri`, `reset`, `vddio`, `reset_gpio/enable_gpio/btwakeup_gpio/hostwake_gpio`, `wake_irq`, `wakeup_source`, `wake_work`
+- 状态：`flags`（`AML_BT_FLAG_RUNNING/RESET/TX_FLOW/RX_FLOW`），`spinlock_t lock`
+- 队列：`workqueue`, `rx_work/tx_work/fw_load_work`, `rx_queue/tx_queue`, `acl_channels` + `acl_channels_lock`
+- 配置/固件：`config`（`aml_bt_config`），`fw`, `fw_name[256]`
+- 命令/PM：`cmd_queue`, `cmd_complete`, `cmd_result`，`pm_data`
+- 传输回调：`open(send/close)`、`send`、`priv`
+
+配置项（`aml/aml_bt.conf`）与旧驱动一致，字段映射见 `core/aml_bt.h: struct aml_bt_config`（`BtChip`, `BtPowerOn`, `BtRecovery`, `BtSink`, `BtAntenna`, `FirmwareMode`, `ChangePinMux`, `BrDigitGain`, `EdrDigitGain`, `Btfwlog`, `Btfactory`, `Btsystem`, `CanSwitchSBT`, `BtIsolation`, `ManfData`, `W1UManfData`, `APCF_config_manf_data`, `Manfcnt`）。
 
 ---
 
 ## 第二部分：核心实现细节
 
-### 2.1 设备初始化流程
-
-```c
-probe() {
-  1. aml_bt_alloc_dev()           // 分配并初始化设备结构
-  2. 获取和映射硬件资源
-     - IO内存
-     - 中断
-     - GPIO (reset/enable)
-     - 时钟
-     - 电压调节器
-  3. 加载固件
-  4. aml_bt_register_device()     // 向HCI core注册
-  5. 创建调试接口 (debugfs)
-  6. 启用中断处理
-}
-```
-
-### 2.2 数据包发送流程
+### 2.1 设备生命周期（`core/aml_bt_core.c`）
 
 ```
-应用层发送请求
-  ↓
-HCI Core: hci_send_frame()
-  ↓
-aml_bt_send() 回调
-  ├─ 验证设备状态
-  ├─ 分类数据包类型 (CMD/ACL/SCO)
-  ├─ 入队到 tx_queue
-  └─ 触发 tx_work
-  ↓
-TX Work Handler
-  ├─ 从队列取包
-  ├─ 格式化传输帧
-  ├─ 调用 transport->send()
-  └─ 更新统计信息
-  ↓
-Transport Driver (USB/SDIO)
-  ├─ 准备传输
-  ├─ 下发给硬件
-  └─ 等待完成中断
-  ↓
-硬件发送并返回
+transport probe (usb/sdio/uart/pcie)
+  → aml_bt_alloc_dev(&client_dev, platform, &dev)
+      分配 aml_bt_dev、hci_alloc_dev、初始化队列/锁、debugfs、HCI 回调
+  → transport 设置 dev->open/close/send、dev->transport、dev->fw_name
+  → aml_bt_register_device(dev)
+      hdev->bus = HCI_USB/SDIO/UART/VIRTUAL（PCIE）
+      hdev->open/close/send/setup/shutdown/flush/set_bdaddr/set_diag
+      hci_register_dev()
+
+<HCI open (hciconfig hci0 up)>
+  → aml_bt_open(hdev)
+      set RUNNING；aml_bt_load_config()；dev->open(dev)（传输层启动/下载固件/poll）
+      aml_bt_dev_reset(dev)（清队列/统计/GPIO 复位/重新 request_firmware）
+
+<HCI close>
+  → aml_bt_close(hdev)
+      clear RUNNING；dev->close(dev)；flush_workqueue()
+  → aml_bt_unregister_device() → hci_unregister_dev() → aml_bt_free_dev()
 ```
 
-### 2.3 中断处理流程
+注意：旧驱动在 probe 阶段也不启动硬件；USB/SDIO 旧流程通过 `/dev/aml_btusb`、`/dev/stpbt` 的 open 触发固件下载/上电、close 注册 HCI。现代实现改为由 HCI open 触发 `dev->open`，且 W1 SDIO 通过延迟工作项在探测后上电并启动 UART HCI（无需用户态字符设备）。
 
-```
-硬件产生中断
-  ↓
-aml_bt_irq_handler() [hard IRQ context]
-  ├─ 读取中断状态寄存器
-  ├─ 确认中断
-  └─ 交付到 workqueue
-  ↓
-Work Handler [soft IRQ context]
-  ├─ 读取RX FIFO (如果有数据)
-  ├─ 构建SKB
-  ├─ 调用 hci_recv_frame()
-  └─ 更新统计
-  ↓
-Bluetooth Core 处理数据
-  ↓
-用户态应用接收
-```
+### 2.2 HCI 命令队列（`core/aml_bt_hci.c`）
 
-### 2.4 电源管理
+- `aml_bt_cmd_queue_init()`：初始化 `pending/active` 列表、锁、timer、`max_commands=10`。
+- `aml_bt_cmd_send(dev, skb, flags)`：
+  - 立即发送条件：`num_pending < max_commands && list_empty(&active)`；
+  - 否则入 `pending`；
+  - 发送后启动 3s timer；默认 `max_retries=3`（`NO_RETRY` 为 0）；
+  - flags：`URGENT`, `NO_RETRY`, `SYNC`。
+- 超时处理 `aml_bt_cmd_timeout_handler()`：未超限则重试，超限则移除并记录错误；
+- `aml_bt_cmd_process_event()`：匹配 `HCI_EV_CMD_COMPLETE` 的 opcode，移除 active、complete 同步等待；
+- 其它：`aml_bt_cmd_get_status/get_stats/cancel/cancel_all/cleanup`。
 
-使用标准 Linux PM framework:
+### 2.3 数据包处理（`core/aml_bt_data.c`）
 
-```c
-dev_pm_ops = {
-    .suspend()  // S3 suspend
-    .resume()   // Resume from S3
-    .freeze()   // Hibernation freeze
-    .thaw()     // Hibernation thaw
-}
-```
+- 通道对象：`aml_bt_acl_chan`（handle, tx_mtu, rx_mtu, 统计）和 `aml_bt_sco_chan`（handle, air_coding, frame_size, 统计）；
+- 函数：`aml_bt_data_chan_add/remove`、`send_acl/recv_acl`、`send_sco/recv_sco`、`get_chan_stats/clear_stats/cleanup`；
+- 分片/重组由 HCI core（BlueZ）及传输层队列处理，本模块以通道跟踪和统计为主；旧驱动 USB/SDIO 未实现 SCO TX，需要补全。
+
+### 2.4 功耗管理（`core/aml_bt_pm.c`）
+
+- 状态：`AML_BT_POWER_OFF(0)` / `SLEEP(1)` / `ACTIVE(2)`；定时器 180s 自动睡眠（可配置），50ms 唤醒延迟常量；
+- 函数：`aml_bt_pm_init/cleanup`、`enter_sleep/exit_sleep`、`set/get_power_state`、`wakeup_irq`、`suspend/resume`、`runtime_suspend/resume`、`get_stats`、`aml_bt_pm_ops`；
+- **当前仅软件状态机**；真实硬件需按 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md) 操作 AON_A52/A24/A17/A16、PMU_A15/A16、SDIO func1 0x231 等寄存器。
+
+### 2.5 设备树（`core/aml_bt_dt.c`）
+
+- 匹配表：`aml,w1-bt`, `aml,w1u-bt`, `aml,w2-bt`, `aml,w2l-bt`；
+- 属性：`aml,platform`（w1/w1u/w2/w2l）、`aml,firmware`、`aml,clk-rate`、`aml,power-domain`、`interrupts`、`clocks`（`core`/`peripheral`）、`reset-gpios`、`enable-gpios`/`bt_en-gpios`、`btwakeup-gpios`、`hostwake-gpios`；
+- `aml_bt_parse_dt()` 设置 `dev->platform/irq/clk_*/gpio*`，并为 `btwakeup` 注册下降沿 IRQ → `aml_bt_wakeup_isr()` → `aml_bt_wake_work()` + `wakeup_source`；
+- 旧驱动 DT 节点名 `aml_bt` + `btwakeup-gpios`（`of_find_node_by_name`）；现代兼容性需确保 DTS 使用上述 compatible/属性。旧驱动唤醒后还会读取 `RG_AON_A17` bit5/6 上报 `KEY_POWER`/`KEY_NETFLIX`，现代尚未实现。
 
 ---
 
-## 第三部分：平台特定实现
+## 第三部分：传输层
 
-### 3.1 W2 平台驱动
+### 3.1 USB（`transport/usb/aml_bt_usb.c`）
 
-**文件**: `platform/w2/aml_bt_w2.c`
+- VID `0x1B8E`，PID：
+  - W1U：`0x4C55`, `0x0541`
+  - W2：`0x0601`, `0x0641`
+  - W2L：`0x0801`, `0x0809`, `0x0811`, `0x0841`, `0x0849`, `0x0851`
+- **协议纠正**：不是通用的 HCI USB 端点（0x81/0x02 等常量目前仅定义未用于数据面），而是 Amlogic 私有 CBW 命令 + 共享 SRAM rings：
+  - CBW 512B：`sig=0x43425355`, `tag=0x5da729a0`, `data_len`, `flag`（0/0x80）, `len=16`, `cdb[0..3]`（opcode/addr/param/len），`buf[480]`；
+  - opcode（`enum auc_cmd`）：`CMD_DOWNLOAD_WIFI=0xC1`, `CMD_READ_REG=0xC4`, `CMD_WRITE_REG=0xC5`, `CMD_READ_SRAM=0xC8`, `CMD_WRITE_SRAM=0xC9`, `CMD_OTHER_CMD=0xCA` 等；
+  - 端点：W1/W1U 使用 EP1；W2/W2L 使用 EP2；
+  - W1U 固件刷写使用 `WF_SRAM_RFU_ADDR=0x938000` 中转：写 SRAM → `DRIVER_FW_STATUS(0x93d7fc) bit0=1` → `CMD_OTHER_CMD` 发目标地址/长度 → 等 FW 清 bit0；W2/W2L 直接写目标 SRAM。
+- 共享内存地址、ring 记录格式、TX 8 槽位描述符（prio/handle/status）见 [LEGACY_TRANSPORT_USB.md](./LEGACY_TRANSPORT_USB.md)。
+- 现代流程：`probe` 注册 HCI；`open` 加载固件 → 初始化 ring 读指针 → 启动 20ms `poll_work`；`send` 入 `tx_queue` → `tx_work` 写 CMD FIFO/TX 槽/15.4 FIFO；`poll_work` 解析 type/event/data ring → `hci_recv_frame()`；`close` 停止 work/清队列。
+- **已知待修正**：
+  - ring 指针应为环内偏移（现代 USB open 对 meta 读指针做了 base 替换，与偏移写指针不匹配）；
+  - W1U 固件头按 8 字节解析（实际 12 字节 + ADD 区）；
+  - 固件下载后的寄存器配置不完整（`REG_PMU_POWER_CFG` 被写 0、缺少 `RG_AON_A53` gain/system、`RG_AON_A59` fw_log、`REG_DF_A194`、`REG_FW_MODE` 与回读校验）；
+  - 缺少 `DRIVER_FW_STATUS INIT_FLAG`、TX 队列描述符初始化、W2 `BT_INTR_TRANS_FLAG` / `rxrd` 确认 / CBW 内联数据；
+  - URB pool 结构存在但数据面为轮询，非异步 RX URB。
 
-特定功能:
-- W2芯片的寄存器地址映射
-- W2特定的初始化序列
-- W2的中断拓扑
-- W2的时钟和电源域
+### 3.2 SDIO（`transport/sdio/aml_bt_sdio.c`）
 
-### 3.2 W2L 平台驱动
+- SDIO ID：
+  - W1：`0x8888:0x8888`（HCI 走 UART）
+  - W1U：`0x1B8E:0x0500/0x0540`
+  - W2：`0x1B8E:0x0600/0x0640`
+  - W2L：`0x1B8E:0x0800/0x0810/0x0808/0x0840/0x0848/0x0850`
+- Function 划分：func1（map/CMD52 寄存器域）、func2（W2/W2L 随机 RAM）、func5（W1/W1U BT 窗口）、func7（W2/W2L BT 窗口）；17 位地址窗口（`addr & 0x1ffff`）+ `RG_SCFG_FUNCx_BADDR_A`；`RG_SDIO_IF_MISC_CTRL` 位：W1/W1U bit23，W2/W2L bit25。
+- 现代流程：
+  - `probe` 选择平台/固件名、分配数据/flags；
+  - W1 分支 `probe_w1()`：`hci_via_uart=true`，延迟工作项执行 PMU 上电（`aml_bt_sdio_w1_power_on()`，最多 12 次、间隔 1s），成功后 `aml_bt_uart_start()`；
+  - 其它平台：`open()` 使能 func1/5/7、`sdio_claim_irq`、加载固件、`aml_bt_sdio_init_rings()`（重置 ring 读/写指针与 8 TX 队列描述符）、启动 20ms poly work；
+  - `send()`：CMD 写 CMD FIFO（W1U `0x93c260`/2048，W2/W2L `0x518000`/4096，r/w 指针 `0x93b060/64` 或 `0x510000/04`）；ACL/SCO 入 `tx_queue`；W2L 15.4 写 `0x73000` FIFO 与 `0x514028/0x51402c` 指针；
+  - `close()`：取消 work、清 TX 队列、release IRQ；不 disable func1/5，因与 WiFi 共享。
+- **已知待修正**：
+  - 固件下载后寄存器配置不完整（`REG_DF_A194`、`REG_FW_MODE` W2L、`RG_AON_A53` gain/pin_mux/factory、`RG_AON_A59` fw_log；`REG_PMU_POWER_CFG` 未写入 antenna/sink 实际值）；
+  - W2/W2L SDIO 与旧驱动（func7 + func2 random RAM 下载 + 回读 memcmp 校验）细节需对齐，且需确认 BT 上电责任（可能由 WiFi/外部供电）；
+  - 缺少下电序列、PM suspend/resume AON 位与 WiFi `bus_suspend_cnt` 握手、GPIO 按键上报；
+  - `aml_bt_sdio_load_firmware()` 的 W1U 逻辑只下载 ADD patch（与旧 SDIO 一致），但需确认 `0x8150` 地址窗口设置与 `iccm_total/add_size/dccm_size` 解析正确。
 
-**文件**: `platform/w2l/aml_bt_w2l.c`
+### 3.3 UART（`transport/uart/aml_bt_uart.c`）
 
-特定功能:
-- W2L芯片特定配置
-- 更新的固件加载机制
-- 增强的功耗管理
+- 场景：W1/W1U SDIO 的 HCI（默认 `ttyS1`，H4，115200→4M）。
+- 实现：独占打开 tty（`tty_kopen_exclusive`）+ 自定义 line discipline；TCI 厂商命令：
+  - `TCI_READ_REG=0xfef0`, `TCI_WRITE_REG=0xfef1`, `TCI_UPDATE_UART_BAUDRATE=0xfef2`, `TCI_DOWNLOAD_BT_FW=0xfef3`；
+  - 固件下载：`RW_OPERATION_SIZE=248`，ICCM 地址 `0 + 256K`，DCCM 地址 `0xd00000`；
+  - 启动 CPU 写 `0xa7000c=0x08000000`，通过 `0xfef2` 写 `0xf03058=0x700`，msleep(600)；
+  - BDADDR 写 `0xfc1a`，HCI reset 后注册 H4 `hci_dev`（`HCI_UART`）。
+- **已知待修正**（对照 `aml_hciattach`）：
+  - 固件名固定 `aml/w1_bt_fw_uart.bin`，应按平台选 W1U/W2/W2L 并解析 12 字节头/384K ROM；
+  - 缺少 `aml_set_wakeup_para`（0xfc22 ManfData/APCF）、`hw_config_set_rf_params`（`aml_bt_rf.txt`/`a2dp_mode_cfg.txt`）、efuse/持久化 MAC 读取；
+  - `aml_bt_uart_update_baudrate()` 额外写 `0xa70014=1`/`0xf03050=0` 的顺序与旧工具不同，需核对；
+  - W1U SDIO 需要先触发 `/dev/stpbt` 补丁下载（旧工具行为）；现代 W1 SDIO open 时直接调 UART，需确认补丁是否需要先下载；
+  - 缺少 15.4/coex（`hci_uart_proto "AML"`、HCI_15P4_PKT 分流、`/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`）。
 
-### 3.3 W1 平台驱动
+### 3.4 PCIe（`transport/pci/aml_bt_pcie.c`）
 
-**文件**: `platform/w1/aml_bt_w1.c`
-
-特定功能:
-- W1芯片兼容性
-- 旧版硬件支持
-
----
-
-## 第四部分：传输层驱动
-
-### 4.1 USB传输驱动
-
-**文件**: `transport/usb/aml_bt_usb.c`
-
-```c
-/* USB device endpoint配置 */
-#define AML_BT_USB_CMD_EP       0x00
-#define AML_BT_USB_RX_EP        0x81
-#define AML_BT_USB_TX_EP        0x02
-#define AML_BT_USB_SCO_RX_EP    0x83
-#define AML_BT_USB_SCO_TX_EP    0x04
-
-/* USB packet payload */
-#define AML_BT_USB_MAX_CMD      64
-#define AML_BT_USB_MAX_ACL      1024
-#define AML_BT_USB_MAX_SCO      64
-```
-
-功能:
-- USB设备探测和移除
-- 批量数据传输
-- 中断传输管理
-- 断线恢复
-
-### 4.2 SDIO传输驱动
-
-**文件**: `transport/sdio/aml_bt_sdio.c`
-
-```c
-/* SDIO寄存器偏移 */
-#define SDIO_RX_FIFO_REG        0x00
-#define SDIO_TX_FIFO_REG        0x04
-#define SDIO_STATUS_REG         0x08
-#define SDIO_CTRL_REG           0x0c
-```
-
-功能:
-- SDIO块传输
-- 中断驱动
-- 多块读写优化
+- W2/W2L PCIe（VID `0x1F35`，PID `0x0602/0x0642/...`）；BAR0/2/4 映射。
+- 旧 `w2_pcie_bt.c` 流程：reset 保持 `0x70007→1ms→0x40004`；逐字写 ICCM/DCCM 并读回校验；配置 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59`；`REG_DEV_RESET=0`，50ms 后采 `REG_FW_PC(0x200034)` 三次。
+- 现代实现需补齐/核对该完整下载与配置序列（当前约为 455 行，主要包含 ring 收发与电源基础操作）。
 
 ---
 
-## 第五部分：编译和集成
+## 第四部分：固件格式与加载
 
-### 5.1 构建命令
+**重要更正**：真实固件不是 `firmware/aml_bt_firmware.h` 中的 `AML_BT_FW_MAGIC 0x414D4C01` + segment 描述格式，也不是 `amlogic/aml_bt_w*.bin` 路径。
+
+| 平台/接口 | 固件名（`request_firmware` 路径） | 头格式 | ROM/ICCM/DCCM |
+|-----------|-----------------------------------|--------|---------------|
+| W1 UART | `aml/w1_bt_fw_uart.bin` | 8B：`iccm_total=0x50000`, `dccm=0x10000` | ROM 256K, ICCM 64K, DCCM 64K |
+| W1U UART/USB/SDIO | `aml/w1u_bt_fw_{uart,usb}.bin` | **12B**：`iccm_total=0x50000`, `add=0x3c00`, `dccm=0x10000` | ROM 256K, ICCM 64K, ADD 15K, DCCM 64K |
+| W2 UART/USB/SDIO | `aml/w2_bt_fw_{uart,usb}.bin` | 8B：`iccm_total=0x80000`, `dccm=0x20000` | ROM 256K, ICCM 256K, DCCM 128K |
+| W2L UART/USB/SDIO | `aml/w2l_bt_15p4_fw_{uart,usb}.bin` | 8B：`iccm_total=0x98000`, `dccm=0x20000` | ROM 384K, ICCM 224K, DCCM 128K |
+
+- 下载地址：ICCM 目标 `BT_ICCM_AHB_BASE(0x00300000) + ROM_SIZE`，DCCM `0x00400000`；W1U SDIO ADD 目标 `0x00a12800`。
+- 特殊判断：W1U 若 `dccm_size == 0x0cc0006f`（`W1U_ROM_START_CODE`）视为“无 SRAM 代码”，跳过下载。
+- UART TCI 下载地址使用逻辑基址 `ICCM_RAM_BASE=0x000000`、`DCCM_RAM_BASE=0xd00000`。
+- 下载后寄存器配置（旧驱动）：
+  - W1U USB：`REG_PMU_POWER_CFG`（清 `0xedffffff`，设 antenna<<28|sink<<25|can_switch_SBT<<21）、`RG_AON_A53`（清 `0xff7fffff`，system<<23）；
+  - W2/W2L USB/SDIO：`REG_DF_A194` isolation、`REG_FW_MODE`（W2L/PCIe）、`REG_PMU_POWER_CFG`（清 `0xedffffff`）、`RG_AON_A53`（清 `0xff4f0000`/`0xffcf0000`，pin_mux<<20|factory<<21|system<<23 等，gain<<8|<<0）、`RG_AON_A59` fw_log（清 `0xfffffffc`）；最后 `REG_DEV_RESET=0`；
+  - W1/W1U SDIO：`RG_AON_A53` system<<23；W1U 上电走 `config_bt_pmu_reg`。
+- `firmware/aml_bt_firmware.c` 当前的 magic/CRC/SHA 校验适用于虚构格式，**必须改为真实裸头解析或仅作为兼容分支**。
+- 详细字段与各传输下载步骤见 [LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md)。
+
+---
+
+## 第五部分：平台层与硬件寄存器更正
+
+- 真实芯片寄存器（通过传输层访问）：
+
+| 寄存器 | 地址 | 作用 |
+|--------|------|------|
+| `RG_BT_PMU_A11` | `0xf0302c` | start_cpu_bnd/man；PMU FSM 锁死时用于触发 BND 解锁 |
+| `RG_BT_PMU_A12` | `0xf03030` | rtc/osc/gated/bb_reset/iso/wake_int/start_cpu/ana_*/efuse 控制（bit6/7 bb_reset 手动脉冲用 0x40/0x80/0xc0） |
+| `RG_BT_PMU_A13` | `0xf03034` | power_en 阈值/man |
+| `RG_BT_PMU_A14` | `0xf03038` | bit0 work_flg, bit1 ana_xosc_msk, bit2 ana_dpll_msk, bit3 power_en_msk, bit4 aon_iso_en_msk；上电写 0x1f，下电写 0 |
+| `RG_BT_PMU_A15` | `0xf0303c` | bit[3:0] PMU FSM 当前状态（0=PWR_OFF, 1=PWR_XOSC, 2=XOSC_WAIT, 3=XOSC_DPLL, 4=DPLL_WAIT, 5=DPLL_ACT, 6=ACT_MODE, 7=ACT_SLEEP, 8=SLEEP_MODE, 9=SLEEP_WAKE, a=WAKE_WAIT, b=WAKE_XOSC） |
+| `RG_BT_PMU_A16` | `0xf03040` | power_cfg：bit0/1 唤醒控制（`wake_fw`: 清 bit0, 置 bit1）；bit30 禁止 FW 掉电；bit31 BT 已开机标志（WiFi 互检/共存：bit18 eSCO, bit19 slave, bit24 ACL, bit25 BLE, bit26 TDD）；亦是 `REG_PMU_POWER_CFG` |
+| `RG_BT_PMU_A17` | `0xf03044` | pwr_off_sw[7:0]/hw[15:8]（上电 `0x700`、下电 `0x707` 等） |
+| `RG_BT_PMU_A18` | `0xf03048` | iso_en_sw/hw（上电 `0x1700`、下电 `0x1787`） |
+| `RG_BT_PMU_A19` | `0xf0304c` | ro_pwrup_ack |
+| `RG_BT_PMU_A20` | `0xf03050` | rg_ram_pd_shutdown_sw（上电 0；`REG_RAM_PD_SHUTDWONW_SW` 同址） |
+| `RG_BT_PMU_A22` | `0xf03058` | dev_reset_sw/hw；`REG_DEV_RESET` 同址：高 16 位写掩码、低 16 位值；bit0=PHY, bit1=MAC, bit2=CPU（`0x00070007` 全复位保持，`0x00040004` 仅 CPU 保持，`0` 释放启动；W2 `amlbt_sw_reset` 为 `((PHY\|CPU)<<16)\|(PHY\|CPU)`） |
+| `REG_FW_MODE` | `0xf000e0` | bit[1:0] 固件模式（1=bt only, 2=15p4 only, 3=both） |
+| `REG_DF_A194` | `0xf06308` | bit[1:0] isolation（W2/W2L） |
+| `RG_AON_A15` | `0xf0003c` | W1 SDIO probe 清 bit30/31；suspend 置 bit31；resume 按唤醒源清除；remove 写 0 |
+| `RG_AON_A16` | `0xf00040` | W2L shutdown 标志 bit28；WiFi 侧 shutdown 位 bit28 |
+| `RG_AON_A17` | `0xf00044` | bit29 FW 唤醒完成（FW 清 0）；bit5 POWER 键、bit6 NETFLIX 键 |
+| `RG_AON_A24` | `0xf00060` | W2/W2L：bit24 open/active，bit25 禁止 FW 睡眠，bit26 suspend，bit27 shutdown |
+| `RG_AON_A52` | `0xf000d0` | W1U 的同类控制寄存器：bit24/25/26/27 语义同 A24 |
+| `RG_AON_A53` | `0xf000d4` | bit0-7 BR gain，bit8-15 EDR gain，bit14 WiFi `prevent fw sleep`（WiFi 驱动），bit20 pin_mux，bit21 factory，bit23 system |
+| `RG_AON_A55` | `0xf000dc` | W1U 旧注释代码中 bit29 等待 BT wake（未启用） |
+| `RG_AON_A59` | `0xf000ec` | bit[1:0] fw_log 级别 |
+| SDIO func1 `0x231` | - | `RG_BT_SDIO_PMU_HOST_REQ`：bit5 保活，bit0 请求有效，bit[4:1] 目标 PMU 状态（`PMU_PWR_OFF=0`, `PMU_SLEEP_MODE=8`） |
+| `REG_FW_PC` | `0x200034` | FW PC 采样（右移 6 位），调试用 |
+
+- 现代 `platform/aml_bt_w*.c` 中 `AML_W*_REG_*`（0xc1000000 等）是自创寄存器模型，与真实芯片不符；combo 芯片的 PMU/AON 应经传输层访问（usb/sdio/pci/uart）。`aml_bt_w1/w2/w2l` 可保留时钟/GPIO/IRQ/兼容性管理，但不应作为 BT PMU 的 MMIO 访问路径。
+- W1/W1U SDIO 上电/下电完整时序（含 0x231 host_req、A12/A14/A15/A17/A18/A20/A22、FSM 等待与解锁）见 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md) 第 2/3 节。
+
+---
+
+## 第六部分：构建与集成
+
+### 6.1 构建
 
 ```bash
-# 检查内核配置
-make check_kernel
-
-# 显示配置
-make config
-
-# 编译模块
-make modules
-
-# 安装到系统
+make help            # 查看构建目标
+make check_kernel    # 检查内核头文件（默认 ../linux-amlogic 或系统内核）
+make modules         # 通过 Kbuild 编译所有 obj-m 模块
 make modules_install
-
-# 清理编译产物
 make clean
 ```
 
-### 5.2 Linux 5.15 兼容性检查项
+- CoreELEC 打包见 `package.mk`：`kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；安装 `.ko` 到模块目录，固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`btd`、`btiw`）到 `/lib/firmware/aml`。
+- 注意：顶层 `Makefile` 的 `MODULES` 仅列 `aml_bt_core.ko`，实际构建依赖 `Kbuild` 中逐个 `obj-m` 定义。
 
-- [ ] 编译无警告 (CONFIG_WERROR=y)
-- [ ] hci_core.h API 兼容
-- [ ] 设备树支持
-- [ ] PM ops 现代实现
-- [ ] debugfs API 兼容
-- [ ] 中断处理符合标准
-
----
-
-## 第六部分：测试计划
-
-### 6.1 单元测试
+### 6.2 安装与加载
 
 ```bash
-# 模块加载测试
-insmod core/aml_bt_core.ko
-rmmod aml_bt_core
+# 固件路径
+/lib/firmware/aml/{aml_bt.conf,w1_bt_fw_uart.bin,w1u_bt_fw_uart.bin,w1u_bt_fw_usb.bin,w2_bt_fw_uart.bin,w2_bt_fw_usb.bin,w2l_bt_15p4_fw_uart.bin,w2l_bt_15p4_fw_usb.bin}
 
-# 设备枚举
-hciconfig -a
-
-# 功能测试
-hcitool scan              # Scan for devices
-hcitool cc <ADDR>         # Create connection
-hcitool dd <HANDLE>       # Disconnect
+# 加载（按传输选择）
+insmod core/aml_bt_core.ko           # 及其依赖模块（hci/data/dt/pm/platform/firmware）
+insmod transport/usb/aml_bt_usb.ko   # 或 sdio/uart/pci
 ```
 
-### 6.2 集成测试
-
-- 蓝牙配对
-- 文件传输 (OBEX)
-- 音频传输 (A2DP)
-- 设备连接/断开
-- 功耗管理
-- 长时间稳定性测试 (24h+)
+模块加载顺序需满足符号依赖（`depmod`/`modprobe` 或 `insmod` 顺序：core、platform、firmware、hci/data/dt/pm，最后 transport）。
 
 ---
 
-## 第七部分：设备树配置
+## 第七部分：测试计划
 
-### 7.1 设备树示例
+- 详细命令与预期见 [TESTING.md](./TESTING.md)、问题排查见 [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)。
+- 关键验证点：
+  1. 编译：`make modules` 0 警告；
+  2. 枚举：`lsmod`、`dmesg`、`hciconfig -a`（USB/SDIO 走 HCI ring；W1 SDIO 应显示 UART HCI）；
+  3. 固件下载日志：`request_firmware`、固件尺寸/头部解析、下载地址/长度、CPU 启动；
+  4. ring 调试：`RX ring offsets: type r=... w=...`（应为 0..size-1 偏移）；
+  5. 功能：`hciconfig hci0 up`、`hcitool scan`、配对/连接、A2DP、SCO（需先补 SCO TX）、长稳；
+  6. PM：suspend/resume、WiFi 共存挂起握手（8s 等待）、GPIO 唤醒/按键上报。
+
+---
+
+## 第八部分：设备树示例（现代）
 
 ```dts
-/ {
-    soc {
-        bluetooth: bluetooth@1c00000 {
-            compatible = "amlogic,aml-bt-w2";
-            reg = <0x0 0x1c00000 0x0 0x1000>;
-            interrupts = <0 234 IRQ_TYPE_LEVEL_HIGH>;
-            interrupt-parent = <&gic>;
-            
-            /* 传输接口配置 */
-            hci-transport = "usb";      /* 或 "sdio" */
-            
-            /* 电源和时钟 */
-            clocks = <&clk CLKID_AML_BT>;
-            clock-names = "core";
-            power-domains = <&pwrdm 10>;
-            
-            /* GPIO控制 */
-            reset-gpios = <&gpio GPIOX_10 GPIO_ACTIVE_LOW>;
-            enable-gpios = <&gpio GPIOX_11 GPIO_ACTIVE_HIGH>;
-            
-            /* 固件和配置 */
-            firmware-name = "aml_bt_w2.bin";
-            status = "okay";
-        };
-    };
+bluetooth: bt@0 {
+    compatible = "aml,w2-bt";          /* 或 aml,w1-bt / aml,w1u-bt / aml,w2l-bt */
+    aml,platform = "w2";               /* w1 / w1u / w2 / w2l */
+    aml,firmware = "aml/w2_bt_fw_usb.bin";
+    aml,clk-rate = <24000000>;
+
+    interrupt-parent = <&gic>;
+    interrupts = <0 234 IRQ_TYPE_LEVEL_HIGH>;
+
+    clocks = <&clk CLKID_AML_BT>;
+    clock-names = "core";
+
+    reset-gpios = <&gpio GPIOX_10 GPIO_ACTIVE_LOW>;
+    enable-gpios = <&gpio GPIOX_11 GPIO_ACTIVE_HIGH>;
+    btwakeup-gpios = <&gpio GPIOX_12 GPIO_ACTIVE_LOW>;
+    hostwake-gpios = <&gpio GPIOX_13 GPIO_ACTIVE_LOW>;
+
+    status = "okay";
 };
 ```
 
----
-
-## 第八部分：故障排查
-
-### 常见问题
-
-| 问题 | 症状 | 解决方案 |
-|------|------|---------|
-| **固件加载失败** | dmesg: "Failed to load firmware" | 检查固件文件是否存在于 /lib/firmware/ |
-| **中断丢失** | 蓝牙无响应 | 验证中断号配置，检查设备树 |
-| **内存泄漏** | 长时间运行内存增长 | 使用 kmemleak 检测 |
-| **性能下降** | 数据吞吐量低 | 分析中断处理时延 |
-| **断线重连** | 频繁断开连接 | 检查电源管理配置 |
-
-### 调试技巧
-
-```bash
-# 启用调试信息
-echo 8 > /proc/sys/kernel/printk
-
-# 监控dmesg
-dmesg -w
-
-# 查看模块信息
-lsmod | grep aml
-modinfo aml_bt_core.ko
-
-# debugfs 调试接口
-cat /sys/kernel/debug/aml_btz/stats
-cat /sys/kernel/debug/aml_btz/debug_level
-```
+- 旧驱动 DTS 使用节点名 `aml_bt` + `btwakeup-gpios`，且不带 `aml,platform`；如需兼容旧 DTB，可在驱动增加对 `"amlogic,aml-bt"`/`"amlogic, aml-bt"` 的 fallback。
+- USB/SDIO 设备由总线 ID 匹配，无需 DT 节点；`aml,firmware` 可按传输覆盖默认固件名。
 
 ---
 
-## 第九部分：性能优化
-
-### 9.1 中断优化
-- 使用线程化中断减少硬IRQ时间
-- 合理设置工作队列优先级
-- 批量处理数据包
-
-### 9.2 内存优化
-- 预分配固定大小的SKB池
-- 避免动态内存碎片
-- 使用 DMA 一致性内存
-
-### 9.3 可扩展性
-- 支持多蓝牙设备并发
-- 锁粒度优化
-- RCU 读写同步
-
----
-
-## 附录：文件清单
+## 附录：实际文件清单
 
 ```
 aml_bt_modern/
-├── Makefile                      # 顶层构建脚本
-├── Kbuild                        # 内核构建配置
-├── README.md                     # 项目说明
-│
+├── Makefile / Kbuild
+├── README.md
 ├── core/
-│   ├── aml_bt.h                 # 核心头文件定义
-│   ├── aml_bt_core.c            # 核心驱动实现
-│   ├── aml_bt_sysfs.c           # sysfs接口
-│   └── aml_bt_debugfs.c         # debugfs接口
-│
+│   ├── aml_bt.h, aml_bt_core.c
+│   ├── aml_bt_hci.c/.h
+│   ├── aml_bt_data.c/.h
+│   ├── aml_bt_pm.c/.h
+│   └── aml_bt_dt.c/.h
 ├── transport/
-│   ├── usb/
-│   │   ├── aml_bt_usb.h
-│   │   └── aml_bt_usb.c
-│   └── sdio/
-│       ├── aml_bt_sdio.h
-│       └── aml_bt_sdio.c
-│
+│   ├── usb/aml_bt_usb.c
+│   ├── sdio/aml_bt_sdio.c
+│   ├── uart/aml_bt_uart.c/.h
+│   └── pci/aml_bt_pcie.c
 ├── platform/
-│   ├── w1/
-│   │   ├── aml_bt_w1.h
-│   │   └── aml_bt_w1.c
-│   ├── w2/
-│   │   ├── aml_bt_w2.h
-│   │   └── aml_bt_w2.c
-│   └── w2l/
-│       ├── aml_bt_w2l.h
-│       └── aml_bt_w2l.c
-│
+│   ├── aml_bt_platform.c/.h
+│   ├── aml_bt_w1.c
+│   ├── aml_bt_w2.c
+│   └── aml_bt_w2l.c
 ├── firmware/
-│   ├── Makefile                 # 固件编译
-│   └── loader.c                 # 固件加载器
-│
-├── tests/
-│   ├── test_core.c              # 核心单元测试
-│   ├── test_transport.c         # 传输层测试
-│   └── test_platform.c          # 平台测试
-│
-└── docs/
-    ├── ARCHITECTURE.md          # 架构文档
-    ├── API.md                   # API参考
-    ├── TESTING.md               # 测试指南
-    └── TROUBLESHOOTING.md       # 故障排查
+│   ├── aml_bt_firmware.c/.h
+│   ├── aml_bt.conf
+│   ├── w1_bt_fw_uart.bin, w1u_bt_fw_uart.bin, w1u_bt_fw_usb.bin
+│   ├── w2_bt_fw_uart.bin, w2_bt_fw_usb.bin
+│   ├── w2l_bt_15p4_fw_uart.bin, w2l_bt_15p4_fw_usb.bin
+│   └── btd, btiw
+├── tools/（phase3/phase4 检查脚本）
+└── docs/（含 LEGACY_* 参考文档）
 ```
 
 ---
 
-## 下一步行动
-
-1. **立即完成** (Week 1):
-   - ✅ 核心驱动框架设计完成
-   - 编译配置验证
-   - 基础单元测试
-
-2. **短期** (Week 2-3):
-   - USB/SDIO 传输驱动
-   - W2/W2L 平台驱动
-   - 集成测试
-
-3. **中期** (Week 4-5):
-   - 功耗管理完善
-   - 固件加载器
-   - 性能优化
-
-4. **长期** (Week 6+):
-   - 生产环境验证
-   - 文档完善
-   - 上游提交
-
----
-
-**项目状态**: 🟢 设计阶段完成，准备实现
-
-**预期完成**: 2025年Q2
-
-**维护承诺**: 长期LTS支持
-
+**最后更新**: 2026-12-17（按旧驱动源码核对修订）

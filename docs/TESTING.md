@@ -5,10 +5,10 @@
 ### 硬件要求
 
 ```
-1. ARM64开发板 (支持Amlogic W2/W2L)
+1. ARM64开发板 (Amlogic W1/W1U/W2/W2L 组合芯片)
    - 推荐: CoreELEC
    - 或: Android电视盒
-   - 蓝牙模块: USB或SDIO连接
+   - 蓝牙模块: USB / SDIO / PCIe；W1/W1U SDIO 的 HCI 走 UART(ttyS1)
 
 2. 主机开发机
    - 操作系统: Linux (Debian/Ubuntu)
@@ -51,14 +51,13 @@ make modules
 # 交叉编译 (Amlogic)
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules
 
-# 检查编译结果
-ls -lh core/*.ko transport/*/*.ko
+# 检查编译结果（Kbuild 为每个 .c 生成独立 .ko）
+ls -lh core/*.ko transport/*/*.ko platform/*.ko firmware/*.ko
 ```
 
 **验证标准**:
-- ✅ 编译通过，0警告
-- ✅ 生成所有.ko文件
-- ✅ 大小合理 (< 500KB)
+- ✅ 编译通过，0 警告
+- ✅ 生成 `core/aml_bt_{core,hci,data,dt,pm}.ko`、`transport/{usb,sdio,uart,pci}/*.ko`、`platform/*.ko`、`firmware/aml_bt_firmware.ko`
 
 ### 2. 模块加载测试
 
@@ -66,19 +65,23 @@ ls -lh core/*.ko transport/*/*.ko
 # 检查依赖模块
 lsmod | grep bluetooth
 
-# 加载核心模块
+# 加载依赖模块（core/hci/data/dt/pm/platform/firmware，注意依赖顺序）
 sudo insmod core/aml_bt_core.ko
+sudo insmod platform/aml_bt_platform.ko
+sudo insmod firmware/aml_bt_firmware.ko
+sudo insmod core/aml_bt_hci.ko
+sudo insmod core/aml_bt_data.ko
+sudo insmod core/aml_bt_dt.ko
+sudo insmod core/aml_bt_pm.ko
 
 # 验证加载
 lsmod | grep aml_bt
-dmesg | tail -20
 
-# 加载传输层 (USB)
-sudo insmod transport/usb/aml_bt_usb.ko
+# 加载传输层（按硬件选择其一）
+sudo insmod transport/usb/aml_bt_usb.ko     # 或 sdio/uart/pci
 
-# 检查设备
-lsblk          # 检查分区
-hciconfig -a   # 检查HCI设备
+dmesg | tail -50
+hciconfig -a                                # 检查 HCI 设备
 ```
 
 **验证标准**:
@@ -93,10 +96,13 @@ hciconfig -a   # 检查HCI设备
 hciconfig
 
 # 预期输出示例:
-# hci0:   Type: Primary  Bus: USB
+# hci0:   Type: Primary  Bus: USB     （W1/W1U SDIO 组合应为 Bus: UART）
 #         BD Address: XX:XX:XX:XX:XX:XX  ACL MTU: 1021:4  SCO MTU: 96:6
 #         UP RUNNING PSCAN ISCAN
 #         RX bytes:12345 acl:0 sco:0 evt:245 ERR:0 DRP:0 TX bytes:4567 acl:0 cmd:245 ERR:0
+#
+# 同时检查日志中的固件与 ring 调试信息：
+#   dmesg | grep -i "firmware\|RX ring offsets\|BT PMU"
 
 # 获取详细信息
 hciconfig hci0 version

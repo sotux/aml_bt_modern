@@ -39,6 +39,21 @@
 | **[PHASE2_IMPLEMENTATION_DETAIL.md](./PHASE2_IMPLEMENTATION_DETAIL.md)** | Phase 2技术细节 | 2026-12-11 |
 | **[PHASE2_QUICKREF.md](./PHASE2_QUICKREF.md)** | Phase 2快速参考 | 原始 |
 
+### 旧驱动参考文档（新增）
+
+基于 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧版源码整理，用于重构对照：
+
+| 文档 | 说明 | 更新日期 |
+|------|------|---------|
+| **[LEGACY_DRIVER_OVERVIEW.md](./LEGACY_DRIVER_OVERVIEW.md)** | 旧驱动源码结构、芯片/传输矩阵、模块加载与字符设备 | 2026-12-17 |
+| **[LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)** | 上电/下电/复位/休眠唤醒时序与 PMU/AON 寄存器 | 2026-12-17 |
+| **[LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md)** | 固件文件格式、RAM 布局、USB/SDIO/UART/PCIe 下载流程、配置与 MAC/ManfData | 2026-12-17 |
+| **[LEGACY_TRANSPORT_USB.md](./LEGACY_TRANSPORT_USB.md)** | USB 传输层：CBW 协议、SRAM FIFO 映射、RX 轮询/TX 队列、HCI 接口 | 2026-12-17 |
+| **[LEGACY_TRANSPORT_SDIO.md](./LEGACY_TRANSPORT_SDIO.md)** | SDIO 传输层：Function 规划、CMD52/CMD53、地址窗口、SDIO BT 驱动 | 2026-12-17 |
+| **[LEGACY_TRANSPORT_UART.md](./LEGACY_TRANSPORT_UART.md)** | UART/hciattach：TCI 厂商命令、固件下载、波特率切换、15.4/coex | 2026-12-17 |
+| **[LEGACY_HCI_AND_PM.md](./LEGACY_HCI_AND_PM.md)** | HCI 数据面、RC 列表、功耗管理、恢复机制、调试与共存驱动 | 2026-12-17 |
+| **[LEGACY_MODERN_MAPPING.md](./LEGACY_MODERN_MAPPING.md)** | 旧实现到 `aml_bt_modern` 的映射与差异/坑点清单 | 2026-12-17 |
+
 ### 项目进度文档
 
 | 文档 | 说明 | 更新日期 |
@@ -115,19 +130,25 @@ API.md (查看接口)
 
 ## 📊 文档统计
 
-- **总文档数**: 19个
+- **总文档数**: 27个（含 8 个 LEGACY_* 旧驱动参考文档）
 - **核心文档**: 5个 (README, API, ARCHITECTURE, TESTING, TROUBLESHOOTING)
+- **旧驱动参考文档**: 8个 (LEGACY_*)
 - **实现文档**: 3个
 - **进度文档**: 10个
 - **其他文档**: 1个
 
-**总字数**: ~50,000字
+**总字数**: ~80,000字
 
 ---
 
 ## 🔄 文档更新历史
 
-### 2026-12-11 (最新)
+### 2026-12-17 (最新)
+- ✅ 分析旧驱动 `aml_bt/`、`w1-aml/`、`w2-aml/`，新增 8 个 `LEGACY_*` 参考文档
+- ✅ 按旧驱动源码修正 `ARCHITECTURE.md`、`IMPLEMENTATION.md`、`API.md`、`TROUBLESHOOTING.md`、`TESTING.md`、`README.md`
+- ✅ 修正：传输层协议（USB CBW/SDIO func/UART TCI/PCIe）、共享 SRAM 与 ring 偏移指针、PMU/AON 寄存器、固件裸头格式、模块文件清单、PM 与恢复流程
+
+### 2026-12-11
 - ✅ 创建标准文档 (API, ARCHITECTURE, TESTING, TROUBLESHOOTING)
 - ✅ 整理所有文档到docs/目录
 - ✅ 更新README.md反映Phase 4完成状态
@@ -158,7 +179,7 @@ API.md (查看接口)
 
 ---
 
-**文档最后更新**: 2026-12-11
+**文档最后更新**: 2026-12-17
 
-**项目状态**: 🟢 Phase 4 完成，Phase 5 待开始
+**项目状态**: 🟡 驱动框架完成，正按旧驱动硬件细节对齐调试
 

@@ -132,8 +132,9 @@ insmod: ERROR: unknown symbol in module, or unknown parameter
 # 1. 加载蓝牙基础模块
 sudo modprobe bluetooth
 
-# 2. 加载USB支持 (如果使用USB传输)
-sudo modprobe usbcore usb_common
+# 2. 加载依赖模块（core/platform/firmware/hci/data/dt/pm，最后加载传输模块；实际模块文件见 Kbuild）
+sudo modprobe aml_bt_core aml_bt_platform aml_bt_firmware aml_bt_hci aml_bt_data aml_bt_dt aml_bt_pm
+sudo modprobe aml_bt_usb        # 或 aml_bt_sdio / aml_bt_uart / aml_bt_pcie
 
 # 3. 检查已加载模块
 lsmod | grep bluetooth
@@ -202,12 +203,12 @@ aml_bt: RX ring offsets: type r=0 w=..., event r=0 w=..., data r=0 w=...
 
 ### W1 模块 hci0 DOWN / BD Address 00:00:00:00:00:00 (HCI 实际走 UART)
 
-**症状**: 模块探测成功但蓝牙不可用：
+**症状**: 模块探测成功但蓝牙不可用：无 hci0，或（旧实现误把 SDIO 注册为 HCI 时）`hciconfig -a` 显示 `Bus: SDIO`、BD Address 全 0、`DOWN`：
 
 ```
 aml_bt: Probing SDIO device: 8888:8888
 hciconfig -a
-hci0:   Type: Primary  Bus: SDIO
+hci0:   Type: Primary  Bus: SDIO   # 仅旧实现/误注册时出现
         BD Address: 00:00:00:00:00:00  ACL MTU: 0:0  SCO MTU: 0:0
         DOWN
 ```
@@ -231,6 +232,12 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
    按厂商 TCI 协议下载 `aml/w1_bt_fw_uart.bin` (ICCM/DCCM)，配置 RF 参数、
    启动 BT CPU、写入 BD_ADDR (`0xFC1A`)，之后注册标准 H4 `hci_dev`
    (Bus: UART)。
+
+**已知限制/待补齐（对照旧 `aml_hciattach`）**：
+- 当前 UART 代码固定使用 `aml/w1_bt_fw_uart.bin`（8 字节头、256K ROM），对 W1U（12 字节头+ADD）、W2/W2L（384K ROM）及 W2L 15.4 不适用，需按平台名/头格式扩展；
+- 尚未实现旧工具的 wakeup/APCF 参数（0xFC22）、RF 参数文件（`aml_bt_rf.txt`/`a2dp_mode_cfg.txt`）、efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（当前为随机 22:22 前缀地址）；
+- 缺少 15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`；
+- 旧的 SDIO+UART 组合中，W1U 还需先触发 `/dev/stpbt` 下载 SDIO ADD patch（见 LEGACY_TRANSPORT_UART.md）。
 
 **验证方法**: dmesg 应依次出现
 
@@ -274,8 +281,8 @@ hcitool scan --flush --length=10
 **如果仍无结果**:
 
 ```bash
-# 1. 检查射频功率
-sudo hcitool hci0 tx_power
+# 1. 检查射频功率（使用 btmgmt 或 hcitool 实际可用命令）
+sudo btmgmt info
 
 # 2. 重置设备
 sudo hciconfig hci0 down
@@ -296,14 +303,14 @@ sudo hciconfig hci0 up
 # 1. 检查错误计数
 dmesg | tail -50 | grep -i "error\|disconnect"
 
-# 2. 监控中断
-watch -n 1 'cat /proc/interrupts | grep aml'
+# 2. 监控中断（GPIO 唤醒中断）
+watch -n 1 'cat /proc/interrupts | grep -i aml'
 
-# 3. 检查URB状态 (USB)
-dmesg | grep -i "urb.*error"
+# 3. 检查传输层统计（USB/SDIO）
+cat /sys/kernel/debug/aml_btz/stats
 
 # 4. 启用调试日志
-echo 3 > /sys/kernel/debug/aml_btz/debug_level
+echo 8 > /sys/kernel/debug/aml_btz/debug_level
 dmesg -w | grep -i aml_bt
 ```
 
@@ -365,54 +372,43 @@ aml_bt: Failed to load firmware
 **排查步骤**:
 
 ```bash
-# 1. 检查固件文件
-ls -la firmware/
+# 1. 检查安装后的固件文件（运行时路径 /lib/firmware/aml）
+ls -la /lib/firmware/aml/
 
-# 2. 验证固件路径配置
-cat core/aml_bt_core.c | grep -i "firmware"
+# 2. 核对驱动实际请求的固件名（dmesg 中 request_firmware 失败信息）
+dmesg | grep -i "firmware\|request_firmware"
 
 # 3. 检查文件权限
-ls -l firmware/*.bin
+ls -l /lib/firmware/aml/*.bin
 
-# 4. 查看内核日志
-dmesg | grep -i "firmware"
+# 4. 检查文件是否真的是 Amlogic 固件（裸头，不是自定义 magic）
+xxd -l 16 /lib/firmware/aml/w2_bt_fw_usb.bin
+# W1/W2/W2L: u32[0]=iccm_total(含ROM), u32[1]=dccm_size
+# W1U      : u32[0]=0x50000, u32[1]=add_size(0x3c00), u32[2]=dccm_size(0x10000)
 ```
 
 **常见原因和解决方案**:
 
 | 原因 | 症状 | 解决方案 |
 |------|------|---------|
-| 文件不存在 | `no such file` | 检查固件文件位置 |
-| 权限不足 | `permission denied` | `chmod 644 fw.bin` |
-| 路径错误 | `file not found` | 检查REQUEST_FIRMWARE路径 |
-| 文件损坏 | `crc error` | 重新下载固件 |
+| 文件不存在 | `no such file` | 检查 `/lib/firmware/aml/` 与 `request_firmware("aml/...")` 名称 |
+| 权限不足 | `permission denied` | `chmod 644` |
+| 路径错误 | `file not found` | 核对该平台/传输应使用的文件名（W1U 用 `w1u_bt_fw_{uart,usb}.bin`，W2L 用 `w2l_bt_15p4_fw_*.bin`） |
+| 头部格式不符 | `firmware ... too small/truncated` 或下载地址错乱 | W1U 是 12 字节头（iccm/add/dccm），W2L ROM 为 384KB；见 LEGACY_FIRMWARE_LOADING.md |
+| 文件损坏 | 下载后回读 `memcmp` 失败 | 重新安装原始固件 |
 
-### 固件版本不匹配
+### 固件版本/格式不匹配
 
-**症状**:
-```
-Firmware version mismatch: expected 0x1234, got 0x5678
-```
+**症状**: 固件加载成功但 CPU 未启动（`REG_FW_PC 0x200034` 不变）、下载后校验失败，或 dmesg 出现 size/truncated 错误。
 
-**解决方案**:
-
-```bash
-# 1. 检查当前固件版本
-hcitool cmd 0x04 0x0001
-# 返回版本信息
-
-# 2. 确认预期版本
-grep -r "0x1234" core/
-
-# 3. 更新固件
-# 下载正确版本到 firmware/ 目录
-cp /path/to/correct_fw.bin firmware/
-
-# 4. 重新加载驱动
-sudo rmmod aml_bt_*
-sleep 1
-sudo insmod core/aml_bt_core.ko
-```
+**原因与解决**:
+- 核对固件名与平台/接口匹配（见上表）；
+- 确认固件头：
+  - W1/W2/W2L：8 字节裸头 `[iccm_total, dccm_size]`，ICCM 位于 `data[ICCM_ROM_SIZE+8]`，DCCM 位于 `data[iccm_total+8]`；
+  - W1U：12 字节裸头 `[iccm_total=0x50000, add_size=0x3c00, dccm_size=0x10000]`；SDIO 只下载 ADD 到 `0x00a12800`，ICCM/DCCM 在 `data[0x4000c]`、`data[0x5000c+add_size]`；
+  - W1U 特殊值：`dccm_size == 0x0cc0006f` 表示无 SRAM 代码，跳过下载；
+- 固件版本信息（旧工具 `amlbt_get_fw_ver`）位于固件数据偏移 +7，格式 `date:%02x.%02x, number:0x%02x%02x`，写入 `/etc/bluetooth/aml/bt_fw_version`。
+- 注：`firmware/aml_bt_firmware.c` 当前的 magic/segment 校验并非真实 Amlogic 固件格式，若经过该路径会报 Invalid firmware magic。
 
 ---
 
@@ -434,24 +430,18 @@ top -b -n 1 | grep aml
 # 3. 检查中断频率
 watch -n 1 'cat /proc/interrupts | grep aml'
 
-# 4. 检查缓冲区使用
-cat /sys/kernel/debug/aml_btz/stats | grep buffer
+# 4. 检查驱动统计/配置（实际 debugfs 节点）
+cat /sys/kernel/debug/aml_btz/stats
+cat /sys/kernel/debug/aml_btz/config
+cat /sys/kernel/debug/aml_btz/debug_level
 ```
 
-**优化建议**:
+**排查与优化方向**（基于旧驱动事实）:
 
-```
-1. 增加URB池大小
-   编辑: transport/usb/aml_bt_usb.c
-   改变: #define URB_POOL_SIZE 4 → 8
-
-2. 调整缓冲区大小
-   编辑: core/aml_bt_core.c
-   改变: #define RX_BUF_SIZE 4096 → 8192
-
-3. 禁用功耗管理 (测试用)
-   加载: insmod core/aml_bt_core.ko disable_pm=1
-```
+1. USB/SDIO 的 RX 采用 20ms 轮询共享 SRAM rings（现代代码），旧驱动为正常 8ms / sink 1ms（根据 `sink_mode` meta+20）。降低 `poll_work` 周期或实现更高效的唤醒机制可降低延迟，但需注意 SDIO/USB 访问互斥；
+2. USB 的 `poll_len=2364`（事件 meta）、type ring 256B、event ring 2048B、data ring 4128B；W1U data ring 为 4128B，W2/W2L 为 4128B；
+3. 检查 ring 指针应为环内偏移（0..size-1）；偏移错乱会造成丢包/乱码；
+4. 检查 TX 队列/CMD FIFO 是否被固件流控阻塞（`Amlogic TX queue full` / `Amlogic command FIFO full` 日志）。
 
 ### 高延迟
 
@@ -463,14 +453,14 @@ cat /sys/kernel/debug/aml_btz/stats | grep buffer
 # 1. 测试延迟
 time hcitool cc <ADDR>  # 重复10次
 
-# 2. 检查命令队列
-cat /sys/kernel/debug/aml_btz/cmd_queue
+# 2. 查看 HCI 命令队列水位（通过内核接口/后续导出的 debugfs 节点；当前仅有 stats/config/debug_level）
+#    暂时可查看驱动日志中的 "Command timeout"/"Queued HCI cmd" 信息
 
-# 3. 监控中断处理时间
-dmesg | grep "irq_time:"
+# 3. 监控中断与轮询
+cat /proc/interrupts | grep -i aml
 
-# 4. 检查是否有优先级反转
-ps aux | grep -E "irq|kthread"
+# 4. 查看 ring 指针调试日志
+dmesg | grep -i "RX ring offsets"
 ```
 
 **优化建议**:
