@@ -27,6 +27,7 @@
 #include <linux/random.h>
 #include <linux/string.h>
 #include <linux/errno.h>
+#include <linux/jiffies.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci.h>
 #include <net/bluetooth/hci_core.h>
@@ -89,6 +90,13 @@ struct aml_bt_uart {
     u64 tx_bytes;
     u32 rx_bytes;
     u32 rx_packets;
+    u64 tx_acl_done;
+    u64 comp_pkts;
+    unsigned long last_comp_jiffies;
+    unsigned long last_acl_tx_jiffies;
+    unsigned long tx_stall_jiffies;
+    u32 tx_zero_writes;
+    u32 tx_partial_writes;
 
     /* HCI TX */
     struct sk_buff_head tx_queue;
@@ -97,6 +105,11 @@ struct aml_bt_uart {
 };
 
 static struct aml_bt_uart *aml_bt_uart_global;
+
+/* Disable hardware CTS flow control when set to 0. */
+static bool flow_control = true;
+module_param(flow_control, bool, 0644);
+MODULE_PARM_DESC(flow_control, "Use UART CTS/RTS hardware flow control (default: true)");
 
 static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
 {
@@ -164,6 +177,51 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
     if (!u->hdev)
         return;
 
+    if (u->rx_type == HCI_EVENT_PKT && u->rx_need >= 3 &&
+        u->rx_buf[0] == HCI_EV_NUM_COMP_PKTS) {
+        unsigned long now = jiffies;
+        u64 outstanding = u->tx_acl_done > u->comp_pkts ?
+                          u->tx_acl_done - u->comp_pkts : 0;
+        u8 num_handles = u->rx_buf[2];
+        u32 pkts = 0;
+        unsigned int i;
+
+        for (i = 0; i < num_handles; i++) {
+            unsigned int off = 3 + i * 4;
+
+            if (off + 4 > u->rx_need)
+                break;
+            pkts += u->rx_buf[off + 2] | (u->rx_buf[off + 3] << 8);
+        }
+
+        if (u->last_comp_jiffies &&
+            time_after(now, u->last_comp_jiffies + msecs_to_jiffies(100)) &&
+            (outstanding ||
+             time_after(u->last_acl_tx_jiffies, u->last_comp_jiffies))) {
+            struct tty_struct *tty = READ_ONCE(u->tty);
+            unsigned long gap_ms = jiffies_to_msecs(now - u->last_comp_jiffies);
+            unsigned long acl_age = u->last_acl_tx_jiffies ?
+                jiffies_to_msecs(now - u->last_acl_tx_jiffies) : 0;
+            unsigned long stall_age = u->tx_stall_jiffies ?
+                jiffies_to_msecs(now - u->tx_stall_jiffies) : 0;
+            int stall_seen = u->tx_stall_jiffies &&
+                time_after(u->tx_stall_jiffies, u->last_comp_jiffies);
+
+            aml_bt_warn(u->bt,
+                        "HCI completion gap %lums: outstanding=%llu tx_acl=%llu comp=%llu tty_buf=%d room=%d txq=%u txskb=%u last_acl_age=%lums zero=%u partial=%u stall_seen=%d stall_age=%lums\n",
+                        gap_ms, outstanding, u->tx_acl_done, u->comp_pkts,
+                        tty ? tty_chars_in_buffer(tty) : -1,
+                        tty ? tty_write_room(tty) : -1,
+                        skb_queue_len(&u->tx_queue),
+                        u->tx_skb ? u->tx_skb->len : 0,
+                        acl_age, u->tx_zero_writes,
+                        u->tx_partial_writes, stall_seen, stall_age);
+        }
+
+        u->comp_pkts += pkts;
+        u->last_comp_jiffies = now;
+    }
+
     skb = bt_skb_alloc(u->rx_need, GFP_ATOMIC);
     if (!skb)
         return;
@@ -176,8 +234,11 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
 static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t count)
 {
     size_t i;
+    struct hci_dev *hdev = READ_ONCE(u->hdev);
 
     u->rx_bytes += count;
+    if (hdev)
+        hdev->stat.byte_rx += count;
     for (i = 0; i < count; i++) {
         u8 c = data[i];
 
@@ -367,16 +428,27 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
             continue;
         }
 
-        if (ret > 0) {
+        if (ret == 0) {
+            u->tx_zero_writes++;
+            u->tx_stall_jiffies = jiffies;
+        } else {
             hdev = READ_ONCE(u->hdev);
             if (hdev)
                 hdev->stat.byte_tx += ret;
             skb_pull(skb, ret);
+            if (skb->len) {
+                u->tx_partial_writes++;
+                u->tx_stall_jiffies = jiffies;
+            }
         }
 
         if (skb->len)
             break;
 
+        if (hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT) {
+            u->tx_acl_done++;
+            u->last_acl_tx_jiffies = jiffies;
+        }
         aml_bt_uart_tx_pkt_complete(u, hci_skb_pkt_type(skb));
         u->tx_skb = NULL;
         kfree_skb(skb);
@@ -483,7 +555,11 @@ static void aml_bt_uart_raw_termios(struct aml_bt_uart *u)
     ktermios.c_oflag &= ~OPOST;
     ktermios.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     ktermios.c_cflag &= ~(CSIZE | PARENB);
-    ktermios.c_cflag |= CS8 | CLOCAL | CREAD | CRTSCTS;
+    ktermios.c_cflag |= CS8 | CLOCAL | CREAD;
+    if (flow_control)
+        ktermios.c_cflag |= CRTSCTS;
+    else
+        ktermios.c_cflag &= ~CRTSCTS;
     ktermios.c_cflag &= ~CBAUD;
     tty_termios_encode_baud_rate(&ktermios, AML_BT_UART_BAUD_INIT,
                                  AML_BT_UART_BAUD_INIT);
@@ -718,7 +794,7 @@ static int aml_bt_uart_update_baudrate(struct aml_bt_uart *u)
     /* Match vendor flow: disable flow, switch to 4M, re-enable flow */
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_INIT, false);
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, false);
-    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, true);
+    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, flow_control);
 
     /*
      * Legacy hciattach sends 00 00 00 01 for this register, i.e. bit24

@@ -241,6 +241,15 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
 - `0xfef3` 固件下载第一包超时的根因是 `0xa70014` 写错值：旧 `aml_hciattach` 写入字节 `00 00 00 01`（小端 `0x01000000`，置 bit24），现代代码曾误写为 `0x00000001`（bit0），boot ROM 未进入下载/RF 控制状态就忽略了 `0xfef3`。现已改为 `0x01000000`；
 - 已补齐 `0xFC22` wakeup/ManfData 参数（W1 按旧流程跳过）；RF 参数使用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`；W1U 的 SDIO ADD patch 由 SDIO 驱动在启动 UART 前下载；
 - A2DP 音频卡顿：旧实现把 HCI skb 直接交给 `tty->ops->write()`，tty/UART 发送环满时返回 0 或部分写入，代码会丢掉剩余包内容（甚至截断 ACL 包）导致音乐卡顿。现改为保存部分发送的 `tx_skb`，依赖 ldisc `write_wakeup` 恢复发送，不再丢包。
+- A2DP 卡顿的 `btmon` 分析（Tanix-X4/W1 + QCY Melobuds ANC）：
+  - 正常 A2DP 为每 43.5ms 一个 ACL（每包 15 个 SBC frame，RTP timestamp +1920），主机使用完控制器报告的 8 个 ACL buffer 后必须等待 `Number Of Completed Packets (0x13)`；
+  - trace 中出现多段 104~898ms 的 completion 停顿；停顿期间主机 8 个 ACL credit 耗尽并停发，恢复后控制器以约 3.7ms/包（空口满速）连续完成 8 包，主机再突发排空积压；
+  - PulseAudio 的 A2DP SBC 自适应逻辑检测到 L2CAP socket 来不及接收（`bytes_to_send > 2 * write_block_size`），会调用 `reduce_encoder_bitrate()` 将 bitpool 直接降 5 并丢弃积压音频，随后每 0.5s 升 1；trace 中可见 bitpool 2→11 爬升并在卡顿后掉回 2，这正是可闻卡顿/丢音的直接来源；
+  - 与耳机、天线配置、WiFi 扫描相关的已做隔离：同一耳机在手机上不卡；`BtAntenna=1` 仍卡；停掉 `connman`/`wpa_supplicant` 后确认 `wifi_mac_start_scan` 停止但蓝牙仍卡（注意：W1 BT 与 WiFi 共用 SDIO 公共驱动，不要在运行时 `rmmod vlsicomm/aml_sdio`，会导致 panic）。
+  - 当前驱动新增 `HCI completion gap` 诊断日志：
+    - 若 `stall_seen=0`、`last_acl_age` 很大、`tty_buf`/`txq` 为 0，说明包早已交给主机 UART，停顿在控制器/空口侧；
+    - 若 `stall_seen=1`（`zero`/`partial` 增加、`txskb`/`tty_buf` 非 0），说明主机 UART TX 被控制器流控（CTS）或串口发送阻塞；
+  - 可临时用 `/storage/.config/modprobe.d/aml_bt_uart.conf` 写 `options aml_bt_uart flow_control=0` 重启，验证关闭 UART 硬件流控后的表现。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
