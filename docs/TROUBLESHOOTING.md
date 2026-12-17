@@ -258,6 +258,15 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
   - 对照旧 `sdio_driver_bt/bt_hal_plateform.c` 补齐 W1 上电握手（标记 BT SDIO alive、等待 WiFi probe/insmod、`w1_host_wake_w1_req()` 唤醒 WiFi 固件、AON_A15 清理顺序），并设置 `HCI_QUIRK_RESET_ON_CLOSE` 去掉 `hci_dev_open` 阶段重复的 HCI Reset；如仍卡，还需要继续从控制器固件/空口侧定位。
   - `flow_control=0` 与 `acl_pace_ms=20` 实测均仍卡，且 gap 仍为 `outstanding=8 txq=0 txskb=0 stall_seen=0`（pacing 时可见 txq 积压），进一步排除主机 UART 流控/突发节奏。
   - 审计发现旧握手代码从未生效：Linux 5.15 `__symbol_get()` 仅允许 `GPL_ONLY` 符号，而 `aml_sdio.ko` 以 `EXPORT_SYMBOL` 导出，`symbol_get()` 全部返回 NULL（内核会打印 `failing symbol_get of non-GPLONLY symbol ...`）。现改为 `EXPORT_SYMBOL_GPL` 并增加缺失符号日志/`request_module()` 兜底；同时修正 `RG_SDIO_IF_MISC_CTRL (0x5080)` 应经 SDIO func2 访问、A12 快照读取移到 WiFi wake 之后。
+  - 对照旧 `config_bt_pmu_reg()` 发现现代上电流程未清除 `RG_BT_SDIO_PMU_HOST_REQ (0x231) bit5` 保活位，现已补上。
+  - 新增 `gap_probe_ms`（默认 300）停顿期探针：在 completion 停顿期间主动发送 `Read RSSI` / `Read Link Quality` / `Read Failed Contact Counter`，同时打印连接 `mode/state`，用于区分“控制器 CPU/固件停止响应”和“空口/RF/共存阻塞 ACL 发送”。下次测试请同时采集：
+    ```bash
+    dmesg | grep -E 'aml_bt.*(completion gap|gap probe|WiFi firmware wake|symbol_get)'
+    hcitool con
+    hcitool -i hci0 lq <耳机MAC>
+    hcitool -i hci0 rssi <耳机MAC>
+    ```
+    （`hcitool con` 同时可确认连接是否处于 `lm SNIFF`。）
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；

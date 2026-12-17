@@ -47,6 +47,21 @@
 #define HCI_VSC_WAKE_WRITE_DATA     0xfc22
 #define W1U_ROM_START_CODE          0x0cc0006f
 
+#define HCI_OP_READ_LINK_QUALITY            0x1403
+#define HCI_OP_READ_FAILED_CONTACT_COUNTER  0x1401
+
+struct aml_bt_hci_rp_read_link_quality {
+    u8 status;
+    __le16 handle;
+    u8 link_quality;
+} __packed;
+
+struct aml_bt_hci_rp_read_failed_contact_counter {
+    u8 status;
+    __le16 handle;
+    __le16 failed_contact_counter;
+} __packed;
+
 /* Address maps as seen by the TCI firmware download command */
 #define ICCM_RAM_BASE               0x000000
 #define DCCM_RAM_BASE               0xd00000
@@ -107,6 +122,12 @@ struct aml_bt_uart {
     struct sk_buff_head tx_queue;
     struct sk_buff *tx_skb;
     struct work_struct tx_work;
+
+    /* Optional controller-responsiveness probe during ACL completion gaps */
+    u16 last_acl_handle;
+    bool probe_enabled;
+    struct delayed_work gap_probe_work;
+    struct workqueue_struct *probe_wq;
 };
 
 static struct aml_bt_uart *aml_bt_uart_global;
@@ -125,6 +146,17 @@ MODULE_PARM_DESC(max_acl_pkts, "Cap the controller ACL packet count reported to 
 static unsigned int acl_pace_ms;
 module_param(acl_pace_ms, uint, 0644);
 MODULE_PARM_DESC(acl_pace_ms, "Minimum interval between ACL packets written to UART (ms, 0 = disabled)");
+
+/*
+ * When an ACL packet remains outstanding longer than this, probe the
+ * controller with Read RSSI / Read Link Quality from a separate workqueue.
+ * That distinguishes a stalled controller/firmware from a baseband/RF/coex
+ * problem: a responsive controller returns the command complete while the
+ * ACL completion is still pending.
+ */
+static unsigned int gap_probe_ms = 300;
+module_param(gap_probe_ms, uint, 0644);
+MODULE_PARM_DESC(gap_probe_ms, "Probe controller after an ACL completion gap (ms, 0 = disabled)");
 
 static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
 {
@@ -344,6 +376,158 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
     }
 }
 
+static struct sk_buff *aml_bt_uart_cmd_sync(struct hci_dev *hdev, u16 opcode,
+                                           const void *param, u8 plen,
+                                           unsigned int timeout_ms)
+{
+    struct sk_buff *skb;
+
+    if (!test_bit(HCI_UP, &hdev->flags))
+        return ERR_PTR(-ENETDOWN);
+
+    mutex_lock(&hdev->req_lock);
+    if (!test_bit(HCI_UP, &hdev->flags)) {
+        mutex_unlock(&hdev->req_lock);
+        return ERR_PTR(-ENETDOWN);
+    }
+
+    skb = __hci_cmd_sync(hdev, opcode, plen, param,
+                          msecs_to_jiffies(timeout_ms));
+    mutex_unlock(&hdev->req_lock);
+    return skb;
+}
+
+static void aml_bt_uart_gap_probe_work(struct work_struct *work)
+{
+    struct aml_bt_uart *u = container_of(to_delayed_work(work),
+                                         struct aml_bt_uart,
+                                         gap_probe_work);
+    struct hci_dev *hdev = READ_ONCE(u->hdev);
+    unsigned int interval = READ_ONCE(gap_probe_ms);
+    struct hci_conn *conn;
+    struct sk_buff *skb;
+    unsigned long ref_jiffies, start;
+    long rssi_ms = -1, lq_ms = -1, fcc_ms = -1;
+    u64 outstanding;
+    u16 handle;
+    u8 mode = 0xff, state = 0xff;
+    int rssi_err = 0, lq_err = 0, fcc_err = 0;
+    int rssi_status = -1, lq_status = -1, fcc_status = -1;
+    s8 rssi = 0;
+    u8 lq = 0;
+    unsigned int fcc = 0;
+
+    if (!interval || !READ_ONCE(u->probe_enabled) || !hdev ||
+        !READ_ONCE(u->probe_wq) || !test_bit(HCI_UP, &hdev->flags))
+        return;
+
+    outstanding = u->tx_acl_done > u->comp_pkts ?
+                  u->tx_acl_done - u->comp_pkts : 0;
+    ref_jiffies = u->last_comp_jiffies ?
+                  u->last_comp_jiffies : u->last_acl_tx_jiffies;
+    if (!outstanding || !ref_jiffies ||
+        time_before(jiffies, ref_jiffies + msecs_to_jiffies(interval)))
+        goto requeue;
+
+    handle = READ_ONCE(u->last_acl_handle);
+    if (!handle)
+        goto requeue;
+
+    rcu_read_lock();
+    list_for_each_entry_rcu(conn, &hdev->conn_hash.list, list) {
+        if (conn->handle == handle) {
+            mode = conn->mode;
+            state = conn->state;
+            break;
+        }
+    }
+    rcu_read_unlock();
+
+    {
+        struct hci_cp_read_rssi cp = {
+            .handle = cpu_to_le16(handle),
+        };
+
+        start = jiffies;
+        skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_RSSI, &cp,
+                                   sizeof(cp), 200);
+        rssi_ms = jiffies_to_msecs(jiffies - start);
+        if (IS_ERR(skb)) {
+            rssi_err = PTR_ERR(skb);
+        } else {
+            if (skb->len >= sizeof(struct hci_rp_read_rssi)) {
+                const struct hci_rp_read_rssi *rp = (void *)skb->data;
+
+                rssi_status = rp->status;
+                rssi = rp->rssi;
+            }
+            kfree_skb(skb);
+        }
+    }
+
+    if (!rssi_err) {
+        struct hci_cp_read_rssi cp = {
+            .handle = cpu_to_le16(handle),
+        };
+
+        start = jiffies;
+        skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_LINK_QUALITY, &cp,
+                                   sizeof(cp), 200);
+        lq_ms = jiffies_to_msecs(jiffies - start);
+        if (IS_ERR(skb)) {
+            lq_err = PTR_ERR(skb);
+        } else {
+            if (skb->len >= sizeof(struct aml_bt_hci_rp_read_link_quality)) {
+                const struct aml_bt_hci_rp_read_link_quality *rp =
+                    (void *)skb->data;
+
+                lq_status = rp->status;
+                lq = rp->link_quality;
+            }
+            kfree_skb(skb);
+        }
+    }
+
+    if (!rssi_err && !lq_err) {
+        struct hci_cp_read_rssi cp = {
+            .handle = cpu_to_le16(handle),
+        };
+
+        start = jiffies;
+        skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_FAILED_CONTACT_COUNTER,
+                                   &cp, sizeof(cp), 200);
+        fcc_ms = jiffies_to_msecs(jiffies - start);
+        if (IS_ERR(skb)) {
+            fcc_err = PTR_ERR(skb);
+        } else {
+            if (skb->len >=
+                sizeof(struct aml_bt_hci_rp_read_failed_contact_counter)) {
+                const struct aml_bt_hci_rp_read_failed_contact_counter *rp =
+                    (void *)skb->data;
+
+                fcc_status = rp->status;
+                fcc = le16_to_cpu(rp->failed_contact_counter);
+            }
+            kfree_skb(skb);
+        }
+    }
+
+    aml_bt_warn(u->bt,
+                "HCI gap probe: gap=%ums outstanding=%llu handle=%u mode=%u state=%u "
+                "rssi=%ldms(err=%d,status=%d,val=%d) lq=%ldms(err=%d,status=%d,val=%u) "
+                "fcc=%ldms(err=%d,status=%d,val=%u)\n",
+                jiffies_to_msecs(jiffies - ref_jiffies), outstanding,
+                handle, mode, state,
+                rssi_ms, rssi_err, rssi_status, rssi,
+                lq_ms, lq_err, lq_status, lq,
+                fcc_ms, fcc_err, fcc_status, fcc);
+
+requeue:
+    if (READ_ONCE(u->probe_enabled) && READ_ONCE(u->probe_wq))
+        queue_delayed_work(u->probe_wq, &u->gap_probe_work,
+                           msecs_to_jiffies(1000));
+}
+
 /* ldisc callbacks */
 static int aml_bt_uart_ldisc_open(struct tty_struct *tty)
 {
@@ -511,6 +695,14 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
 
 static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
 {
+    struct aml_bt_uart *u = hci_get_drvdata(hdev);
+
+    if (u && READ_ONCE(gap_probe_ms) && READ_ONCE(u->probe_wq)) {
+        WRITE_ONCE(u->probe_enabled, true);
+        queue_delayed_work(u->probe_wq, &u->gap_probe_work,
+                           msecs_to_jiffies(1000));
+    }
+
     return 0;
 }
 
@@ -535,8 +727,16 @@ static int aml_bt_uart_hdev_close(struct hci_dev *hdev)
 {
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
 
-    if (u)
+    if (u) {
+        /*
+         * Do not flush gap_probe_work here: hci_dev_do_close() holds
+         * hdev->req_lock while calling this callback, and the probe work
+         * may be waiting for that lock.  Disable it and let the owner
+         * (stop/unregister) cancel and destroy it after close returns.
+         */
+        WRITE_ONCE(u->probe_enabled, false);
         aml_bt_uart_tx_reset(u);
+    }
 
     return 0;
 }
@@ -567,6 +767,9 @@ static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
     }
 
     pkt_type = hci_skb_pkt_type(skb);
+    if (pkt_type == HCI_ACLDATA_PKT && skb->len >= 2)
+        WRITE_ONCE(u->last_acl_handle,
+                   get_unaligned_le16(skb->data) & 0x0fff);
     skb_push(skb, 1);
     skb->data[0] = pkt_type;
 
@@ -1167,6 +1370,12 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
     init_completion(&u->evt_complete);
     skb_queue_head_init(&u->tx_queue);
     INIT_WORK(&u->tx_work, aml_bt_uart_tx_work);
+    INIT_DELAYED_WORK(&u->gap_probe_work, aml_bt_uart_gap_probe_work);
+    u->probe_wq = alloc_ordered_workqueue("aml_bt_uart_probe", 0);
+    if (!u->probe_wq) {
+        kfree(u);
+        return -ENOMEM;
+    }
 
     aml_bt_uart_global = u;
 
@@ -1188,6 +1397,10 @@ err_tty:
     aml_bt_uart_close_tty(u);
 err:
     aml_bt_uart_global = NULL;
+    WRITE_ONCE(u->probe_enabled, false);
+    cancel_delayed_work_sync(&u->gap_probe_work);
+    destroy_workqueue(u->probe_wq);
+    WRITE_ONCE(u->probe_wq, NULL);
     kfree(u);
     return ret;
 }
@@ -1204,10 +1417,21 @@ void aml_bt_uart_stop(void)
 
     aml_bt_uart_tx_reset(u);
 
+    WRITE_ONCE(u->probe_enabled, false);
+
     if (u->hdev) {
         hci_unregister_dev(u->hdev);
+        cancel_delayed_work_sync(&u->gap_probe_work);
+        if (u->probe_wq) {
+            destroy_workqueue(u->probe_wq);
+            WRITE_ONCE(u->probe_wq, NULL);
+        }
         hci_free_dev(u->hdev);
         u->hdev = NULL;
+    } else if (u->probe_wq) {
+        cancel_delayed_work_sync(&u->gap_probe_work);
+        destroy_workqueue(u->probe_wq);
+        WRITE_ONCE(u->probe_wq, NULL);
     }
 
     aml_bt_uart_close_tty(u);

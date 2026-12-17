@@ -1966,6 +1966,9 @@ static int aml_bt_sdio_w1_power_on(struct aml_bt_dev *dev)
         return -ETIMEDOUT;
     }
 
+    /* Legacy clears the host keep-alive bit once the PMU is active. */
+    aml_bt_sdio_w1_host_req(data, BIT(5), 0);
+
     aml_bt_info(dev, "W1: BT PMU active (A15=0x%x)\n", a15);
     return 0;
 
