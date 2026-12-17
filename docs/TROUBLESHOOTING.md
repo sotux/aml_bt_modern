@@ -272,6 +272,26 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
     - `options aml_bt_uart br_only=1`：强制 BR-only（断开并重新连接耳机后生效），验证是否 EDR 长包/重传导致固件停顿；
     - `options aml_bt_uart antenna_override=1`（或 `0`）/`bt_sink_override=1`：确认 RF 天线配置实际生效并排除天线开关/PA 路径；
     - `options aml_bt_uart max_acl_mtu=512`：验证 ACL 分片大小是否有影响。
+  - 旧官方驱动对照与最新结论（2026-12-17）：
+    - 同一 Tanix-X4/W1 耳机下，旧官方 `aml_bt`+`w1-aml v1.8.3.3` 的 `old_btmon.txt`（8.9s、153 个 ACL）仍有 13 次 >100ms completion gap（最大 777ms，累计停顿约 5.1s）；新驱动 trace（9.8s、220 个 ACL）为 8 次 >100ms gap（最大 1.106s，累计约 4.5s）。旧驱动同样存在控制器停顿，并非现代驱动独有；A2DP 包长 272→542/572 字节的阶梯变化是 PulseAudio SBC bitpool 在卡顿后降码率再逐步回升的结果/放大因素。
+    - `default.log` 中带 `Read Local Version` 的停顿探针显示两类停顿：一类 `ver=36~168ms` 成功返回（`hci=9,lmp=9,manuf=0x0c85`，随后 `rssi=-53~-59`、`lq=0`、`fcc=0`、`txp=7`、`afh=-22`），说明控制器主命令通道仍活着但 ACL/链路不完成；另一类 `ver=204ms err=-110`，包括命令通道一起无响应。`mode=0 state=1` 排除了 sniff。
+    - 上游 mainline `hci_aml.c`、Aexe `W522A-Driver-Linux` 及 Amlogic 厂商仓库已核对：当前 `w1_bt_fw_uart.bin`（md5 `ddc9c33b...`，version `0x7458`/date `0x5226`）已是已知最新 W1 BT 固件；Aexe 的 W522A 方案同样默认 `SUPPORT_WIFI_BT_COEXIST=0`，未找到可用的 A2DP 固件补丁。
+    - **新增运行时 WiFi 射频彻底隔离测试**（需包含本次提交的模块，且不要在 modprobe 参数里设置）：
+      ```bash
+      # 先让 hci0 up、连接耳机并播放音乐，再执行：
+      echo 1 > /sys/module/vlsicomm/parameters/wifi_radio_disable
+      dmesg | grep -E 'aml_wifi: wifi_radio_disable|aml_bt.*completion gap'
+      # 观察 10~20 秒：若卡顿和 completion gap 消失，说明根因在 WiFi 固件/射频或共享 RF 共存；
+      # 恢复 WiFi（可能需重连 WiFi）：
+      echo 0 > /sys/module/vlsicomm/parameters/wifi_radio_disable
+      ```
+      说明：`wlan0 down` / 停 `connman` 只停止主机侧扫描/发包，WiFi PMU/RF 固件仍处于上电状态；`bt_coexist=0` 只是关闭共存仲裁并清硬件 owner 位，WiFi 固件仍加载运行。此前 `bt_coexist0.log` 没有出现 `aml_wifi: bt_coexist=0 active/cleared` 日志，说明该次测试的镜像/加载方式未真正执行 b40993f 的清理路径，需在最新构建中确认这两行日志后再判定。
+    - 验证 `bt_coexist=0` 是否真正生效的命令与日志：
+      ```bash
+      cat /sys/module/vlsicomm/parameters/bt_coexist   # 应为 0
+      dmesg | grep -E 'aml_wifi: bt_coexist|phy_set_coexist_en'
+      # 期望看到：phy_set_coexist_en ... enable 0 和 aml_wifi: bt_coexist=0 active: PMU_A16=... COEX_WF_OWNER=...
+      ```
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
@@ -621,5 +641,5 @@ echo "Diagnostic info saved to diagnostic.log"
 
 ---
 
-**最后更新**: 2026-12-11
+**最后更新**: 2026-12-17
 

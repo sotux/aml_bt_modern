@@ -995,6 +995,61 @@ unsigned int aml_wifi_is_enable_rf_test(void)
 
 extern unsigned char w1_wifi_in_insmod;
 extern unsigned char w1_wifi_in_rmmod;
+
+/*
+ * Runtime switch used to power the W1 WiFi PMU/RF fully down while BT is
+ * active.  It is intentionally separate from bt_coexist: bt_coexist only
+ * disables arbitration, whereas this really removes WiFi from the shared RF
+ * path so BT audio stalls can be isolated from WiFi firmware/RF activity.
+ */
+static int wifi_radio_disable;
+static bool wifi_radio_work_ready;
+static struct work_struct wifi_radio_work;
+
+extern void aml_disable_wifi(void);
+extern void aml_enable_wifi(void);
+
+static void wifi_radio_work_fn(struct work_struct *work)
+{
+    int disable = READ_ONCE(wifi_radio_disable);
+
+    if (disable) {
+        aml_disable_wifi();
+        pr_info("aml_wifi: wifi_radio_disable=1: WiFi PMU/RF powered off\n");
+    } else {
+        aml_enable_wifi();
+        pr_info("aml_wifi: wifi_radio_disable=0: WiFi PMU/RF powered on\n");
+    }
+}
+
+static int wifi_radio_disable_set(const char *val, const struct kernel_param *kp)
+{
+    int ret;
+
+    ret = kstrtoint(val, 0, &wifi_radio_disable);
+    if (ret)
+        return ret;
+
+    if (!READ_ONCE(wifi_radio_work_ready)) {
+        pr_info("aml_wifi: wifi_radio_disable=%d ignored at load; write sysfs after BT init\n",
+                wifi_radio_disable);
+        return 0;
+    }
+
+    schedule_work(&wifi_radio_work);
+    return 0;
+}
+
+static const struct kernel_param_ops wifi_radio_disable_ops = {
+    .set = wifi_radio_disable_set,
+    .get = param_get_int,
+};
+
+module_param_cb(wifi_radio_disable, &wifi_radio_disable_ops,
+                &wifi_radio_disable, 0644);
+MODULE_PARM_DESC(wifi_radio_disable,
+                 "Power off W1 WiFi PMU/RF at runtime (0=normal, 1=off)");
+
 static int aml_insmod(void)
 {
     int ret = 0;
@@ -1044,6 +1099,9 @@ static int aml_insmod(void)
 
     aml_insmod_flag = 1;
 
+    INIT_WORK(&wifi_radio_work, wifi_radio_work_fn);
+    smp_store_release(&wifi_radio_work_ready, true);
+
     pr_debug("%s(%d) start...\n",__func__, __LINE__);
     return 0;
 
@@ -1064,6 +1122,8 @@ static void aml_rmmod(void)
     w1_wifi_in_rmmod = 1;
 #endif
     pr_debug("===================aml_rmmod start====================\n");
+    smp_store_release(&wifi_radio_work_ready, false);
+    cancel_work_sync(&wifi_radio_work);
     aml_wifi_bt_coexist_hw_off_stop();
     hal_exit_priv();
     pr_debug("===================aml_rmmod end====================\n");
