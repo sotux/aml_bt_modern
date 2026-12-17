@@ -189,8 +189,9 @@ transport probe (usb/sdio/uart/pcie)
   - 修复 `tty_set_ldisc()` 将 `tty->receive_room` 置 0 导致 tty core 丢弃全部接收数据（`0xfef2` 必然超时）的问题：ldisc open 恢复 `receive_room=65536` 并实现 `receive_buf2`；
   - 按平台选择固件名并解析真实头（W1/W2/W2L 8 字节，W1U 12 字节含 ADD 偏移与 `0x0cc0006f` 兼容判断，W2L 384K ROM）；
   - 波特率切换按旧时序关流控 115200 → 4M → 开流控，再写 `0xa70014=0x01000000`（bit24 置位，旧代码字节为 `00 00 00 01`）、`0xf03050=0` 并回读；
-  - 补齐 `0xFC22` wakeup/ManfData（W1U 使用 `W1UManfData` + `Manfcnt` 按位选择，其它平台使用默认 APCF 参数）；
+  - 补齐 `0xFC22` wakeup/ManfData（W1U 使用 `W1UManfData` + `Manfcnt` 按位选择，W2/W2L 使用默认 APCF 参数，W1 按旧流程不下发）；
   - RF 参数采用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`（与旧 `hw_config_set_rf_params` 一致）；W1U SDIO 由 SDIO 侧先行下载 ADD patch，UART 不再依赖 `/dev/stpbt`。
+  - HCI TX 路径按 `hci_ldisc.c` 方式实现 tty 部分写续传：保存未写完的 `tx_skb`，设置 `TTY_DO_WRITE_WAKEUP`，在 ldisc `write_wakeup` 中重新调度 `tx_work`；不再在 UART xmit ring 满时丢弃 ACL/SCO 包。RX 回调处理完后调用 `tty_unthrottle`。
 - 仍需补齐：
   - efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（当前未配置 `aml_bt.conf` MAC 时生成 22:22 前缀随机地址）；
   - 15.4/coex（`hci_uart_proto "AML"`、HCI_15P4_PKT 分流、`/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`）。

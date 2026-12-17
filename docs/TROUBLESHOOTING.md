@@ -239,7 +239,8 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
   2. H4 接收状态机在收到 packet type（`0x04` 等）后把 `rx_need` 重新置 0，导致 payload 第一个字节（event code）就满足 `rx_pos >= rx_need` 而提前结束收包，真正的 event 永远无法聚合完整。现改为以 header 长度初始化 `rx_need`，解析出 payload 长度后再延长到完整包长。
 - 已按平台选择固件名并解析真实裸头（W1/W2/W2L 8 字节，W1U 12 字节 + ADD，W2L 384K ROM）；
 - `0xfef3` 固件下载第一包超时的根因是 `0xa70014` 写错值：旧 `aml_hciattach` 写入字节 `00 00 00 01`（小端 `0x01000000`，置 bit24），现代代码曾误写为 `0x00000001`（bit0），boot ROM 未进入下载/RF 控制状态就忽略了 `0xfef3`。现已改为 `0x01000000`；
-- 已补齐 `0xFC22` wakeup/ManfData 参数；RF 参数使用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`；W1U 的 SDIO ADD patch 由 SDIO 驱动在启动 UART 前下载。
+- 已补齐 `0xFC22` wakeup/ManfData 参数（W1 按旧流程跳过）；RF 参数使用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`；W1U 的 SDIO ADD patch 由 SDIO 驱动在启动 UART 前下载；
+- A2DP 音频卡顿：旧实现把 HCI skb 直接交给 `tty->ops->write()`，tty/UART 发送环满时返回 0 或部分写入，代码会丢掉剩余包内容（甚至截断 ACL 包）导致音乐卡顿。现改为保存部分发送的 `tx_skb`，依赖 ldisc `write_wakeup` 恢复发送，不再丢包。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；

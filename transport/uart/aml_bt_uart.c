@@ -92,6 +92,7 @@ struct aml_bt_uart {
 
     /* HCI TX */
     struct sk_buff_head tx_queue;
+    struct sk_buff *tx_skb;
     struct work_struct tx_work;
 };
 
@@ -279,10 +280,18 @@ static void aml_bt_uart_ldisc_recv_buf(struct tty_struct *tty,
         return;
 
     aml_bt_uart_rx_bytes(u, cp, count);
+    tty_unthrottle(tty);
 }
 
 static void aml_bt_uart_ldisc_write_wakeup(struct tty_struct *tty)
 {
+    struct aml_bt_uart *u = tty->disc_data;
+
+    if (!u || READ_ONCE(u->tty) != tty)
+        return;
+
+    clear_bit(TTY_DO_WRITE_WAKEUP, &tty->flags);
+    schedule_work(&u->tx_work);
 }
 
 static int aml_bt_uart_ldisc_recv_buf2(struct tty_struct *tty,
@@ -304,15 +313,72 @@ static struct tty_ldisc_ops aml_bt_uart_ldisc_ops = {
     .write_wakeup = aml_bt_uart_ldisc_write_wakeup,
 };
 
+static void aml_bt_uart_tx_pkt_complete(struct aml_bt_uart *u, int pkt_type)
+{
+    struct hci_dev *hdev = READ_ONCE(u->hdev);
+
+    if (!hdev)
+        return;
+
+    switch (pkt_type) {
+    case HCI_COMMAND_PKT:
+        hdev->stat.cmd_tx++;
+        break;
+    case HCI_ACLDATA_PKT:
+        hdev->stat.acl_tx++;
+        break;
+    case HCI_SCODATA_PKT:
+        hdev->stat.sco_tx++;
+        break;
+    }
+}
+
+/*
+ * Model the write side on hci_ldisc.c: a full tty transmit ring must not
+ * make us drop the rest of an HCI packet.  Keep the partially written skb
+ * and resume from the TTY write-wakeup callback.
+ */
 static void aml_bt_uart_tx_work(struct work_struct *work)
 {
     struct aml_bt_uart *u =
         container_of(work, struct aml_bt_uart, tx_work);
-    struct sk_buff *skb;
+    struct tty_struct *tty = READ_ONCE(u->tty);
+    struct hci_dev *hdev;
 
-    while ((skb = skb_dequeue(&u->tx_queue)) != NULL) {
-        if (u->tty)
-            aml_bt_uart_tty_write(u, skb->data, skb->len);
+    if (!tty || !tty->ops || !tty->ops->write)
+        return;
+
+    for (;;) {
+        struct sk_buff *skb = u->tx_skb;
+        int ret;
+
+        if (!skb) {
+            skb = skb_dequeue(&u->tx_queue);
+            if (!skb)
+                break;
+            u->tx_skb = skb;
+        }
+
+        set_bit(TTY_DO_WRITE_WAKEUP, &tty->flags);
+        ret = tty->ops->write(tty, skb->data, skb->len);
+        if (ret < 0) {
+            u->tx_skb = NULL;
+            kfree_skb(skb);
+            continue;
+        }
+
+        if (ret > 0) {
+            hdev = READ_ONCE(u->hdev);
+            if (hdev)
+                hdev->stat.byte_tx += ret;
+            skb_pull(skb, ret);
+        }
+
+        if (skb->len)
+            break;
+
+        aml_bt_uart_tx_pkt_complete(u, hci_skb_pkt_type(skb));
+        u->tx_skb = NULL;
         kfree_skb(skb);
     }
 }
@@ -322,12 +388,28 @@ static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
     return 0;
 }
 
+static void aml_bt_uart_tx_reset(struct aml_bt_uart *u)
+{
+    struct tty_struct *tty = READ_ONCE(u->tty);
+
+    if (tty)
+        clear_bit(TTY_DO_WRITE_WAKEUP, &tty->flags);
+
+    cancel_work_sync(&u->tx_work);
+
+    if (u->tx_skb) {
+        kfree_skb(u->tx_skb);
+        u->tx_skb = NULL;
+    }
+    skb_queue_purge(&u->tx_queue);
+}
+
 static int aml_bt_uart_hdev_close(struct hci_dev *hdev)
 {
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
 
     if (u)
-        skb_queue_purge(&u->tx_queue);
+        aml_bt_uart_tx_reset(u);
 
     return 0;
 }
@@ -336,8 +418,13 @@ static int aml_bt_uart_hdev_flush(struct hci_dev *hdev)
 {
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
 
-    if (u)
-        skb_queue_purge(&u->tx_queue);
+    if (u) {
+        struct tty_struct *tty = READ_ONCE(u->tty);
+
+        aml_bt_uart_tx_reset(u);
+        if (tty)
+            tty_driver_flush_buffer(tty);
+    }
 
     return 0;
 }
@@ -347,7 +434,7 @@ static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
     u8 pkt_type;
 
-    if (!u) {
+    if (!u || !READ_ONCE(u->tty)) {
         kfree_skb(skb);
         return -ENODEV;
     }
@@ -976,14 +1063,13 @@ void aml_bt_uart_stop(void)
 
     aml_bt_uart_global = NULL;
 
+    aml_bt_uart_tx_reset(u);
+
     if (u->hdev) {
         hci_unregister_dev(u->hdev);
         hci_free_dev(u->hdev);
         u->hdev = NULL;
     }
-
-    skb_queue_purge(&u->tx_queue);
-    cancel_work_sync(&u->tx_work);
 
     aml_bt_uart_close_tty(u);
 
