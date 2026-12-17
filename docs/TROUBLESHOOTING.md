@@ -171,6 +171,35 @@ ls -la /dev/rfcomm*
 | `hci_register failed` | HCI子系统错误 | 重新加载蓝牙模块 |
 | `IRQ not found` | 中断配置错误 | 检查设备树或硬件配置 |
 
+### HCI收到乱码事件 (unknown link type / unexpected HCI Event 00000000)
+
+**症状**: dmesg 持续输出如下内容，蓝牙不可用：
+
+```
+Bluetooth: unknown link type 252
+Bluetooth: hci0: Received unexpected HCI Event 00000000
+```
+
+**原因**: SDIO 传输层对固件环形缓冲区 (type/event/data ring) 的指针语义理解错误。
+Amlogic 固件在环形缓冲区指针寄存器中存放的是**环内偏移量** (0..size-1)，
+而不是 BT SRAM 绝对地址。旧实现把绝对地址 (如 0x93b29c) 当作读指针，
+导致 ring_diff 下溢、类型环解析错位，把 SRAM 中的垃圾数据当成 HCI 包送进协议栈。
+
+**修复**: (已在 transport/sdio/aml_bt_sdio.c 中修正)
+
+- `rx_type_r / rx_event_r / rx_data_r` 全部使用环内偏移，初始为 0
+- 固件启动后按厂商流程把所有 ring 指针寄存器复位为 0，并初始化 TX 队列描述符
+- 命令 FIFO 写入位置与写指针同样按偏移量计算 (`cmd_fifo_base + off`)
+- poll 工作缓冲区改为堆分配，避免 ~8.8KB 内核栈占用
+
+**验证方法**: 驱动 open 时会打印一次 ring 指针偏移量：
+
+```
+aml_bt: RX ring offsets: type r=0 w=..., event r=0 w=..., data r=0 w=...
+```
+
+若 `w` 值为很小的偏移量 (0..size-1)，说明固件指针语义正确。
+
 ### 蓝牙设备无法扫描
 
 **症状**: hciconfig正常，但hcitool scan返回空
