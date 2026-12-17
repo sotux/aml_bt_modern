@@ -94,9 +94,12 @@ aml_bt_modern/
 │   ├── usb/
 │   │   ├── aml_bt_usb.h
 │   │   └── aml_bt_usb.c       # USB驱动 (★主要文件, Phase 2完成)
-│   └── sdio/
-│       ├── aml_bt_sdio.h
-│       └── aml_bt_sdio.c      # SDIO驱动 (Phase 2完成)
+│   ├── sdio/
+│   │   ├── aml_bt_sdio.h
+│   │   └── aml_bt_sdio.c      # SDIO驱动 (Phase 2完成; W1 仅做 PMU 上电)
+│   └── uart/
+│       ├── aml_bt_uart.h
+│       └── aml_bt_uart.c      # UART HCI驱动 (W1: ttyS1 + H4 + TCI 固件下载)
 │
 ├── platform/                   # 平台特定驱动
 │   ├── aml_bt_platform.h      # 平台抽象 (Phase 3)

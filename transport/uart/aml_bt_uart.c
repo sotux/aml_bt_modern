@@ -1,0 +1,861 @@
+/*
+ * Amlogic Bluetooth UART HCI Transport
+ *
+ * On Amlogic combo modules attached through SDIO the Bluetooth HCI runs
+ * over the host UART using H4 framing.  The SDIO interface is only used
+ * for power sequencing, firmware selection and coexistence.
+ *
+ * This transport opens the BT UART (ttyS1), runs the vendor TCI firmware
+ * download sequence (ported from the vendor aml_hciattach userspace
+ * tool) and then registers a standard H4 HCI device.
+ *
+ * SPDX-License-Identifier: GPL-2.0+
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/delay.h>
+#include <linux/mutex.h>
+#include <linux/completion.h>
+#include <linux/workqueue.h>
+#include <linux/skbuff.h>
+#include <linux/tty.h>
+#include <linux/tty_ldisc.h>
+#include <linux/fs.h>
+#include <linux/firmware.h>
+#include <linux/random.h>
+#include <linux/string.h>
+#include <linux/errno.h>
+#include <net/bluetooth/bluetooth.h>
+#include <net/bluetooth/hci.h>
+#include <net/bluetooth/hci_core.h>
+
+#include "aml_bt_uart.h"
+
+#define AML_BT_UART_TTY_NAME        "ttyS1"
+#define AML_BT_UART_LDISC           28      /* unused ldisc slot */
+#define AML_BT_UART_FW_NAME         "aml/w1_bt_fw_uart.bin"
+
+/* Vendor TCI (Tiny Command Interface) opcodes used by the boot ROM */
+#define TCI_READ_REG                0xfef0
+#define TCI_WRITE_REG               0xfef1
+#define TCI_UPDATE_UART_BAUDRATE    0xfef2
+#define TCI_DOWNLOAD_BT_FW          0xfef3
+
+#define HCI_VSC_WRITE_BD_ADDR       0xfc1a
+
+/* Address maps as seen by the TCI firmware download command */
+#define ICCM_RAM_BASE               0x000000
+#define DCCM_RAM_BASE               0xd00000
+#define ICCM_ROM_BASE               (256 * 1024)
+#define RW_OPERATION_SIZE           248
+
+#define AML_BT_UART_SYNC_TIMEOUT_MS 2000
+#define AML_BT_UART_BAUD_INIT       115200
+#define AML_BT_UART_BAUD_OPER       4000000
+
+/* Maximum H4 header + payload we buffer (type byte excluded) */
+#define AML_BT_UART_RX_MAX          2048
+#define AML_BT_UART_CMD_MAX         260
+
+struct aml_bt_uart {
+    struct device *dev;
+    struct aml_bt_dev *bt;
+    struct tty_struct *tty;
+    struct hci_dev *hdev;
+    u32 antenna;
+    u32 bt_sink;
+
+    /* Synchronous command/event exchange used during initialization */
+    bool sync_active;
+    u16 pending_opcode;
+    struct completion evt_complete;
+    u8 evt_buf[HCI_MAX_EVENT_SIZE];
+    unsigned int evt_len;
+
+    /* H4 receive parser */
+    bool rx_active;
+    u8 rx_type;
+    unsigned int rx_hdr_exp;
+    unsigned int rx_need;
+    unsigned int rx_pos;
+    bool rx_skip;
+    u8 rx_buf[AML_BT_UART_RX_MAX];
+
+    /* HCI TX */
+    struct sk_buff_head tx_queue;
+    struct work_struct tx_work;
+};
+
+static struct aml_bt_uart *aml_bt_uart_global;
+
+static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
+{
+    int ret;
+    int off = 0;
+
+    if (!u->tty || !u->tty->ops || !u->tty->ops->write)
+        return -ENODEV;
+
+    while (off < len) {
+        ret = u->tty->ops->write(u->tty, buf + off, len - off);
+        if (ret < 0)
+            return ret;
+        if (ret == 0)
+            return -EIO;
+        off += ret;
+    }
+
+    return 0;
+}
+
+static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
+{
+    struct sk_buff *skb;
+
+    if (u->rx_skip)
+        return;
+
+    if (READ_ONCE(u->sync_active)) {
+        u16 opcode;
+
+        if (u->rx_type != HCI_EVENT_PKT || u->rx_need < 6 ||
+            u->rx_buf[0] != HCI_EV_CMD_COMPLETE)
+            return;
+
+        opcode = u->rx_buf[3] | (u->rx_buf[4] << 8);
+        if (opcode != READ_ONCE(u->pending_opcode)) {
+            aml_bt_dbg(u->bt, "sync: ignoring completion for 0x%04x\n",
+                       opcode);
+            return;
+        }
+
+        u->evt_len = min_t(unsigned int, u->rx_need, sizeof(u->evt_buf));
+        memcpy(u->evt_buf, u->rx_buf, u->evt_len);
+        complete(&u->evt_complete);
+        return;
+    }
+
+    if (!u->hdev)
+        return;
+
+    skb = bt_skb_alloc(u->rx_need, GFP_ATOMIC);
+    if (!skb)
+        return;
+
+    skb_put_data(skb, u->rx_buf, u->rx_need);
+    hci_skb_pkt_type(skb) = u->rx_type;
+    hci_recv_frame(u->hdev, skb);
+}
+
+static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        u8 c = data[i];
+
+        if (!u->rx_active) {
+            if (c < HCI_COMMAND_PKT || c > HCI_EVENT_PKT)
+                continue;
+
+            u->rx_type = c;
+            u->rx_hdr_exp = 0;
+            u->rx_need = 0;
+            u->rx_pos = 0;
+            u->rx_skip = false;
+
+            switch (c) {
+            case HCI_COMMAND_PKT:
+                u->rx_hdr_exp = HCI_COMMAND_HDR_SIZE;
+                break;
+            case HCI_ACLDATA_PKT:
+                u->rx_hdr_exp = HCI_ACL_HDR_SIZE;
+                break;
+            case HCI_SCODATA_PKT:
+                u->rx_hdr_exp = HCI_SCO_HDR_SIZE;
+                break;
+            case HCI_EVENT_PKT:
+                u->rx_hdr_exp = HCI_EVENT_HDR_SIZE;
+                break;
+            }
+
+            u->rx_active = true;
+            continue;
+        }
+
+        if (u->rx_pos < sizeof(u->rx_buf))
+            u->rx_buf[u->rx_pos] = c;
+        u->rx_pos++;
+
+        if (u->rx_pos == u->rx_hdr_exp) {
+            unsigned int plen = 0;
+
+            switch (u->rx_type) {
+            case HCI_EVENT_PKT:
+                plen = u->rx_buf[1];
+                break;
+            case HCI_ACLDATA_PKT:
+                plen = get_unaligned_le16(u->rx_buf + 2);
+                break;
+            case HCI_SCODATA_PKT:
+                plen = u->rx_buf[2];
+                break;
+            default:
+                plen = 0;
+                break;
+            }
+
+            u->rx_need = u->rx_hdr_exp + plen;
+            if (u->rx_need > sizeof(u->rx_buf))
+                u->rx_skip = true;
+        }
+
+        if (u->rx_pos >= u->rx_need) {
+            aml_bt_uart_rx_complete(u);
+            u->rx_active = false;
+        }
+    }
+}
+
+/* ldisc callbacks */
+static int aml_bt_uart_ldisc_open(struct tty_struct *tty)
+{
+    if (!aml_bt_uart_global)
+        return -ENODEV;
+
+    tty->disc_data = aml_bt_uart_global;
+    return 0;
+}
+
+static void aml_bt_uart_ldisc_close(struct tty_struct *tty)
+{
+    tty->disc_data = NULL;
+}
+
+static void aml_bt_uart_ldisc_recv_buf(struct tty_struct *tty,
+                                       const unsigned char *cp,
+                                       const char *fp, int count)
+{
+    struct aml_bt_uart *u = tty->disc_data;
+
+    if (!u)
+        return;
+
+    aml_bt_uart_rx_bytes(u, cp, count);
+}
+
+static void aml_bt_uart_ldisc_write_wakeup(struct tty_struct *tty)
+{
+}
+
+static struct tty_ldisc_ops aml_bt_uart_ldisc_ops = {
+    .name = "aml_bt_uart",
+    .num = AML_BT_UART_LDISC,
+    .open = aml_bt_uart_ldisc_open,
+    .close = aml_bt_uart_ldisc_close,
+    .receive_buf = aml_bt_uart_ldisc_recv_buf,
+    .write_wakeup = aml_bt_uart_ldisc_write_wakeup,
+};
+
+static void aml_bt_uart_tx_work(struct work_struct *work)
+{
+    struct aml_bt_uart *u =
+        container_of(work, struct aml_bt_uart, tx_work);
+    struct sk_buff *skb;
+
+    while ((skb = skb_dequeue(&u->tx_queue)) != NULL) {
+        if (u->tty)
+            aml_bt_uart_tty_write(u, skb->data, skb->len);
+        kfree_skb(skb);
+    }
+}
+
+static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
+{
+    return 0;
+}
+
+static int aml_bt_uart_hdev_close(struct hci_dev *hdev)
+{
+    struct aml_bt_uart *u = hci_get_drvdata(hdev);
+
+    if (u)
+        skb_queue_purge(&u->tx_queue);
+
+    return 0;
+}
+
+static int aml_bt_uart_hdev_flush(struct hci_dev *hdev)
+{
+    struct aml_bt_uart *u = hci_get_drvdata(hdev);
+
+    if (u)
+        skb_queue_purge(&u->tx_queue);
+
+    return 0;
+}
+
+static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
+{
+    struct aml_bt_uart *u = hci_get_drvdata(hdev);
+    u8 pkt_type;
+
+    if (!u) {
+        kfree_skb(skb);
+        return -ENODEV;
+    }
+
+    pkt_type = hci_skb_pkt_type(skb);
+    skb_push(skb, 1);
+    skb->data[0] = pkt_type;
+
+    skb_queue_tail(&u->tx_queue, skb);
+    schedule_work(&u->tx_work);
+
+    return 0;
+}
+
+static void aml_bt_uart_set_termios(struct aml_bt_uart *u, unsigned int baud,
+                                    bool flow)
+{
+    struct ktermios ktermios;
+
+    if (!u->tty)
+        return;
+
+    down_read(&u->tty->termios_rwsem);
+    ktermios = u->tty->termios;
+    up_read(&u->tty->termios_rwsem);
+
+    if (flow)
+        ktermios.c_cflag |= CRTSCTS;
+    else
+        ktermios.c_cflag &= ~CRTSCTS;
+    ktermios.c_cflag &= ~CBAUD;
+    tty_termios_encode_baud_rate(&ktermios, baud, baud);
+    tty_set_termios(u->tty, &ktermios);
+}
+
+static void aml_bt_uart_raw_termios(struct aml_bt_uart *u)
+{
+    struct ktermios ktermios;
+
+    down_read(&u->tty->termios_rwsem);
+    ktermios = u->tty->termios;
+    up_read(&u->tty->termios_rwsem);
+
+    ktermios.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP |
+                          INLCR | IGNCR | ICRNL | IXON);
+    ktermios.c_oflag &= ~OPOST;
+    ktermios.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    ktermios.c_cflag &= ~(CSIZE | PARENB);
+    ktermios.c_cflag |= CS8 | CLOCAL | CREAD | CRTSCTS;
+    ktermios.c_cflag &= ~CBAUD;
+    tty_termios_encode_baud_rate(&ktermios, AML_BT_UART_BAUD_INIT,
+                                 AML_BT_UART_BAUD_INIT);
+    tty_set_termios(u->tty, &ktermios);
+}
+
+/*
+ * Synchronous HCI vendor command exchange used during boot ROM setup.
+ * Returns 0 only when a Command Complete event for @opcode with status
+ * 0x00 is received.
+ */
+static int aml_bt_uart_sync_xchg(struct aml_bt_uart *u, u16 opcode,
+                                 const void *param, u8 plen)
+{
+    u8 frame[AML_BT_UART_CMD_MAX];
+    unsigned long timeout;
+    int ret;
+
+    if (4 + plen > sizeof(frame))
+        return -EINVAL;
+
+    u->evt_len = 0;
+    memset(u->evt_buf, 0, sizeof(u->evt_buf));
+    reinit_completion(&u->evt_complete);
+    WRITE_ONCE(u->pending_opcode, opcode);
+    WRITE_ONCE(u->sync_active, true);
+
+    frame[0] = HCI_COMMAND_PKT;
+    frame[1] = opcode & 0xff;
+    frame[2] = opcode >> 8;
+    frame[3] = plen;
+    if (plen && param)
+        memcpy(frame + 4, param, plen);
+
+    ret = aml_bt_uart_tty_write(u, frame, 4 + plen);
+    if (ret)
+        goto done;
+
+    timeout = wait_for_completion_timeout(&u->evt_complete,
+                                          msecs_to_jiffies(AML_BT_UART_SYNC_TIMEOUT_MS));
+    if (!timeout) {
+        aml_bt_warn(u->bt, "TCI/HCI opcode 0x%04x timeout\n", opcode);
+        ret = -ETIMEDOUT;
+        goto done;
+    }
+
+    if (u->evt_len < 6 || u->evt_buf[0] != HCI_EV_CMD_COMPLETE) {
+        aml_bt_warn(u->bt, "opcode 0x%04x: unexpected event 0x%02x len %u\n",
+                    opcode, u->evt_buf[0], u->evt_len);
+        ret = -EIO;
+        goto done;
+    }
+
+    if ((u->evt_buf[3] | (u->evt_buf[4] << 8)) != opcode) {
+        aml_bt_warn(u->bt,
+                    "opcode 0x%04x: command complete mismatch 0x%02x%02x\n",
+                    opcode, u->evt_buf[4], u->evt_buf[3]);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (u->evt_buf[5] != 0x00) {
+        aml_bt_warn(u->bt, "opcode 0x%04x failed: status 0x%02x\n",
+                    opcode, u->evt_buf[5]);
+        ret = -EIO;
+        goto done;
+    }
+
+    ret = 0;
+
+done:
+    WRITE_ONCE(u->sync_active, false);
+    return ret;
+}
+
+static int aml_bt_uart_tci_write_reg(struct aml_bt_uart *u, u32 addr, u32 val)
+{
+    u8 params[8];
+
+    put_unaligned_le32(addr, params);
+    put_unaligned_le32(val, params + 4);
+    return aml_bt_uart_sync_xchg(u, TCI_WRITE_REG, params, sizeof(params));
+}
+
+static int aml_bt_uart_tci_read_reg(struct aml_bt_uart *u, u32 addr)
+{
+    u8 params[4];
+
+    put_unaligned_le32(addr, params);
+    return aml_bt_uart_sync_xchg(u, TCI_READ_REG, params, sizeof(params));
+}
+
+static int aml_bt_uart_download_block(struct aml_bt_uart *u, u32 addr,
+                                      const u8 *data, u32 len)
+{
+    u8 params[4 + RW_OPERATION_SIZE];
+    int ret;
+
+    while (len) {
+        u32 chunk = min_t(u32, len, RW_OPERATION_SIZE);
+
+        put_unaligned_le32(addr, params);
+        memcpy(params + 4, data, chunk);
+
+        ret = aml_bt_uart_sync_xchg(u, TCI_DOWNLOAD_BT_FW, params,
+                                    4 + chunk);
+        if (ret)
+            return ret;
+
+        addr += chunk;
+        data += chunk;
+        len -= chunk;
+    }
+
+    return 0;
+}
+
+static int aml_bt_uart_download_fw(struct aml_bt_uart *u)
+{
+    const struct firmware *fw;
+    const u8 *iccm, *dccm;
+    u32 iccm_total, dccm_size, iccm_len, need;
+    int ret;
+
+    ret = request_firmware(&fw, AML_BT_UART_FW_NAME, u->dev);
+    if (ret) {
+        aml_bt_err(u->bt, "request_firmware(%s) failed: %d\n",
+                   AML_BT_UART_FW_NAME, ret);
+        return ret;
+    }
+
+    if (fw->size < 8) {
+        aml_bt_err(u->bt, "firmware %s too small: %zu\n",
+                   AML_BT_UART_FW_NAME, fw->size);
+        ret = -EINVAL;
+        goto out;
+    }
+
+    iccm_total = get_unaligned_le32(fw->data);
+    dccm_size = get_unaligned_le32(fw->data + 4);
+    iccm_len = iccm_total > ICCM_ROM_BASE ? iccm_total - ICCM_ROM_BASE : 0;
+    need = 8 + iccm_total + dccm_size;
+
+    if (fw->size < need) {
+        aml_bt_err(u->bt, "firmware %s truncated: %zu < %u\n",
+                   AML_BT_UART_FW_NAME, fw->size, need);
+        ret = -EINVAL;
+        goto out;
+    }
+
+    aml_bt_info(u->bt,
+                "UART firmware %s: iccm=%#x dccm=%#x size=%zu\n",
+                AML_BT_UART_FW_NAME, iccm_len, dccm_size, fw->size);
+
+    iccm = fw->data + 8 + ICCM_ROM_BASE;
+    dccm = fw->data + 8 + iccm_total;
+
+    ret = aml_bt_uart_download_block(u, ICCM_RAM_BASE + ICCM_ROM_BASE,
+                                     iccm, iccm_len);
+    if (ret) {
+        aml_bt_err(u->bt, "ICCM download failed: %d\n", ret);
+        goto out;
+    }
+
+    ret = aml_bt_uart_download_block(u, DCCM_RAM_BASE, dccm, dccm_size);
+    if (ret)
+        aml_bt_err(u->bt, "DCCM download failed: %d\n", ret);
+
+out:
+    release_firmware(fw);
+    return ret;
+}
+
+static int aml_bt_uart_update_baudrate(struct aml_bt_uart *u)
+{
+    static const u8 params[8] = {
+        0x28, 0x01, 0xa3, 0x00, 0x09, 0x70, 0x00, 0x00
+    };
+    int ret;
+
+    ret = aml_bt_uart_sync_xchg(u, TCI_UPDATE_UART_BAUDRATE,
+                                params, sizeof(params));
+    if (ret)
+        return ret;
+
+    /* Change the host side baud rate with flow control disabled */
+    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_INIT, false);
+    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, true);
+
+    ret = aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x01);
+    if (ret)
+        return ret;
+
+    ret = aml_bt_uart_tci_write_reg(u, 0x00f03050, 0x00);
+    if (ret)
+        return ret;
+
+    return aml_bt_uart_tci_read_reg(u, 0x00f03050);
+}
+
+static int aml_bt_uart_set_rf_params(struct aml_bt_uart *u)
+{
+    u32 reg = 0;
+
+    if (u->antenna == 1)
+        reg = 0x10000000;
+    else if (u->antenna == 2)
+        reg = 0x20000000;
+
+    if (u->bt_sink == 1)
+        reg |= BIT(25);
+
+    return aml_bt_uart_tci_write_reg(u, 0x00f03040, reg);
+}
+
+static int aml_bt_uart_start_cpu(struct aml_bt_uart *u)
+{
+    u8 params[8];
+    int ret;
+
+    ret = aml_bt_uart_tci_write_reg(u, 0x00a7000c, 0x08000000);
+    if (ret)
+        return ret;
+
+    put_unaligned_le32(0x00f03058, params);
+    put_unaligned_le32(0x00000700, params + 4);
+    ret = aml_bt_uart_sync_xchg(u, TCI_UPDATE_UART_BAUDRATE,
+                                params, sizeof(params));
+    if (ret)
+        return ret;
+
+    msleep(600);
+    return 0;
+}
+
+static int aml_bt_uart_disable_event(struct aml_bt_uart *u)
+{
+    return aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x00);
+}
+
+static int aml_bt_uart_set_bdaddr(struct aml_bt_uart *u)
+{
+    u8 addr[6];
+    u8 params[6];
+
+    get_random_bytes(addr, sizeof(addr));
+    addr[0] = 0x22;
+    addr[1] = 0x22;
+
+    params[0] = addr[5];
+    params[1] = addr[4];
+    params[2] = addr[3];
+    params[3] = addr[2];
+    params[4] = addr[1];
+    params[5] = addr[0];
+
+    return aml_bt_uart_sync_xchg(u, HCI_VSC_WRITE_BD_ADDR, params,
+                                 sizeof(params));
+}
+
+static int aml_bt_uart_fw_init(struct aml_bt_uart *u)
+{
+    int ret;
+
+    ret = aml_bt_uart_update_baudrate(u);
+    if (ret) {
+        aml_bt_err(u->bt, "UART baudrate update failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = aml_bt_uart_download_fw(u);
+    if (ret)
+        return ret;
+
+    ret = aml_bt_uart_disable_event(u);
+    if (ret) {
+        aml_bt_err(u->bt, "disable_event failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = aml_bt_uart_set_rf_params(u);
+    if (ret) {
+        aml_bt_err(u->bt, "set_rf_params failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = aml_bt_uart_start_cpu(u);
+    if (ret) {
+        aml_bt_err(u->bt, "start_cpu failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = aml_bt_uart_set_bdaddr(u);
+    if (ret) {
+        aml_bt_err(u->bt, "set_bdaddr failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = aml_bt_uart_sync_xchg(u, HCI_OP_RESET, NULL, 0);
+    if (ret) {
+        aml_bt_err(u->bt, "HCI reset failed: %d\n", ret);
+        return ret;
+    }
+
+    aml_bt_info(u->bt, "UART HCI firmware initialized\n");
+    return 0;
+}
+
+static int aml_bt_uart_open_tty(struct aml_bt_uart *u)
+{
+    struct tty_struct *tty;
+    dev_t devt;
+    int ret;
+
+    ret = tty_dev_name_to_number(AML_BT_UART_TTY_NAME, &devt);
+    if (ret) {
+        aml_bt_err(u->bt, "tty %s not found: %d\n",
+                   AML_BT_UART_TTY_NAME, ret);
+        return ret;
+    }
+
+    tty = tty_kopen_exclusive(devt);
+    if (IS_ERR(tty))
+        return PTR_ERR(tty);
+
+    if (tty->ops->open) {
+        ret = tty->ops->open(tty, NULL);
+        if (ret) {
+            tty_unlock(tty);
+            tty_kclose(tty);
+            return ret;
+        }
+    }
+
+    clear_bit(TTY_HUPPED, &tty->flags);
+    tty_unlock(tty);
+
+    u->tty = tty;
+    aml_bt_uart_raw_termios(u);
+
+    ret = tty_set_ldisc(tty, AML_BT_UART_LDISC);
+    if (ret) {
+        aml_bt_err(u->bt, "failed to set UART ldisc: %d\n", ret);
+        tty_lock(tty);
+        if (tty->ops->close)
+            tty->ops->close(tty, NULL);
+        tty_unlock(tty);
+        tty_kclose(tty);
+        u->tty = NULL;
+        return ret;
+    }
+
+    aml_bt_info(u->bt, "UART %s opened for HCI\n", AML_BT_UART_TTY_NAME);
+    return 0;
+}
+
+static void aml_bt_uart_close_tty(struct aml_bt_uart *u)
+{
+    if (!u->tty)
+        return;
+
+    tty_set_ldisc(u->tty, N_TTY);
+
+    tty_lock(u->tty);
+    if (u->tty->ops->close)
+        u->tty->ops->close(u->tty, NULL);
+    tty_unlock(u->tty);
+
+    tty_kclose(u->tty);
+    u->tty = NULL;
+}
+
+static int aml_bt_uart_register_hdev(struct aml_bt_uart *u)
+{
+    struct hci_dev *hdev;
+    int ret;
+
+    hdev = hci_alloc_dev();
+    if (!hdev)
+        return -ENOMEM;
+
+    hdev->bus = HCI_UART;
+    hci_set_drvdata(hdev, u);
+    hdev->open = aml_bt_uart_hdev_open;
+    hdev->close = aml_bt_uart_hdev_close;
+    hdev->flush = aml_bt_uart_hdev_flush;
+    hdev->send = aml_bt_uart_hdev_send;
+    SET_HCIDEV_DEV(hdev, u->dev);
+
+    ret = hci_register_dev(hdev);
+    if (ret) {
+        aml_bt_err(u->bt, "failed to register UART HCI device: %d\n", ret);
+        hci_free_dev(hdev);
+        return ret;
+    }
+
+    u->hdev = hdev;
+    aml_bt_info(u->bt, "Registered UART HCI device: %s\n", hdev->name);
+    return 0;
+}
+
+bool aml_bt_uart_ready(void)
+{
+    return aml_bt_uart_global != NULL;
+}
+EXPORT_SYMBOL(aml_bt_uart_ready);
+
+int aml_bt_uart_start(struct aml_bt_dev *dev)
+{
+    struct aml_bt_uart *u;
+    int ret;
+
+    if (!dev)
+        return -EINVAL;
+
+    if (aml_bt_uart_global)
+        return -EBUSY;
+
+    u = kzalloc(sizeof(*u), GFP_KERNEL);
+    if (!u)
+        return -ENOMEM;
+
+    u->dev = dev->dev;
+    u->bt = dev;
+    u->antenna = dev->config.antenna;
+    u->bt_sink = dev->config.bt_sink;
+    init_completion(&u->evt_complete);
+    skb_queue_head_init(&u->tx_queue);
+    INIT_WORK(&u->tx_work, aml_bt_uart_tx_work);
+
+    aml_bt_uart_global = u;
+
+    ret = aml_bt_uart_open_tty(u);
+    if (ret)
+        goto err;
+
+    ret = aml_bt_uart_fw_init(u);
+    if (ret)
+        goto err_tty;
+
+    ret = aml_bt_uart_register_hdev(u);
+    if (ret)
+        goto err_tty;
+
+    return 0;
+
+err_tty:
+    aml_bt_uart_close_tty(u);
+err:
+    aml_bt_uart_global = NULL;
+    kfree(u);
+    return ret;
+}
+EXPORT_SYMBOL(aml_bt_uart_start);
+
+void aml_bt_uart_stop(void)
+{
+    struct aml_bt_uart *u = aml_bt_uart_global;
+
+    if (!u)
+        return;
+
+    aml_bt_uart_global = NULL;
+
+    if (u->hdev) {
+        hci_unregister_dev(u->hdev);
+        hci_free_dev(u->hdev);
+        u->hdev = NULL;
+    }
+
+    skb_queue_purge(&u->tx_queue);
+    cancel_work_sync(&u->tx_work);
+
+    aml_bt_uart_close_tty(u);
+
+    kfree(u);
+}
+EXPORT_SYMBOL(aml_bt_uart_stop);
+
+static int __init aml_bt_uart_init(void)
+{
+    int ret;
+
+    ret = tty_register_ldisc(&aml_bt_uart_ldisc_ops);
+    if (ret) {
+        pr_err("aml_bt_uart: failed to register ldisc %d: %d\n",
+               AML_BT_UART_LDISC, ret);
+        return ret;
+    }
+
+    return 0;
+}
+
+static void __exit aml_bt_uart_exit(void)
+{
+    aml_bt_uart_stop();
+    tty_unregister_ldisc(&aml_bt_uart_ldisc_ops);
+}
+
+module_init(aml_bt_uart_init);
+module_exit(aml_bt_uart_exit);
+
+MODULE_FIRMWARE(AML_BT_UART_FW_NAME);
+MODULE_DESCRIPTION("Amlogic Bluetooth UART HCI Transport");
+MODULE_AUTHOR("AML Bluetooth Team");
+MODULE_LICENSE("GPL v2");
+MODULE_VERSION(AML_BT_VERSION);

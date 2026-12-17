@@ -25,6 +25,7 @@
 
 #include "../core/aml_bt.h"
 #include "../core/aml_bt_hci.h"
+#include "../uart/aml_bt_uart.h"
 
 /* SDIO device IDs */
 #define SDIO_VENDOR_ID_AML      0x8888
@@ -98,6 +99,7 @@ struct aml_bt_sdio_data {
     struct delayed_work poll_work;
     bool firmware_started;
     bool ring_debug_logged;
+    bool hci_via_uart;
     u32 bt_base_reg;
     u32 misc_ctrl_reg;
     u32 bt_misc_disable_bit;
@@ -1597,6 +1599,265 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
     return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * W1 (0x8888:0x8888) support
+ *
+ * On W1 modules the SDIO interface is only used for the BT PMU power-up
+ * sequence; the Bluetooth HCI itself is carried by the host UART (ttyS1)
+ * using H4 framing.  Firmware download and HCI registration are handled
+ * by the UART transport (aml_bt_uart).
+ * ------------------------------------------------------------------------- */
+
+/* Vendor W1 BT PMU registers (SDIO func5 mapped addresses) */
+#define AML_BT_W1_RG_AON_A15        0xf0003c
+#define AML_BT_W1_RG_BT_PMU_A12     0xf03030
+#define AML_BT_W1_RG_BT_PMU_A14     0xf03038
+#define AML_BT_W1_RG_BT_PMU_A15     0xf0303c
+#define AML_BT_W1_RG_BT_PMU_A17     0xf03044
+#define AML_BT_W1_RG_BT_PMU_A18     0xf03048
+#define AML_BT_W1_RG_BT_PMU_A20     0xf03050
+#define AML_BT_W1_RG_BT_PMU_A22     0xf03058
+
+/* SDIO function1 (cmd52) BT PMU host request register */
+#define AML_BT_W1_RG_PMU_HOST_REQ   0x231
+
+#define AML_BT_W1_PMU_PWR_OFF       0x0
+#define AML_BT_W1_PMU_ACT_MODE      0x6
+
+static int aml_bt_sdio_read8(struct aml_bt_sdio_data *data,
+                             struct sdio_func *func, u32 addr, u8 *val)
+{
+    int err = 0;
+
+    if (!func || !data)
+        return -ENODEV;
+
+    sdio_claim_host(func);
+    *val = sdio_readb(func, addr & 0x1ffff, &err);
+    sdio_release_host(func);
+    return err;
+}
+
+static int aml_bt_sdio_write8(struct aml_bt_sdio_data *data,
+                              struct sdio_func *func, u32 addr, u8 val)
+{
+    int err = 0;
+
+    if (!func || !data)
+        return -ENODEV;
+
+    sdio_claim_host(func);
+    sdio_writeb(func, val, addr & 0x1ffff, &err);
+    sdio_release_host(func);
+    return err;
+}
+
+static int aml_bt_sdio_w1_host_req(struct aml_bt_sdio_data *data,
+                                   u8 clr, u8 set)
+{
+    u8 val;
+    int ret;
+
+    ret = aml_bt_sdio_read8(data, data->map_func,
+                            AML_BT_W1_RG_PMU_HOST_REQ, &val);
+    if (ret)
+        return ret;
+
+    val &= ~clr;
+    val |= set;
+    return aml_bt_sdio_write8(data, data->map_func,
+                              AML_BT_W1_RG_PMU_HOST_REQ, val);
+}
+
+/*
+ * Port of the vendor config_bt_pmu_reg(BT_PWR_ON) sequence from
+ * sdio_driver_bt/bt_hal_plateform.c.  Brings the BT PMU FSM to
+ * PMU_ACT_MODE so the boot ROM starts running.
+ */
+static int aml_bt_sdio_w1_power_on(struct aml_bt_dev *dev)
+{
+    struct aml_bt_sdio_data *data = dev->priv;
+    u32 a12 = 0, a15 = 0, aon = 0;
+    int i, ret;
+
+    aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A12, &a12);
+
+    /* keep the shared WiFi/BT SDIO block alive */
+    ret = aml_bt_sdio_w1_host_req(data, 0, BIT(5));
+    if (ret) {
+        aml_bt_err(dev, "W1: PMU host_req keep-alive failed: %d\n", ret);
+        return ret;
+    }
+
+    /* clear the wake/suspend bits of the AON interface register */
+    if (!aml_bt_sdio_read_word(data, AML_BT_W1_RG_AON_A15, &aon)) {
+        u32 cleared = aon & ~(BIT(31) | BIT(30));
+
+        if (cleared != aon)
+            aml_bt_sdio_write_word(data, AML_BT_W1_RG_AON_A15, cleared);
+    }
+
+    /* BT work flag && xosc/bbpll/ao_iso/pmu mask */
+    ret = aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A14, 0x1f);
+    if (ret)
+        goto fail;
+
+    /* release pmu fsm : bit0 */
+    ret = aml_bt_sdio_w1_host_req(data, BIT(0), 0);
+    if (ret)
+        goto fail;
+    msleep(10);
+
+    /* reset bt, then release bt */
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A17, 0x700);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A20, 0x0);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A18, 0x1700);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A22, 0x704);
+    msleep(10);
+
+    /* rg_bb_reset_man */
+    a12 &= 0xffffff3f;
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A12, a12 | 0x80);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A12, a12 | 0xc0);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A12, a12 | 0x80);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A12, a12 | 0x00);
+    msleep(1);
+
+    /* set bt pmu fsm to PMU_PWR_OFF, then release it */
+    ret = aml_bt_sdio_w1_host_req(data, 0,
+                                  AML_BT_W1_PMU_PWR_OFF << 1 | BIT(0));
+    if (ret)
+        goto fail;
+    ret = aml_bt_sdio_w1_host_req(data, 0x1f, 0);
+    if (ret)
+        goto fail;
+    msleep(20);
+
+    /* wait for the PMU FSM to reach PMU_ACT_MODE */
+    for (i = 0; i < 200; i++) {
+        if (!aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A15, &a15) &&
+            (a15 & 0xf) == AML_BT_W1_PMU_ACT_MODE)
+            break;
+        msleep(5);
+    }
+
+    if ((a15 & 0xf) != AML_BT_W1_PMU_ACT_MODE) {
+        aml_bt_err(dev, "W1: BT PMU did not reach active mode: 0x%x\n", a15);
+        return -ETIMEDOUT;
+    }
+
+    aml_bt_info(dev, "W1: BT PMU active (A15=0x%x)\n", a15);
+    return 0;
+
+fail:
+    aml_bt_err(dev, "W1: BT PMU power on failed: %d\n", ret);
+    return ret;
+}
+
+#define AML_BT_W1_POWER_ATTEMPTS    12
+
+static void aml_bt_sdio_w1_start_work(struct work_struct *work)
+{
+    struct aml_bt_dev *dev =
+        container_of(work, struct aml_bt_dev, fw_load_work.work);
+    struct aml_bt_sdio_data *data = dev->priv;
+    int attempt, ret;
+
+    if (!data)
+        return;
+
+    aml_bt_load_config(dev);
+
+    if (data->bt_func && aml_bt_sdio_owns_func(dev, data->bt_func)) {
+        sdio_claim_host(data->bt_func);
+        ret = sdio_enable_func(data->bt_func);
+        if (!ret)
+            ret = sdio_set_block_size(data->bt_func, 512);
+        sdio_release_host(data->bt_func);
+        if (ret)
+            aml_bt_warn(dev, "W1: enable BT SDIO func failed: %d\n", ret);
+    }
+
+    /*
+     * The WiFi firmware has to be awake before the BT PMU FSM reacts.
+     * WiFi is loaded independently, so retry for a while instead of
+     * failing the very first attempt.
+     */
+    ret = -EIO;
+    for (attempt = 0; attempt < AML_BT_W1_POWER_ATTEMPTS; attempt++) {
+        ret = aml_bt_sdio_setup_map(data);
+        if (!ret)
+            ret = aml_bt_sdio_w1_power_on(dev);
+        if (!ret)
+            break;
+        aml_bt_warn(dev, "W1: BT PMU power on attempt %d failed: %d\n",
+                    attempt + 1, ret);
+        msleep(1000);
+    }
+
+    if (ret) {
+        aml_bt_err(dev, "W1: giving up on BT PMU power on: %d\n", ret);
+        return;
+    }
+
+    ret = aml_bt_uart_start(dev);
+    if (ret)
+        aml_bt_err(dev, "W1: UART HCI start failed: %d\n", ret);
+}
+
+static int aml_bt_sdio_probe_w1(struct sdio_func *func)
+{
+    struct aml_bt_sdio_data *sdio_data;
+    struct aml_bt_dev *dev;
+    int ret;
+
+    ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1, &dev);
+    if (ret)
+        return ret;
+
+    sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data), GFP_KERNEL);
+    if (!sdio_data) {
+        aml_bt_free_dev(dev);
+        return -ENOMEM;
+    }
+
+    sdio_data->func = func;
+    sdio_data->dma_buf_size = 4096;
+    sdio_data->dma_buf = devm_kmalloc(&func->dev, sdio_data->dma_buf_size,
+                                      GFP_KERNEL | GFP_DMA);
+    if (!sdio_data->dma_buf) {
+        aml_bt_free_dev(dev);
+        return -ENOMEM;
+    }
+
+    sdio_data->map_func = aml_bt_sdio_find_func(sdio_data, 1);
+    sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 5);
+    sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
+    sdio_data->bt_base_reg = 0x8150;
+    sdio_data->misc_ctrl_reg = 0x5080;
+    sdio_data->bt_misc_disable_bit = 23;
+    sdio_data->hci_via_uart = true;
+    mutex_init(&sdio_data->sdio_lock);
+
+    dev->priv = sdio_data;
+    dev->transport = AML_BT_SDIO;
+
+    dev_set_drvdata(&func->dev, dev);
+    sdio_set_drvdata(func, dev);
+
+    INIT_DELAYED_WORK(&dev->fw_load_work, aml_bt_sdio_w1_start_work);
+    schedule_delayed_work(&dev->fw_load_work, msecs_to_jiffies(20));
+
+    aml_bt_info(dev, "W1 SDIO device registered (HCI via UART)\n");
+    return 0;
+}
+
 /**
  * aml_bt_sdio_probe - SDIO device probe callback
  * @func: SDIO function
@@ -1629,6 +1890,11 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         return -ENODEV;
     }
 
+    /* W1 (0x8888:0x8888): the Bluetooth HCI runs over the host UART */
+    if (id && id->vendor == SDIO_VENDOR_ID_AML &&
+        id->device == SDIO_PRODUCT_ID_AML)
+        return aml_bt_sdio_probe_w1(func);
+
     /* Allocate device structure */
     if (id && (id->device == SDIO_PRODUCT_ID_W2L_A ||
                id->device == SDIO_PRODUCT_ID_W2L_B ||
@@ -1642,8 +1908,7 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W2, &dev);
     else if (id && (id->device == SDIO_PRODUCT_ID_W1U_A ||
                     id->device == SDIO_PRODUCT_ID_W1U_B ||
-                    id->vendor == SDIO_VENDOR_ID_AML_EFUSE ||
-                    id->vendor == SDIO_VENDOR_ID_AML))
+                    id->vendor == SDIO_VENDOR_ID_AML_EFUSE))
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1U, &dev);
     else
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1, &dev);
@@ -1750,9 +2015,20 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
 static void aml_bt_sdio_remove(struct sdio_func *func)
 {
     struct aml_bt_dev *dev = sdio_get_drvdata(func);
+    struct aml_bt_sdio_data *sdio_data;
 
     if (!dev)
         return;
+
+    sdio_data = dev->priv;
+    if (sdio_data && sdio_data->hci_via_uart) {
+        aml_bt_info(dev, "W1 SDIO device removed\n");
+        cancel_delayed_work_sync(&dev->fw_load_work);
+        aml_bt_uart_stop();
+        sdio_set_drvdata(func, NULL);
+        aml_bt_free_dev(dev);
+        return;
+    }
 
     aml_bt_info(dev, "SDIO device removed\n");
 

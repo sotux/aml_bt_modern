@@ -203,14 +203,14 @@ int aml_bt_load_config(struct aml_bt_dev *dev);
 /* Interrupt handling */
 irqreturn_t aml_bt_irq_handler(int irq, void *data);
 
-/* Logging macros */
-#define aml_bt_dbg(dev, fmt, ...) \
-    dev_dbg((dev)->dev, fmt, ##__VA_ARGS__)
-#define aml_bt_info(dev, fmt, ...) \
-    dev_info((dev)->dev, fmt, ##__VA_ARGS__)
-#define aml_bt_warn(dev, fmt, ...) \
-    dev_warn((dev)->dev, fmt, ##__VA_ARGS__)
-#define aml_bt_err(dev, fmt, ...) \
-    dev_err((dev)->dev, fmt, ##__VA_ARGS__)
+/* Logging macros (parameter must not be named "dev": the member is "dev") */
+#define aml_bt_dbg(_bt, fmt, ...) \
+    dev_dbg((_bt)->dev, fmt, ##__VA_ARGS__)
+#define aml_bt_info(_bt, fmt, ...) \
+    dev_info((_bt)->dev, fmt, ##__VA_ARGS__)
+#define aml_bt_warn(_bt, fmt, ...) \
+    dev_warn((_bt)->dev, fmt, ##__VA_ARGS__)
+#define aml_bt_err(_bt, fmt, ...) \
+    dev_err((_bt)->dev, fmt, ##__VA_ARGS__)
 
 #endif /* __AML_BT_H__ */

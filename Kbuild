@@ -12,6 +12,7 @@ obj-m += core/aml_bt_core.o
 obj-m += transport/usb/aml_bt_usb.o
 obj-m += transport/sdio/aml_bt_sdio.o
 obj-m += transport/pci/aml_bt_pcie.o
+obj-m += transport/uart/aml_bt_uart.o
 
 # Firmware management
 obj-m += firmware/aml_bt_firmware.o

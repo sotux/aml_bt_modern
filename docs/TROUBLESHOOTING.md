@@ -200,6 +200,53 @@ aml_bt: RX ring offsets: type r=0 w=..., event r=0 w=..., data r=0 w=...
 
 若 `w` 值为很小的偏移量 (0..size-1)，说明固件指针语义正确。
 
+### W1 模块 hci0 DOWN / BD Address 00:00:00:00:00:00 (HCI 实际走 UART)
+
+**症状**: 模块探测成功但蓝牙不可用：
+
+```
+aml_bt: Probing SDIO device: 8888:8888
+hciconfig -a
+hci0:   Type: Primary  Bus: SDIO
+        BD Address: 00:00:00:00:00:00  ACL MTU: 0:0  SCO MTU: 0:0
+        DOWN
+```
+
+**原因**: Amlogic W1 (SDIO ID `0x8888:0x8888`) 组合模块的蓝牙 HCI
+**不走 SDIO**。SDIO 接口（func1/func2/cmd52 + func5 寄存器窗口）只用于
+BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的是主板 UART
+(`/dev/ttyS1`，H4 帧格式，初速 115200 后升到 4M)。
+厂商 `aml_hciattach` 也印证了这一点：`aml_init()` 里忽略命令行设备名，
+固定打开 `/dev/ttyS1` 并设置 `N_HCI` + `HCI_UART_H4`。
+
+**修复**: 新增 `transport/uart/aml_bt_uart.c` (内核态 UART HCI 传输)，
+`transport/sdio/aml_bt_sdio.c` 对 W1 只做 SDIO 侧的 PMU 上电，随后调用
+`aml_bt_uart_start()`：
+
+1. SDIO 侧 (func5 驱动)：移植厂商 `config_bt_pmu_reg(BT_PWR_ON)` 序列
+   (RG_BT_PMU_A12/A14/A15/A17/A18/A20/A22 + func1 cmd52 `0x231` host_req)，
+   等待 PMU FSM 进入 `PMU_ACT_MODE (0x6)`，失败时以 1s 间隔重试
+   (WiFi 固件未唤醒时 PMU 无响应)。
+2. UART 侧：`tty_kopen_exclusive("ttyS1")` + 自定义 line discipline (num 28)，
+   按厂商 TCI 协议下载 `aml/w1_bt_fw_uart.bin` (ICCM/DCCM)，配置 RF 参数、
+   启动 BT CPU、写入 BD_ADDR (`0xFC1A`)，之后注册标准 H4 `hci_dev`
+   (Bus: UART)。
+
+**验证方法**: dmesg 应依次出现
+
+```
+aml_bt: W1: BT PMU active (A15=0x...)
+aml_bt: UART firmware aml/w1_bt_fw_uart.bin: iccm=... dccm=... size=...
+aml_bt: W1: UART ttyS1 opened for HCI
+aml_bt: W1: UART HCI firmware initialized
+aml_bt: W1: Registered UART HCI device: hci0
+```
+
+随后 `hciconfig hci0` 应显示 `Bus: UART`、非零 BD Address，且可以 `hciconfig hci0 up`。
+
+**注意**: 不能再让用户态 `hciattach`/`btattach` 占用 `/dev/ttyS1`，
+否则 `tty_kopen_exclusive()` 会返回 `-EBUSY`。
+
 ### 蓝牙设备无法扫描
 
 **症状**: hciconfig正常，但hcitool scan返回空
