@@ -267,6 +267,11 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
     hcitool -i hci0 rssi <耳机MAC>
     ```
     （`hcitool con` 同时可确认连接是否处于 `lm SNIFF`。）
+  - 默认配置与 `bt_coexist=0` 两份日志结论：两次都出现 `W1: WiFi firmware wake handshake complete`；`HCI gap probe` 时连接始终为 `mode=0 state=1`（ACTIVE/CONNECTED，非 sniff），成功时 RSSI 约 -51~-60 dBm，但停顿期间 `Read RSSI` 常 204ms 超时（`err=-110`），停顿结束瞬间 UART 一次收到 18 字节（8 字节 `Number Of Completed Packets` + 10 字节 Command Complete），且 `rx_gap` 与 completion gap 同量级，说明整个停顿期间控制器没有向 UART 发出任何事件；`bt_mon` 同时显示 PulseAudio 的 SBC bitpool 每次停顿后降到最低再每 ~0.5s 升 1，是卡顿/丢音的直接表现。`bt_coexist=0` 时停顿模式与默认一致，需结合新增 `aml_wifi: bt_coexist=0 active: PMU_A16=... COEX_WF_OWNER=...` 日志确认参数是否实际生效、硬件位是否被重新置位。
+  - 下一步可用新增模块参数做无重建隔离（写入 `/storage/.config/modprobe.d/aml_bt_uart.conf` 后重启）：
+    - `options aml_bt_uart br_only=1`：强制 BR-only（断开并重新连接耳机后生效），验证是否 EDR 长包/重传导致固件停顿；
+    - `options aml_bt_uart antenna_override=1`（或 `0`）/`bt_sink_override=1`：确认 RF 天线配置实际生效并排除天线开关/PA 路径；
+    - `options aml_bt_uart max_acl_mtu=512`：验证 ACL 分片大小是否有影响。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；

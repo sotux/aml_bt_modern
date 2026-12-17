@@ -28,6 +28,7 @@
 #include <linux/string.h>
 #include <linux/errno.h>
 #include <linux/jiffies.h>
+#include <linux/bitops.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci.h>
 #include <net/bluetooth/hci_core.h>
@@ -49,6 +50,7 @@
 
 #define HCI_OP_READ_LINK_QUALITY            0x1403
 #define HCI_OP_READ_FAILED_CONTACT_COUNTER  0x1401
+#define AML_BT_HCI_OP_READ_AFH_MAP          0x0c06
 
 struct aml_bt_hci_rp_read_link_quality {
     u8 status;
@@ -60,6 +62,13 @@ struct aml_bt_hci_rp_read_failed_contact_counter {
     u8 status;
     __le16 handle;
     __le16 failed_contact_counter;
+} __packed;
+
+struct aml_bt_hci_rp_read_afh_map {
+    u8 status;
+    __le16 handle;
+    u8 mode;
+    u8 map[10];
 } __packed;
 
 /* Address maps as seen by the TCI firmware download command */
@@ -158,6 +167,23 @@ static unsigned int gap_probe_ms = 300;
 module_param(gap_probe_ms, uint, 0644);
 MODULE_PARM_DESC(gap_probe_ms, "Probe controller after an ACL completion gap (ms, 0 = disabled)");
 
+/* Optional diagnostics/overrides to isolate RF and link-layer issues. */
+static int antenna_override = -1;
+module_param(antenna_override, int, 0644);
+MODULE_PARM_DESC(antenna_override, "Override BtAntenna (0/1/2, -1 = use firmware config)");
+
+static int bt_sink_override = -1;
+module_param(bt_sink_override, int, 0644);
+MODULE_PARM_DESC(bt_sink_override, "Override BtSink (0/1, -1 = use firmware config)");
+
+static bool br_only;
+module_param(br_only, bool, 0644);
+MODULE_PARM_DESC(br_only, "Disable EDR packet types (BR-only link, for RF isolation)");
+
+static unsigned int max_acl_mtu;
+module_param(max_acl_mtu, uint, 0644);
+MODULE_PARM_DESC(max_acl_mtu, "Cap controller ACL MTU reported to HCI core (0 = no cap)");
+
 static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
 {
     int ret;
@@ -224,17 +250,29 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
     if (!u->hdev)
         return;
 
-    if (u->rx_type == HCI_EVENT_PKT && max_acl_pkts &&
+    if (u->rx_type == HCI_EVENT_PKT && (max_acl_pkts || max_acl_mtu) &&
         u->rx_need >= 13 && u->rx_buf[0] == HCI_EV_CMD_COMPLETE &&
         u->rx_buf[5] == 0x00 &&
         (u->rx_buf[3] | (u->rx_buf[4] << 8)) == HCI_OP_READ_BUFFER_SIZE) {
-        u16 cur = get_unaligned_le16(&u->rx_buf[9]);
+        if (max_acl_pkts) {
+            u16 cur = get_unaligned_le16(&u->rx_buf[9]);
 
-        if (cur > max_acl_pkts) {
-            aml_bt_info(u->bt,
-                        "capping controller ACL packets %u -> %u\n",
-                        cur, max_acl_pkts);
-            put_unaligned_le16(max_acl_pkts, &u->rx_buf[9]);
+            if (cur > max_acl_pkts) {
+                aml_bt_info(u->bt,
+                            "capping controller ACL packets %u -> %u\n",
+                            cur, max_acl_pkts);
+                put_unaligned_le16(max_acl_pkts, &u->rx_buf[9]);
+            }
+        }
+        if (max_acl_mtu) {
+            u16 cur = get_unaligned_le16(&u->rx_buf[6]);
+
+            if (cur > max_acl_mtu) {
+                aml_bt_info(u->bt,
+                            "capping controller ACL MTU %u -> %u\n",
+                            cur, max_acl_mtu);
+                put_unaligned_le16(max_acl_mtu, &u->rx_buf[6]);
+            }
         }
     }
 
@@ -407,15 +445,18 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
     struct hci_conn *conn;
     struct sk_buff *skb;
     unsigned long ref_jiffies, start;
-    long rssi_ms = -1, lq_ms = -1, fcc_ms = -1;
+    long rssi_ms = -1, lq_ms = -1, fcc_ms = -1, txp_ms = -1, afh_ms = -1;
     u64 outstanding;
     u16 handle;
     u8 mode = 0xff, state = 0xff;
-    int rssi_err = 0, lq_err = 0, fcc_err = 0;
+    int rssi_err = 0, lq_err = 0, fcc_err = 0, txp_err = 0, afh_err = 0;
     int rssi_status = -1, lq_status = -1, fcc_status = -1;
-    s8 rssi = 0;
-    u8 lq = 0;
+    int txp_status = -1, afh_status = -1;
+    s8 rssi = 0, tx_power = 0;
+    u8 lq = 0, afh_mode = 0xff, afh_ch = 0;
     unsigned int fcc = 0;
+    u32 cmd_tx0, byte_tx0, cmd_tx_delta = 0, byte_tx_delta = 0;
+    int cmd_cnt;
 
     if (!interval || !READ_ONCE(u->probe_enabled) || !hdev ||
         !READ_ONCE(u->probe_wq) || !test_bit(HCI_UP, &hdev->flags))
@@ -443,6 +484,19 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
     }
     rcu_read_unlock();
 
+    cmd_cnt = atomic_read(&hdev->cmd_cnt);
+    if (!cmd_cnt) {
+        aml_bt_warn(u->bt,
+                    "HCI gap probe deferred: gap=%ums outstanding=%llu handle=%u "
+                    "mode=%u state=%u cmd_cnt=0\n",
+                    jiffies_to_msecs(jiffies - ref_jiffies), outstanding,
+                    handle, mode, state);
+        goto requeue;
+    }
+
+    cmd_tx0 = READ_ONCE(hdev->stat.cmd_tx);
+    byte_tx0 = READ_ONCE(hdev->stat.byte_tx);
+
     {
         struct hci_cp_read_rssi cp = {
             .handle = cpu_to_le16(handle),
@@ -452,6 +506,8 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
         skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_RSSI, &cp,
                                    sizeof(cp), 200);
         rssi_ms = jiffies_to_msecs(jiffies - start);
+        cmd_tx_delta = READ_ONCE(hdev->stat.cmd_tx) - cmd_tx0;
+        byte_tx_delta = READ_ONCE(hdev->stat.byte_tx) - byte_tx0;
         if (IS_ERR(skb)) {
             rssi_err = PTR_ERR(skb);
         } else {
@@ -488,6 +544,61 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
         }
     }
 
+    if (!rssi_err) {
+        struct hci_cp_read_tx_power cp = {
+            .handle = cpu_to_le16(handle),
+            .type = 0x00,
+        };
+
+        start = jiffies;
+        skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_TX_POWER, &cp,
+                                   sizeof(cp), 200);
+        txp_ms = jiffies_to_msecs(jiffies - start);
+        if (IS_ERR(skb)) {
+            txp_err = PTR_ERR(skb);
+        } else {
+            if (skb->len >= sizeof(struct hci_rp_read_tx_power)) {
+                const struct hci_rp_read_tx_power *rp = (void *)skb->data;
+
+                txp_status = rp->status;
+                tx_power = rp->tx_power;
+            }
+            kfree_skb(skb);
+        }
+    }
+
+    if (!rssi_err) {
+        struct {
+            __le16 handle;
+        } __packed cp;
+
+        cp.handle = cpu_to_le16(handle);
+        start = jiffies;
+        skb = aml_bt_uart_cmd_sync(hdev, AML_BT_HCI_OP_READ_AFH_MAP, &cp,
+                                   sizeof(cp), 200);
+        afh_ms = jiffies_to_msecs(jiffies - start);
+        if (IS_ERR(skb)) {
+            afh_err = PTR_ERR(skb);
+        } else {
+            if (skb->len >= sizeof(struct aml_bt_hci_rp_read_afh_map)) {
+                const struct aml_bt_hci_rp_read_afh_map *rp =
+                    (void *)skb->data;
+                int i;
+
+                afh_status = rp->status;
+                afh_mode = rp->mode;
+                for (i = 0; i < 10; i++) {
+                    u8 map = rp->map[i];
+
+                    if (i == 9)
+                        map &= 0x7f;
+                    afh_ch += hweight8(map);
+                }
+            }
+            kfree_skb(skb);
+        }
+    }
+
     if (!rssi_err && !lq_err) {
         struct hci_cp_read_rssi cp = {
             .handle = cpu_to_le16(handle),
@@ -514,13 +625,18 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
 
     aml_bt_warn(u->bt,
                 "HCI gap probe: gap=%ums outstanding=%llu handle=%u mode=%u state=%u "
+                "cmd_tx=%u byte_tx=%u cmd_cnt=%d "
                 "rssi=%ldms(err=%d,status=%d,val=%d) lq=%ldms(err=%d,status=%d,val=%u) "
-                "fcc=%ldms(err=%d,status=%d,val=%u)\n",
+                "fcc=%ldms(err=%d,status=%d,val=%u) "
+                "txp=%ldms(err=%d,status=%d,val=%d) "
+                "afh=%ldms(err=%d,status=%d,mode=%u,ch=%u)\n",
                 jiffies_to_msecs(jiffies - ref_jiffies), outstanding,
-                handle, mode, state,
+                handle, mode, state, cmd_tx_delta, byte_tx_delta, cmd_cnt,
                 rssi_ms, rssi_err, rssi_status, rssi,
                 lq_ms, lq_err, lq_status, lq,
-                fcc_ms, fcc_err, fcc_status, fcc);
+                fcc_ms, fcc_err, fcc_status, fcc,
+                txp_ms, txp_err, txp_status, tx_power,
+                afh_ms, afh_err, afh_status, afh_mode, afh_ch);
 
 requeue:
     if (READ_ONCE(u->probe_enabled) && READ_ONCE(u->probe_wq))
@@ -696,6 +812,15 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
 static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
 {
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
+
+    if (br_only) {
+        hdev->pkt_type |= HCI_2DH1 | HCI_3DH1 | HCI_2DH3 |
+                          HCI_3DH3 | HCI_2DH5 | HCI_3DH5;
+        if (u)
+            aml_bt_info(u->bt,
+                        "br_only: EDR disabled (pkt_type=0x%04x)\n",
+                        hdev->pkt_type);
+    }
 
     if (u && READ_ONCE(gap_probe_ms) && READ_ONCE(u->probe_wq)) {
         WRITE_ONCE(u->probe_enabled, true);
@@ -1365,8 +1490,11 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
 
     u->dev = dev->dev;
     u->bt = dev;
-    u->antenna = dev->config.antenna;
-    u->bt_sink = dev->config.bt_sink;
+    u->antenna = antenna_override >= 0 ? antenna_override : dev->config.antenna;
+    u->bt_sink = bt_sink_override >= 0 ? bt_sink_override : dev->config.bt_sink;
+    if (antenna_override >= 0 || bt_sink_override >= 0)
+        aml_bt_info(u->bt, "UART RF override: antenna=%u bt_sink=%u\n",
+                    u->antenna, u->bt_sink);
     init_completion(&u->evt_complete);
     skb_queue_head_init(&u->tx_queue);
     INIT_WORK(&u->tx_work, aml_bt_uart_tx_work);

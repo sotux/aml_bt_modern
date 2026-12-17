@@ -41,7 +41,7 @@ static struct delayed_work aml_wifi_bt_coexist_off_work;
 static bool aml_wifi_bt_coexist_off_started;
 static unsigned int aml_wifi_bt_coexist_off_changes;
 
-static void aml_wifi_bt_coexist_hw_off_apply(void)
+static void aml_wifi_bt_coexist_hw_off_apply(bool log_state)
 {
     struct hw_interface *hif = hif_get_hw_interface();
     unsigned int pmu_a16, coex_wf;
@@ -51,6 +51,10 @@ static void aml_wifi_bt_coexist_hw_off_apply(void)
 
     pmu_a16 = hif->hif_ops.hi_read_word(RG_PMU_A16);
     coex_wf = hif->hif_ops.hi_read_word(RG_COEX_WF_OWNER_CTRL);
+
+    if (log_state)
+        pr_info("aml_wifi: bt_coexist=0 active: PMU_A16=0x%x COEX_WF_OWNER=0x%x\n",
+                pmu_a16, coex_wf);
 
     if (pmu_a16 & BIT(31))
         hif->hif_ops.hi_write_word(RG_PMU_A16, pmu_a16 & ~BIT(31));
@@ -71,7 +75,7 @@ static void aml_wifi_bt_coexist_off_work_fn(struct work_struct *work)
     if (!READ_ONCE(aml_wifi_bt_coexist_off_started))
         return;
 
-    aml_wifi_bt_coexist_hw_off_apply();
+    aml_wifi_bt_coexist_hw_off_apply(false);
     queue_delayed_work(system_wq, &aml_wifi_bt_coexist_off_work,
                        msecs_to_jiffies(1000));
 }
@@ -84,7 +88,7 @@ void aml_wifi_bt_coexist_hw_off_start(void)
     aml_wifi_bt_coexist_off_started = true;
     INIT_DELAYED_WORK(&aml_wifi_bt_coexist_off_work,
                       aml_wifi_bt_coexist_off_work_fn);
-    aml_wifi_bt_coexist_hw_off_apply();
+    aml_wifi_bt_coexist_hw_off_apply(true);
     queue_delayed_work(system_wq, &aml_wifi_bt_coexist_off_work,
                        msecs_to_jiffies(1000));
 }

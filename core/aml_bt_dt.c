@@ -277,7 +277,9 @@ int aml_bt_parse_dt(struct device_node *node, struct aml_bt_dev *dev)
 			dev->enable_gpio = enable_gpio;
 	}
 
-	btwakeup_gpio = aml_bt_get_gpio(dev->dev, "btwakeup");
+	btwakeup_gpio = devm_gpiod_get_optional(dev->dev, "btwakeup", GPIOD_IN);
+	if (IS_ERR(btwakeup_gpio))
+		btwakeup_gpio = NULL;
 	if (!IS_ERR_OR_NULL(btwakeup_gpio)) {
 		dev->btwakeup_gpio = btwakeup_gpio;
 		dev->wake_irq = gpiod_to_irq(btwakeup_gpio);
