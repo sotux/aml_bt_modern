@@ -194,6 +194,7 @@ transport probe (usb/sdio/uart/pcie)
   - HCI TX 路径按 `hci_ldisc.c` 方式实现 tty 部分写续传：保存未写完的 `tx_skb`，设置 `TTY_DO_WRITE_WAKEUP`，在 ldisc `write_wakeup` 中重新调度 `tx_work`；不再在 UART xmit ring 满时丢弃 ACL/SCO 包。RX 回调处理完后调用 `tty_unthrottle`。
   - 实时诊断：收到 `HCI_EV_NUM_COMP_PKTS` 时统计主机已提交 ACL 数与控制器完成数；若连续 completion 间隔超过 100ms 且仍有在途 ACL，打印 `HCI completion gap`，同时输出 `tty_buf`/`room`/`txq`/`txskb`、最近 ACL 提交年龄、`tty->ops->write()` 返回 0/部分写入次数及最近 TX 阻塞年龄，用于区分控制器空口停顿和主机 UART TX 阻塞。
   - 模块参数 `flow_control`（默认 1）：为 0 时 UART 切换为 2-wire 模式、不使用 CTS/RTS 硬件流控；可在 `/storage/.config/modprobe.d/aml_bt_uart.conf` 中用 `options aml_bt_uart flow_control=0` 覆盖，用于排查 CTS 流控阻塞。同时补齐 `hdev->stat.byte_rx` 统计。
+  - 模块参数 `max_acl_pkts`（默认 0 不限制）：在转发 `HCI_OP_READ_BUFFER_SIZE` 的 Command Complete 前，把控制器上报的 `acl_max_pkt` 截断到该值，用来验证 A2DP 停顿是否与主机一次占满 8 个 ACL buffer 有关（可写 `options aml_bt_uart max_acl_pkts=2` 测试）。
 - 仍需补齐：
   - efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（当前未配置 `aml_bt.conf` MAC 时生成 22:22 前缀随机地址）；
   - 15.4/coex（`hci_uart_proto "AML"`、HCI_15P4_PKT 分流、`/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`）。

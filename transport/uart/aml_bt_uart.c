@@ -111,6 +111,11 @@ static bool flow_control = true;
 module_param(flow_control, bool, 0644);
 MODULE_PARM_DESC(flow_control, "Use UART CTS/RTS hardware flow control (default: true)");
 
+/* Optional cap for controller-reported ACL packet credits (0 = no cap). */
+static unsigned int max_acl_pkts;
+module_param(max_acl_pkts, uint, 0644);
+MODULE_PARM_DESC(max_acl_pkts, "Cap the controller ACL packet count reported to HCI core (0 = no cap)");
+
 static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
 {
     int ret;
@@ -176,6 +181,20 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
 
     if (!u->hdev)
         return;
+
+    if (u->rx_type == HCI_EVENT_PKT && max_acl_pkts &&
+        u->rx_need >= 13 && u->rx_buf[0] == HCI_EV_CMD_COMPLETE &&
+        u->rx_buf[5] == 0x00 &&
+        (u->rx_buf[3] | (u->rx_buf[4] << 8)) == HCI_OP_READ_BUFFER_SIZE) {
+        u16 cur = get_unaligned_le16(&u->rx_buf[9]);
+
+        if (cur > max_acl_pkts) {
+            aml_bt_info(u->bt,
+                        "capping controller ACL packets %u -> %u\n",
+                        cur, max_acl_pkts);
+            put_unaligned_le16(max_acl_pkts, &u->rx_buf[9]);
+        }
+    }
 
     if (u->rx_type == HCI_EVENT_PKT && u->rx_need >= 3 &&
         u->rx_buf[0] == HCI_EV_NUM_COMP_PKTS) {

@@ -250,6 +250,8 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
     - 若 `stall_seen=0`、`last_acl_age` 很大、`tty_buf`/`txq` 为 0，说明包早已交给主机 UART，停顿在控制器/空口侧；
     - 若 `stall_seen=1`（`zero`/`partial` 增加、`txskb`/`tty_buf` 非 0），说明主机 UART TX 被控制器流控（CTS）或串口发送阻塞；
   - 可临时用 `/storage/.config/modprobe.d/aml_bt_uart.conf` 写 `options aml_bt_uart flow_control=0` 重启，验证关闭 UART 硬件流控后的表现。
+  - 实测结果（Tanix-X4/W1）：所有 108~2556ms completion gap 日志均为 `tty_buf=0 room=4095 txq=0 txskb=0 zero=0 partial=0 stall_seen=0`，最后一次 ACL 提交距今与 gap 同量级（最长 2224ms），说明包早已全部交给 UART/控制器，主机 TX 与 CTS 流控均未阻塞；停顿确定在控制器/空口侧。
+  - 可用 `options aml_bt_uart max_acl_pkts=2` 重启验证减小在途 ACL 数量是否可打破“停顿→突发补发→再次停顿”的循环。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
