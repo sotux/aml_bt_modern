@@ -1050,11 +1050,29 @@ module_param_cb(wifi_radio_disable, &wifi_radio_disable_ops,
 MODULE_PARM_DESC(wifi_radio_disable,
                  "Power off W1 WiFi PMU/RF at runtime (0=normal, 1=off)");
 
+/*
+ * Skip the full WiFi driver initialization at module load.  The W1 BT stack
+ * only needs aml_sdio.ko for the shared SDIO core and BT PMU handshake; when
+ * WiFi is not used this keeps vlsicomm from configuring the shared RF/AON
+ * path while BT is running (same idea as W522A's BT-only setup).
+ */
+static int wifi_init_disable;
+static bool wifi_driver_initialized;
+
+module_param(wifi_init_disable, int, 0444);
+MODULE_PARM_DESC(wifi_init_disable,
+                 "Skip full W1 WiFi driver init at load (1=BT-only bring-up)");
+
 static int aml_insmod(void)
 {
     int ret = 0;
     int retry = 0;
     struct hw_interface * hif = hif_get_hw_interface();
+
+    if (wifi_init_disable) {
+        pr_info("aml_wifi: wifi_init_disable=1: skipping WiFi driver init (BT-only mode)\n");
+        return 0;
+    }
 
 #ifdef SDIO_BUILD_IN
     w1_wifi_in_insmod = 1;
@@ -1101,6 +1119,7 @@ static int aml_insmod(void)
 
     INIT_WORK(&wifi_radio_work, wifi_radio_work_fn);
     smp_store_release(&wifi_radio_work_ready, true);
+    smp_store_release(&wifi_driver_initialized, true);
 
     pr_debug("%s(%d) start...\n",__func__, __LINE__);
     return 0;
@@ -1118,6 +1137,8 @@ static void aml_rmmod(void)
 #ifdef DEBUG_MALLOC
     unsigned char i;
 #endif
+    if (!READ_ONCE(wifi_driver_initialized))
+        return;
 #ifdef SDIO_BUILD_IN
     w1_wifi_in_rmmod = 1;
 #endif

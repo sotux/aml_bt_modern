@@ -292,6 +292,20 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
       dmesg | grep -E 'aml_wifi: bt_coexist|phy_set_coexist_en'
       # 期望看到：phy_set_coexist_en ... enable 0 和 aml_wifi: bt_coexist=0 active: PMU_A16=... COEX_WF_OWNER=...
       ```
+    - 实测 `wifi_radio_disable=1` 已打印 `aml_wifi: wifi_radio_disable=1: WiFi PMU/RF powered off`，但 completion gap（128~1936ms）仍持续且 `rx_gap` 等于 gap，说明不是 WiFi PMU/RF 残留导致。
+    - **下一步 BT-only 隔离测试**（完全跳过 vlsicomm 初始化，仅保留 aml_sdio.ko）：
+      ```bash
+      mkdir -p /storage/.config/modprobe.d
+      cat >/storage/.config/modprobe.d/aml_bt_modern-wifi.conf <<'EOF'
+      options vlsicomm con_mode=2 vmac1=p2p-dev-wlan0 wifi_init_disable=1
+      EOF
+      reboot
+      ```
+      启动后确认：
+      ```bash
+      dmesg | grep -E 'aml_wifi: wifi_init_disable|aml_bt.*(WiFi firmware wake|completion gap|HCI firmware)'
+      ```
+      预期 `aml_wifi: wifi_init_disable=1: skipping WiFi driver init (BT-only mode)`，BT 注册 `hci0` 时 `WiFi firmware wake handshake complete` 约延迟 5 秒。若此模式下 A2DP 仍卡，可彻底排除 vlsicomm 驱动及 WiFi 硬件初始化影响，问题只剩 W1 BT 固件/空口/耳机/主板射频；若明显改善，再对比 vlsicomm 初始化对共享 RF/AON 寄存器的配置。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
