@@ -35,7 +35,8 @@
 
 | 文档 | 说明 | 更新日期 |
 |------|------|---------|
-| **[IMPLEMENTATION.md](./IMPLEMENTATION.md)** | 完整实现指南 | 原始 |
+| **[IMPLEMENTATION.md](./IMPLEMENTATION.md)** | 完整实现指南 | 2026-12-17 |
+| **[WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)** | WiFi 移植现状：W1 已移植；W2 未移植且暂不移植 | 2026-12-17 |
 | **[PHASE2_IMPLEMENTATION_DETAIL.md](./PHASE2_IMPLEMENTATION_DETAIL.md)** | Phase 2技术细节 | 2026-12-11 |
 | **[PHASE2_QUICKREF.md](./PHASE2_QUICKREF.md)** | Phase 2快速参考 | 原始 |
 
@@ -130,10 +131,10 @@ API.md (查看接口)
 
 ## 📊 文档统计
 
-- **总文档数**: 27个（含 8 个 LEGACY_* 旧驱动参考文档）
+- **总文档数**: 28个（含 8 个 LEGACY_* 旧驱动参考文档）
 - **核心文档**: 5个 (README, API, ARCHITECTURE, TESTING, TROUBLESHOOTING)
 - **旧驱动参考文档**: 8个 (LEGACY_*)
-- **实现文档**: 3个
+- **实现文档**: 4个（新增 WIFI_PORTING_STATUS.md）
 - **进度文档**: 10个
 - **其他文档**: 1个
 
@@ -148,6 +149,7 @@ API.md (查看接口)
 - ✅ 按旧驱动源码修正 `ARCHITECTURE.md`、`IMPLEMENTATION.md`、`API.md`、`TROUBLESHOOTING.md`、`TESTING.md`、`README.md`
 - ✅ 修正：传输层协议（USB CBW/SDIO func/UART TCI/PCIe）、共享 SRAM 与 ring 偏移指针、PMU/AON 寄存器、固件裸头格式、模块文件清单、PM 与恢复流程
 - ✅ 第二轮驱动修复：UART `receive_room` 导致 TCI 超时、W1U SDIO ADD+UART、SDIO/USB/PCIe 固件与寄存器配置、USB ring 偏移与初始化、真实固件格式校验；同步更新 README/ARCHITECTURE/IMPLEMENTATION/TROUBLESHOOTING 与映射文档状态
+- ✅ 新增 `WIFI_PORTING_STATUS.md`：记录 W1 WiFi 已从 `w1-aml` 移植、W2 WiFi 尚未移植且暂不移植的现状
 
 ### 2026-12-11
 - ✅ 创建标准文档 (API, ARCHITECTURE, TESTING, TROUBLESHOOTING)

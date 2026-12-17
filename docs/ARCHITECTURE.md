@@ -61,6 +61,13 @@
    - W1U：12 字节头 `[iccm_total, add_size, dccm_size]`，SDIO 仅下载 15KB ADD patch 到 `0x00a12800`。
    - 详见 [LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md)。
 
+### 1.2 WiFi 驱动栈现状（蓝牙之外）
+
+- `wifi/w1/`：已从 `w1-aml/project_w1` 复制并适配，构建产物为 `aml_sdio.ko` 与 `vlsicomm.ko`。
+- `wifi/w2/`：**尚未移植**。旧 W2 WiFi 位于 `w2-aml/aml_drv`（fullmac + `aml_bus`，支持 SDIO/USB/PCIe，生成 `w2.ko`/`w2_comm.ko`），架构与 W1 vmac 不同；W2 WiFi 当前明确暂不移植。
+- 因此，目前蓝牙驱动中涉及“WiFi 公共驱动协同”的接口（`bus_suspend_cnt`、WiFi alive/ops 等）主要按旧驱动协议预留，尚未与 W2 WiFi 驱动联调。
+- 完整现状与后续移植清单见 [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)。
+
 ## 2. 核心模块
 
 ### 2.1 核心驱动 `core/aml_bt_core.c`

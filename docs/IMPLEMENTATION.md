@@ -201,6 +201,13 @@ transport probe (usb/sdio/uart/pcie)
 - 旧 `w2_pcie_bt.c` 流程：reset 保持 `0x70007→1ms→0x40004`；逐字写 ICCM/DCCM 并读回校验；配置 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59`；`REG_DEV_RESET=0`，50ms 后采 `REG_FW_PC(0x200034)` 三次。
 - 现代实现已补齐：下载后同一组寄存器配置、共享 FIFO 指针清零、8 TX 队列初始化、`REG_DEV_RESET=0` 启动 CPU、RX ring 按偏移解析并回写读指针；BAR 地址窗口仍需在实机确认。
 
+### 3.5 WiFi 驱动栈现状
+
+- **W1 WiFi**：已存在于 `wifi/w1/`（从 `w1-aml/project_w1` 复制并适配，约 200 个文件），由 `wifi/w1/vmac/Makefile` 构建 `aml_sdio.ko` 和 `vlsicomm.ko`。
+- **W2 WiFi**：**尚未移植**；现代树中无 `wifi/w2/`，`Kbuild`/CoreELEC `package.mk` 均未构建 W2 WiFi，`firmware/` 中也没有 `wifi_w2_fw_*.bin`/RF 配置。
+- 旧 W2 WiFi 位于 `w2-aml/`，为 fullmac 架构（`aml_drv/fullmac` + `aml_drv/aml_bus`），支持 SDIO/USB/PCIe，构建 `w2.ko` + `w2_comm.ko`，与 W1 vmac 不能简单复制复用。
+- 当前决策：**W2 WiFi 暂不移植**；后续移植范围、所需固件/RF 文件及 CoreELEC 集成步骤记录在 [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)。
+
 ---
 
 ## 第四部分：固件格式与加载

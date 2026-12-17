@@ -24,6 +24,7 @@
   - SDIO：W1 分支移植 PMU 上电与下电（`config_bt_pmu_reg`）；W1U 改为 SDIO 仅下载 ADD patch、HCI 走 UART；W2/W2L 按旧驱动补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 的读改写与回读校验，并处理 AON 低功耗标志；
   - USB：ring 指针统一为环内偏移；修正 W1U 12 字节头/ADD 偏移；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 8 个 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址；
   - PCIe：补齐复位/下载后配置、共享 FIFO 初始化与 RX ring 偏移处理；修复 `PMU_POWER_CFG` 被写 0 的问题。
+- **WiFi 栈现状**：`wifi/w1` 已从 `w1-aml` 复制并适配（生成 `aml_sdio.ko`、`vlsicomm.ko`）；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)。
 - **仍存在的缺口**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - `platform/aml_bt_w*.c` 的通用 MMIO 寄存器模型仍只适用于旧 SoC 集成式 BT；combo 芯片真实 PMU/AON 只能通过传输层访问；
   - SDIO/USB 的系统 suspend/resume 与 WiFi 驱动 `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 唤醒按键（`RG_AON_A17` bit5/6）与 input 上报尚未实现；
@@ -54,7 +55,7 @@ make clean
 ```
 
 - `Kbuild` 实际编译模块：`core/aml_bt_core.ko`、`core/aml_bt_hci.ko`、`core/aml_bt_data.ko`、`core/aml_bt_dt.ko`、`core/aml_bt_pm.ko`、`transport/usb/aml_bt_usb.ko`、`transport/sdio/aml_bt_sdio.ko`、`transport/uart/aml_bt_uart.ko`、`transport/pci/aml_bt_pcie.ko`、`platform/aml_bt_platform.ko`、`platform/aml_bt_w1.ko`、`platform/aml_bt_w2.ko`、`platform/aml_bt_w2l.ko`、`firmware/aml_bt_firmware.ko`。
-- CoreELEC 打包（`package.mk`）使用 `kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`btd`、`btiw`）安装到 `/lib/firmware/aml/`。
+- CoreELEC 打包（`package.mk`）的蓝牙部分使用 `kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；WiFi 部分目前只构建 `wifi/w1/vmac`（`aml_sdio.ko`、`vlsicomm.ko`）。蓝牙固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`btd`、`btiw`）与 W1 WiFi 配置安装到 `/lib/firmware/aml/`。W2 WiFi 尚未移植且暂不移植。
 
 ### 加载
 
@@ -100,8 +101,10 @@ aml_bt_modern/
 │   ├── w2_bt_fw_uart.bin, w2_bt_fw_usb.bin
 │   ├── w2l_bt_15p4_fw_uart.bin, w2l_bt_15p4_fw_usb.bin
 │   └── btd, btiw
+├── wifi/
+│   └── w1/（已从 w1-aml 移植；W2 WiFi 未移植且暂不移植）
 ├── tools/（phase3/phase4 检查脚本）
-└── docs/（核心文档 + LEGACY_* 旧驱动参考文档）
+└── docs/（核心文档 + LEGACY_* 旧驱动参考文档 + WIFI_PORTING_STATUS.md）
 ```
 
 ---
@@ -126,6 +129,7 @@ aml_bt_modern/
 | [docs/IMPLEMENTATION.md](./docs/IMPLEMENTATION.md) | 实现手册（构建、模块、流程、固件、DT） |
 | [docs/TESTING.md](./docs/TESTING.md) | 测试指南 |
 | [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) | 故障排查 |
+| [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md) | WiFi 移植现状（W1 已移植、W2 未移植/暂不移植） |
 | [docs/INDEX.md](./docs/INDEX.md) | 文档索引（含旧驱动参考文档清单） |
 | [docs/LEGACY_*.md](./docs/INDEX.md) | 旧驱动源码分析：上电时序、固件加载、USB/SDIO/UART 传输、HCI/PM、现代映射 |
 
@@ -152,6 +156,9 @@ hcitool scan
 ---
 
 ## 变更日志
+
+### 2026-12-17 WiFi 现状记录
+- 新增 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)，记录 W1 WiFi 移植现状与 W2 WiFi 未移植/暂不移植的决策。
 
 ### 2026-12-17 文档校正
 - 根据旧驱动源码修订 `docs/ARCHITECTURE.md`、`docs/API.md`、`docs/IMPLEMENTATION.md`、`docs/TROUBLESHOOTING.md`、`README.md`，新增 `docs/LEGACY_*.md` 参考文档
