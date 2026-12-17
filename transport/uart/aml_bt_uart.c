@@ -455,6 +455,10 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
     s8 rssi = 0, tx_power = 0;
     u8 lq = 0, afh_mode = 0xff, afh_ch = 0;
     unsigned int fcc = 0;
+    long ver_ms = -1;
+    int ver_err = 0, ver_status = -1;
+    u16 hci_ver = 0, lmp_manufacturer = 0;
+    u8 lmp_ver = 0;
     u32 cmd_tx0, byte_tx0, cmd_tx_delta = 0, byte_tx_delta = 0;
     int cmd_cnt;
 
@@ -498,6 +502,32 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
     byte_tx0 = READ_ONCE(hdev->stat.byte_tx);
 
     {
+        start = jiffies;
+        skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, NULL, 0,
+                                   200);
+        ver_ms = jiffies_to_msecs(jiffies - start);
+        cmd_tx_delta = READ_ONCE(hdev->stat.cmd_tx) - cmd_tx0;
+        byte_tx_delta = READ_ONCE(hdev->stat.byte_tx) - byte_tx0;
+        if (IS_ERR(skb)) {
+            ver_err = PTR_ERR(skb);
+        } else {
+            if (skb->len >= sizeof(struct hci_rp_read_local_version)) {
+                const struct hci_rp_read_local_version *rp =
+                    (void *)skb->data;
+
+                ver_status = rp->status;
+                hci_ver = le16_to_cpu(rp->hci_ver);
+                lmp_ver = rp->lmp_ver;
+                lmp_manufacturer = le16_to_cpu(rp->manufacturer);
+            }
+            kfree_skb(skb);
+        }
+    }
+
+    if (ver_err)
+        goto probe_log;
+
+    {
         struct hci_cp_read_rssi cp = {
             .handle = cpu_to_le16(handle),
         };
@@ -506,8 +536,6 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
         skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_RSSI, &cp,
                                    sizeof(cp), 200);
         rssi_ms = jiffies_to_msecs(jiffies - start);
-        cmd_tx_delta = READ_ONCE(hdev->stat.cmd_tx) - cmd_tx0;
-        byte_tx_delta = READ_ONCE(hdev->stat.byte_tx) - byte_tx0;
         if (IS_ERR(skb)) {
             rssi_err = PTR_ERR(skb);
         } else {
@@ -623,15 +651,19 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
         }
     }
 
+probe_log:
     aml_bt_warn(u->bt,
                 "HCI gap probe: gap=%ums outstanding=%llu handle=%u mode=%u state=%u "
                 "cmd_tx=%u byte_tx=%u cmd_cnt=%d "
+                "ver=%ldms(err=%d,status=%d,hci=%u,lmp=%u,manuf=0x%04x) "
                 "rssi=%ldms(err=%d,status=%d,val=%d) lq=%ldms(err=%d,status=%d,val=%u) "
                 "fcc=%ldms(err=%d,status=%d,val=%u) "
                 "txp=%ldms(err=%d,status=%d,val=%d) "
                 "afh=%ldms(err=%d,status=%d,mode=%u,ch=%u)\n",
                 jiffies_to_msecs(jiffies - ref_jiffies), outstanding,
                 handle, mode, state, cmd_tx_delta, byte_tx_delta, cmd_cnt,
+                ver_ms, ver_err, ver_status, hci_ver, lmp_ver,
+                lmp_manufacturer,
                 rssi_ms, rssi_err, rssi_status, rssi,
                 lq_ms, lq_err, lq_status, lq,
                 fcc_ms, fcc_err, fcc_status, fcc,
