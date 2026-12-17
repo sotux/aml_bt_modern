@@ -233,11 +233,15 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
    启动 BT CPU、写入 BD_ADDR (`0xFC1A`)，之后注册标准 H4 `hci_dev`
    (Bus: UART)。
 
+**已修复**：
+- 旧版本出现 `TCI/HCI opcode 0xfef2 timeout` 的根因是 Linux 5.15 `tty_set_ldisc()` 会把 `tty->receive_room` 清 0，tty core 随后把接收长度截断为 0，UART 应答永远到不了驱动。现代码在 ldisc `open` 中恢复 `receive_room = 65536` 并提供 `receive_buf2`，同时打开 tty 后 flush；
+- 已按平台选择固件名并解析真实裸头（W1/W2/W2L 8 字节，W1U 12 字节 + ADD，W2L 384K ROM）；
+- 已补齐 `0xFC22` wakeup/ManfData 参数；RF 参数使用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`；W1U 的 SDIO ADD patch 由 SDIO 驱动在启动 UART 前下载。
+
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
-- 当前 UART 代码固定使用 `aml/w1_bt_fw_uart.bin`（8 字节头、256K ROM），对 W1U（12 字节头+ADD）、W2/W2L（384K ROM）及 W2L 15.4 不适用，需按平台名/头格式扩展；
-- 尚未实现旧工具的 wakeup/APCF 参数（0xFC22）、RF 参数文件（`aml_bt_rf.txt`/`a2dp_mode_cfg.txt`）、efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（当前为随机 22:22 前缀地址）；
+- 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
 - 缺少 15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`；
-- 旧的 SDIO+UART 组合中，W1U 还需先触发 `/dev/stpbt` 下载 SDIO ADD patch（见 LEGACY_TRANSPORT_UART.md）。
+- 系统 suspend/resume 的 AON/PMU 与 WiFi `bus_suspend_cnt` 握手尚未接入。
 
 **验证方法**: dmesg 应依次出现
 

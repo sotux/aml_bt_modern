@@ -298,17 +298,23 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 - 传输层 SRAM 访问需要互斥（旧驱动 `auc_usb_mutex`、SDIO `wifi_bt_sdio_mutex`/`sdio_lock`）。
 - USB `poll_work`/`tx_work` 与 HCI close 需要同步取消（`cancel_delayed_work_sync`/`cancel_work_sync`），避免 UAF。
 
-## 10. 已知缺口与改正项（对旧驱动）
+## 10. 已修复项与剩余缺口（对旧驱动）
 
-1. 固件格式：`firmware/aml_bt_firmware.h` 的 magic/segment 结构和 `amlogic/aml_bt_*.bin` 路径与真实裸头固件不符，需改为兼容真实格式（W1U 12 字节头+ADD；W2L 384K ROM）。
-2. USB：修正 ring 指针偏移/绝对地址混用；补齐 `DRIVER_FW_STATUS` INIT_FLAG、8 TX 队列描述符初始化和 W2 CBW 细节（`BT_INTR_TRANS_FLAG`、`rxrd` 确认、内联数据）；W1U 固件头偏移修正。
-3. SDIO：补齐 W1U/W2 上电与下电、PMU/AON 休眠唤醒握手、GPIO 按键上报；核对 W2/W2L func7 下载校验与配置寄存器写入。
-4. UART：按平台选择固件/头解析；补齐 RF/APCF/ManfData/efuse MAC/`/dev/stpbt` 触发/15.4 coex；修正 `0xa70014` 写入时机（详见 legacy 文档）。
-5. PCIe：补齐下载/配置/复位完整序列与回读校验。
-6. PM/平台：停止使用虚构 MMIO 平台寄存器；实现 AON_A17/A24/A52、PMU A15/A16 操作与 WiFi 协同标志（`bus_suspend_cnt` 等）。
-7. `core/aml_bt_dt.c` 唤醒处理补充读取 A17 按键位与 input 设备上报（`KEY_POWER`/`KEY_NETFLIX`）。
-8. `aml_bt_uart.c` 与 `aml_bt_sdio.c` 的 `release`/错误路径需确保与 `hci_register_dev` 生命周期匹配（旧驱动先下载/配置、后注册 HCI）。
+已修复（2026-12-17 第二轮）：
+1. 固件格式：`firmware/aml_bt_firmware.*` 已改为真实裸头解析（W1/W2/W2L 8 字节，W1U 12 字节+ADD，W2L 384K ROM）；各传输不再使用虚构 magic/segment 格式。
+2. UART：修复 `tty_set_ldisc()` 清零 `tty->receive_room` 导致 TCI 应答被 tty core 丢弃（`0xfef2` 超时）的根因；按平台选择固件/头解析；补齐 `0xFC22` wakeup/ManfData 参数、W1U 8 字节头兼容判断与流控时序。
+3. SDIO：W1 已移植上电与下电序列；W1U 改为 SDIO 仅下载 ADD patch + UART HCI；W2/W2L 补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 读改写与回读校验；W2/W2L open/close 更新 AON_A24 位。
+4. USB：ring 指针统一为环内偏移；W1U 12 字节头/ADD 偏移修正；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址。
+5. PCIe：补齐下载后寄存器配置、FIFO/TX 队列初始化与 RX ring 偏移处理，修复 `REG_PMU_POWER_CFG` 被写 0。
+
+剩余缺口：
+1. USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 确认、CBW 内联数据细节；W2L 15.4 RX；URB 轮询之外的异步数据面。
+2. SDIO：系统 suspend/resume 与 WiFi 驱动 `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 唤醒按键（`RG_AON_A17` bit5/6）与 input 上报。
+3. UART：efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC；15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`。
+4. PM/平台：`platform/aml_bt_w*.c` 仍为旧 SoC MMIO 模型；`core/aml_bt_pm.c` 未直接操作真实 PMU/AON；WiFi 协同标志管理未实现。
+5. `core/aml_bt_dt.c` 唤醒处理仍需读取 A17 按键位并通过 input 设备上报 `KEY_POWER`/`KEY_NETFLIX`。
+6. PCIe BAR 映射与旧 WiFi 公共驱动的协同仍需实机验证。
 
 ---
 
-**最后更新**: 2026-12-17（按旧驱动源码核对修订）
+**最后更新**: 2026-12-17（按旧驱动源码核对并完成第二轮传输层修复）

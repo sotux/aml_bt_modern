@@ -22,6 +22,15 @@
 #define AML_BT_REG_DEV_RESET     0xf03058
 #define AML_BT_REG_RAM_PD        0xf03050
 #define AML_BT_REG_PMU_POWER_CFG 0xf03040
+#define AML_BT_REG_DF_A194       0xf06308
+#define AML_BT_REG_FW_MODE       0xf000e0
+#define AML_BT_REG_AON_A53       0xf000d4
+#define AML_BT_REG_AON_A59       0xf000ec
+#define AML_BT_REG_FW_STATUS     0x5101fc
+#define AML_BT_PCIE_EVENT_BASE   0x514000
+#define AML_BT_PCIE_DATA_BASE    0x500000
+#define AML_BT_PCIE_CMD_BASE     0x518000
+#define AML_BT_PCIE_MEM_BASE     0x510000
 
 struct aml_bt_pcie_data {
 	struct pci_dev *pdev;
@@ -36,6 +45,7 @@ struct aml_bt_pcie_data {
 	u32 rx_data_r;
 	u32 cmd_fifo_r;
 	u32 cmd_fifo_w;
+	u8 *meta;
 };
 
 static u8 *aml_bt_pcie_map(struct aml_bt_pcie_data *data, u32 address)
@@ -157,7 +167,59 @@ static int aml_bt_pcie_load_firmware(struct aml_bt_dev *dev)
 		}
 	}
 	aml_bt_pcie_write_word(data, AML_BT_REG_RAM_PD, 0);
-	aml_bt_pcie_write_word(data, AML_BT_REG_PMU_POWER_CFG, 0);
+
+	{
+		u32 reg;
+		__le32 tx_info[8 * 4];
+
+		aml_bt_pcie_write_word(data, AML_BT_REG_DF_A194,
+			(aml_bt_pcie_read_word(data, AML_BT_REG_DF_A194) & ~0x3U) |
+			(dev->config.isolation & 0x3));
+		aml_bt_pcie_write_word(data, AML_BT_REG_FW_MODE,
+			(aml_bt_pcie_read_word(data, AML_BT_REG_FW_MODE) & ~0x3U) |
+			(dev->config.firmware_mode & 0x3));
+		reg = aml_bt_pcie_read_word(data, AML_BT_REG_PMU_POWER_CFG);
+		reg &= 0xedffffff;
+		reg |= (dev->config.antenna << 28) |
+		       (dev->config.bt_sink << 25);
+		aml_bt_pcie_write_word(data, AML_BT_REG_PMU_POWER_CFG, reg);
+		reg = aml_bt_pcie_read_word(data, AML_BT_REG_AON_A53);
+		reg &= 0xffcf0000;
+		reg |= (dev->config.pin_mux << 20) |
+		       (dev->config.factory << 21);
+		reg |= ((dev->config.edr_digit_gain & 0xff) << 8) |
+		       (dev->config.br_digit_gain & 0xff);
+		aml_bt_pcie_write_word(data, AML_BT_REG_AON_A53, reg);
+		reg = aml_bt_pcie_read_word(data, AML_BT_REG_AON_A59);
+		reg &= ~0x3U;
+		reg |= dev->config.fwlog & 0x3;
+		aml_bt_pcie_write_word(data, AML_BT_REG_AON_A59, reg);
+
+		/* initialize shared FIFO pointers and TX queue state */
+		aml_bt_pcie_write_word(data, AML_BT_REG_FW_STATUS,
+			aml_bt_pcie_read_word(data, AML_BT_REG_FW_STATUS) | BIT(1));
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x00, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x04, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x0c, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x10, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x20, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x24, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_MEM_BASE + 0x00, 0);
+		aml_bt_pcie_write_word(data, AML_BT_PCIE_MEM_BASE + 0x04, 0);
+		memset(tx_info, 0, sizeof(tx_info));
+		for (off = 0; off < 8; off++) {
+			tx_info[off * 4] = cpu_to_le32(0xffffffffU);
+		}
+		{
+			u8 *tp = aml_bt_pcie_map(data,
+				AML_BT_PCIE_MEM_BASE + 0x18);
+			if (tp)
+				memcpy_toio(tp, tx_info, sizeof(tx_info));
+		}
+		aml_bt_pcie_write_word(data, AML_BT_REG_FW_STATUS,
+			aml_bt_pcie_read_word(data, AML_BT_REG_FW_STATUS) & ~BIT(1));
+	}
+
 	aml_bt_pcie_write_word(data, AML_BT_REG_DEV_RESET, 0);
 	msleep(50);
 	data->firmware_started = true;
@@ -173,82 +235,103 @@ static void aml_bt_pcie_poll_work(struct work_struct *work)
 	struct aml_bt_pcie_data *data =
 		container_of(work, struct aml_bt_pcie_data, poll_work.work);
 	struct aml_bt_dev *dev = pci_get_drvdata(data->pdev);
-	u8 meta[2364];
+	u8 *meta = data->meta;
 	u8 *p;
 	u32 type_w, type_r, event_w, event_r, data_w, data_r;
-	u32 type_diff, count, i;
+	u32 type_diff, event_diff, data_diff, count, i;
 	u32 type_consumed = 0;
 
-	if (!dev || !data->firmware_started)
+	if (!dev || !data->firmware_started || !meta)
 		goto resched;
 
-	p = aml_bt_pcie_map(data, 0x514000);
+	p = aml_bt_pcie_map(data, AML_BT_PCIE_EVENT_BASE);
 	if (!p)
 		goto resched;
-	memcpy_fromio(meta, p, sizeof(meta));
+	memcpy_fromio(meta, p, 2364);
 
 	type_r = data->rx_type_r;
-	type_w = get_unaligned_le32(meta + 32);
+	type_w = get_unaligned_le32(meta + 32) % 0x100;
 	event_r = data->rx_event_r;
-	event_w = get_unaligned_le32(meta + 36);
+	event_w = get_unaligned_le32(meta + 36) % 0x800;
 	data_r = data->rx_data_r;
-	data_w = get_unaligned_le32(meta + 16);
+	data_w = get_unaligned_le32(meta + 16) % 0x1020;
 
 	type_diff = (type_w >= type_r) ? type_w - type_r :
-		    0x100 - (type_r - 0x51403c) +
-		    (type_w - 0x51403c);
+		    0x100 - type_r + type_w;
 	count = type_diff & ~3U;
 
 	for (i = 0; i < count; i += 4) {
-		u32 type_off = (type_r - 0x51403c) % 0x100;
+		u32 type_off = type_r % 0x100;
 		u8 type = meta[0x3c + type_off];
-		u32 evt_off = (event_r - 0x51413c) % 0x800;
 		u32 consumed = 4;
 
-		if (type == HCI_EVENT_PKT && event_w != event_r) {
-			u8 code = meta[0x13c + evt_off];
-			u8 plen = meta[0x13c + evt_off + 1];
+		event_diff = (event_w >= event_r) ? event_w - event_r :
+			     0x800 - event_r + event_w;
+		data_diff = (data_w >= data_r) ? data_w - data_r :
+			    0x1020 - data_r + data_w;
+
+		if (type == HCI_EVENT_PKT && event_diff >= 3) {
+			u32 evt_off = event_r % 0x800;
+			u8 code = meta[0x13c + ((evt_off + 1) % 0x800)];
+			u8 plen = meta[0x13c + ((evt_off + 2) % 0x800)];
 			u32 len = (3 + plen + 3) & ~3U;
-			struct sk_buff *skb =
-				bt_skb_alloc(2 + plen, GFP_ATOMIC);
+			struct sk_buff *skb;
+
+			if (len > event_diff || 2 + plen > 2048)
+				break;
+			skb = bt_skb_alloc(2 + plen, GFP_ATOMIC);
 			if (skb) {
 				u8 *q = skb_put(skb, 2 + plen);
-				memcpy(q, meta + 0x13c + evt_off, 2 + plen);
+				u32 j;
+
+				q[0] = code;
+				q[1] = plen;
+				for (j = 0; j < plen; j++)
+					q[2 + j] =
+					  meta[0x13c +
+					       ((evt_off + 3 + j) % 0x800)];
 				hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
 				hci_recv_frame(dev->hdev, skb);
 			}
-			event_r = 0x51413c + ((event_r - 0x51413c + len) % 0x800);
-			consumed = 4;
-			type_consumed += consumed;
-		} else if (type == HCI_ACLDATA_PKT && data_w != data_r) {
-			u8 *dp = aml_bt_pcie_map(data, 0x500000);
-			u32 d_off = (data_r - 0x500000) % 0x1020;
-			u16 dlen;
+			event_r = (event_r + len) % 0x800;
+		} else if (type == HCI_ACLDATA_PKT && data_diff >= 8) {
+			u8 *dp = aml_bt_pcie_map(data, AML_BT_PCIE_DATA_BASE);
+			u32 d_off = data_r % 0x1020;
+			u16 handle, dlen;
+			u32 record_len, d_consumed, j;
 			struct sk_buff *skb;
+
 			if (!dp)
 				break;
-			dlen = get_unaligned_le16(dp + d_off + 6);
+			handle = dp[d_off + 4] | (dp[d_off + 5] << 8);
+			dlen = dp[d_off + 6] | (dp[d_off + 7] << 8);
+			record_len = 8 + dlen;
+			d_consumed = (record_len + 3) & ~3U;
+			if (record_len > data_diff)
+				break;
 			skb = bt_skb_alloc(4 + dlen, GFP_ATOMIC);
 			if (skb) {
 				u8 *q = skb_put(skb, 4 + dlen);
-				memcpy(q, dp + d_off + 4, 4 + dlen);
+				put_unaligned_le16(handle, q);
+				put_unaligned_le16(dlen, q + 2);
+				for (j = 0; j < dlen; j++)
+					q[4 + j] = dp[(d_off + 8 + j) % 0x1020];
 				hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
 				hci_recv_frame(dev->hdev, skb);
 			}
-			data_r = 0x500000 +
-				 ((data_r - 0x500000 +
-				   ((8 + dlen + 3) & ~3U)) % 0x1020);
-			type_consumed += 4;
-		} else {
-			type_consumed += 4;
+			data_r = (data_r + d_consumed) % 0x1020;
 		}
-		type_r = 0x51403c +
-			 ((type_r - 0x51403c + 4) % 0x100);
+		type_r = (type_r + 4) % 0x100;
+		type_consumed += consumed;
 	}
 
 	data->rx_type_r = type_r;
 	data->rx_event_r = event_r;
 	data->rx_data_r = data_r;
+
+	aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x00, type_r);
+	aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x04, event_r);
+	aml_bt_pcie_write_word(data, AML_BT_PCIE_EVENT_BASE + 0x0c, data_r);
 
 resched:
 	if (data->firmware_started)
@@ -266,11 +349,13 @@ static int aml_bt_pcie_open(struct aml_bt_dev *dev)
 	ret = aml_bt_pcie_load_firmware(dev);
 	if (ret)
 		return ret;
-	data->rx_type_r = 0x51403c;
-	data->rx_event_r = 0x51413c;
-	data->rx_data_r = 0x500000;
-	/* PCIe receive-ring framing is not enabled until the legacy
-	 * endpoint ring addresses and record layouts are fully validated. */
+	data->rx_type_r = 0;
+	data->rx_event_r = 0;
+	data->rx_data_r = 0;
+	data->cmd_fifo_r = 0;
+	data->cmd_fifo_w = 0;
+	queue_delayed_work(system_wq, &data->poll_work,
+			   msecs_to_jiffies(20));
 	return 0;
 }
 
@@ -377,6 +462,11 @@ static int aml_bt_pcie_probe(struct pci_dev *pdev,
 		goto disable;
 	data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
 	if (!data) {
+		ret = -ENOMEM;
+		goto regions;
+	}
+	data->meta = devm_kmalloc(&pdev->dev, 2364, GFP_KERNEL);
+	if (!data->meta) {
 		ret = -ENOMEM;
 		goto regions;
 	}

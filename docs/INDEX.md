@@ -147,6 +147,7 @@ API.md (查看接口)
 - ✅ 分析旧驱动 `aml_bt/`、`w1-aml/`、`w2-aml/`，新增 8 个 `LEGACY_*` 参考文档
 - ✅ 按旧驱动源码修正 `ARCHITECTURE.md`、`IMPLEMENTATION.md`、`API.md`、`TROUBLESHOOTING.md`、`TESTING.md`、`README.md`
 - ✅ 修正：传输层协议（USB CBW/SDIO func/UART TCI/PCIe）、共享 SRAM 与 ring 偏移指针、PMU/AON 寄存器、固件裸头格式、模块文件清单、PM 与恢复流程
+- ✅ 第二轮驱动修复：UART `receive_room` 导致 TCI 超时、W1U SDIO ADD+UART、SDIO/USB/PCIe 固件与寄存器配置、USB ring 偏移与初始化、真实固件格式校验；同步更新 README/ARCHITECTURE/IMPLEMENTATION/TROUBLESHOOTING 与映射文档状态
 
 ### 2026-12-11
 - ✅ 创建标准文档 (API, ARCHITECTURE, TESTING, TROUBLESHOOTING)

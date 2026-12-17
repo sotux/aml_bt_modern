@@ -117,7 +117,7 @@ struct aml_bt_dev {
 };
 ```
 
-`struct aml_bt_config` 字段：`chip_type`, `power_on`, `recovery`, `bt_sink`, `antenna`, `firmware_mode`, `pin_mux`, `br_digit_gain`, `edr_digit_gain`, `fwlog`, `factory`, `system`, `can_switch_sbt`, `isolation`, `manf_cnt`, `mac[6]`, `rc_list[8][6]`, `rc_count`, `coex_state`, `apcf_manf_data[256]`, `w1u_manf_data[16][16]`。
+`struct aml_bt_config` 字段：`chip_type`, `power_on`, `recovery`, `bt_sink`, `antenna`, `firmware_mode`, `pin_mux`, `br_digit_gain`, `edr_digit_gain`, `fwlog`, `factory`, `system`, `can_switch_sbt`, `isolation`, `manf_cnt`（旧配置 `Manfcnt` 掩码）, `w1u_manf_rows`, `apcf_manf_len`, `mac[6]`, `rc_list[8][6]`, `rc_count`, `coex_state`, `apcf_manf_data[256]`, `w1u_manf_data[16][16]`。
 
 默认 HCI 缓冲区限制：
 ```c
@@ -268,8 +268,8 @@ int aml_bt_verify_firmware(struct aml_bt_dev *dev, const u8 *fw_data, size_t siz
 int aml_bt_load_firmware_image(struct aml_bt_dev *dev, const char *name);
 ```
 
-- 现有实现定义 `struct aml_bt_firmware_header { u32 magic(0x414D4C01); u32 version; u32 total_size; u32 segment_count; u8 checksum_type; u8 reserved[3]; u8 checksum[32]; }` 及 `struct aml_bt_fw_segment`，路径 `amlogic/aml_bt_{w1,w2,w2l}.bin`，支持 CRC32/SHA256 校验。
-- **格式警示**：真实 Amlogic 固件为裸头（W1/W2/W2L 8 字节；W1U 12 字节 + ADD），不是上述 magic/segment 格式；`aml_bt_get_firmware_name()` 返回的路径也与实际 `/lib/firmware/aml/*.bin` 不符。重构时需修改本模块或让传输层继续按真实格式解析（详见 [LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md)）。
+- 当前实现按真实 Amlogic 裸头校验：W1/W2/W2L 为 8 字节头 `[iccm_total, dccm_size]`；W1U 为 12 字节头 `[iccm_total, add_size, dccm_size]`（`dccm_size == 0x0cc0006f` 时按 8 字节头兼容处理）；`iccm_total` 含 ROM（W1/W1U/W2 `0x40000`，W2L `0x60000`）。
+- `aml_bt_get_firmware_name()` 返回 `aml/w1_bt_fw_uart.bin`、`aml/w2_bt_fw_uart.bin`、`aml/w2l_bt_15p4_fw_uart.bin`；USB/PCIe 固件名由各传输 probe 设置。详细布局见 [LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md)。
 
 ---
 
@@ -282,7 +282,7 @@ bool aml_bt_uart_ready(void);
 ```
 
 - W1 SDIO 路径在 I/O 的 `aml_bt_sdio_probe_w1` → 延迟工作项 `aml_bt_sdio_w1_start_work` 中完成 PMU 上电后调用 `aml_bt_uart_start()`。
-- 当前实现默认设备 `ttyS1`、固件 `aml/w1_bt_fw_uart.bin`、H4 协议、TCI 0xfef0-0xfef3；多平台固件名/头格式/参数下发缺口见 IMPLEMENTATION 第 3.3 节。
+- 当前实现默认设备 `ttyS1`、H4 协议、TCI 0xfef0-0xfef3；按平台选择 `aml/w{1,1u,2,2l...}_bt_fw_uart.bin` 并解析真实裸头，支持 0xFC22 wakeup/ManfData 参数。W1U SDIO 由 SDIO 驱动先下载 ADD patch 后再调用 UART。
 
 ---
 

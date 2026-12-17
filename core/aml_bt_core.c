@@ -279,24 +279,28 @@ static void aml_bt_parse_config_line(struct aml_bt_dev *dev, char *line)
     else if (!strcmp(line, "Manfcnt"))
         dev->config.manf_cnt = simple_strtoul(value, NULL, 0);
     else if (!strcmp(line, "APCF_config_manf_data"))
-        dev->config.manf_cnt = aml_bt_parse_manf(value,
-                                                 dev->config.apcf_manf_data,
-                                                 sizeof(dev->config.apcf_manf_data));
+        dev->config.apcf_manf_len =
+            aml_bt_parse_manf(value, dev->config.apcf_manf_data,
+                              sizeof(dev->config.apcf_manf_data));
     else if (!strcmp(line, "ManfData"))
-        dev->config.manf_cnt = aml_bt_parse_manf(value,
-                                                 dev->config.apcf_manf_data,
-                                                 sizeof(dev->config.apcf_manf_data));
+        dev->config.apcf_manf_len =
+            aml_bt_parse_manf(value, dev->config.apcf_manf_data,
+                              sizeof(dev->config.apcf_manf_data));
     else if (!strcmp(line, "W1UManfData")) {
         u32 row = 0;
         char *text = value;
+
+        memset(dev->config.w1u_manf_data, 0,
+               sizeof(dev->config.w1u_manf_data));
         while (*text && row < 16) {
             u32 col = 0;
+
             while (*text == ' ' || *text == '\t')
                 text++;
             if (!*text)
                 break;
             while (*text && *text != ' ' && *text != '\t' &&
-                   row < 16 && col < 16) {
+                   col < 16) {
                 if (isxdigit(text[0]) && isxdigit(text[1])) {
                     int v = aml_bt_hex_byte(text);
                     if (v >= 0)
@@ -308,6 +312,7 @@ static void aml_bt_parse_config_line(struct aml_bt_dev *dev, char *line)
             }
             row++;
         }
+        dev->config.w1u_manf_rows = row;
     }
 }
 
@@ -707,12 +712,11 @@ int aml_bt_dev_reset(struct aml_bt_dev *dev)
         msleep(50);
     }
 
-    /* Reload firmware */
-    if (dev->fw_name[0]) {
-        ret = aml_bt_load_firmware(dev);
-        if (ret)
-            aml_bt_warn(dev, "Failed to reload firmware: %d\n", ret);
-    }
+    /*
+     * Firmware download/start is performed by the transport open callback.
+     * Do not reload the image into guest memory here: transports consume
+     * the firmware directly and some (UART) already started the controller.
+     */
 
     clear_bit(AML_BT_FLAG_RESET, &dev->flags);
 

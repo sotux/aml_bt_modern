@@ -141,3 +141,17 @@
 4. **HCI 数据面**：完成 event/ACL/SCO/15.4 skb 组装、TX 队列与流控、驱动状态恢复/重下、SCO 支持。
 5. **PM 与共存**：补 suspend/resume/shutdown 的 AON 位与 WiFi 握手、GPIO 唤醒/按键上报、RC 列表/wakeup source、sysfs 接口。
 6. **配置兼容**：确保 `aml_bt.conf` 所有键与掩码与旧驱动一致（尤其 `REG_PMU_POWER_CFG` 的 `0xedffffff` 掩码、`RG_AON_A53` 各平台掩码、`RG_AON_A59`、`REG_DF_A194`）。
+
+---
+
+## 4. 第二轮修复状态（2026-12-17）
+
+已落地：
+- 固件裸头解析统一到 `firmware/aml_bt_firmware.*` 及 USB/SDIO/UART/PCIe，移除虚构 magic/segment 依赖。
+- UART 修复 `tty->receive_room == 0`（由 `tty_set_ldisc()` 造成）导致 TCI 0xfef2 及后续命令超时的根因；按平台选固件、解析 W1U 12 字节头/ADD 与 0x0cc0006f 兼容、补齐 0xFC22 wakeup/ManfData 与流控时序。
+- SDIO：W1 上电/下电；W1U SDIO 仅下载 ADD patch 后走 UART HCI；W2/W2L 的 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 配置和 AON 低功耗标志。
+- USB：ring 偏移语义、W1U 12 字节头/ADD、复位保持/下载后配置/回读校验、INIT_FLAG 与 TX 队列初始化、W2L 15.4 TX 基址。
+- PCIe：下载后配置、FIFO/TX 初始化、RX ring 偏移解析与读指针回写。
+- 配置解析：修正 `APCF_config_manf_data` 误覆盖 `Manfcnt` 的问题，补充 `W1UManfData` 行数记录。
+
+仍未完成：系统 suspend/resume 与 WiFi `bus_suspend_cnt` 握手、GPIO 按键上报、UART efuse/持久化 MAC 与 15.4/coex 字符设备、USB W2 私有 CBW 细节与 W2L 15.4 RX、平台层虚构 MMIO 清理、PCIe BAR 映射实机验证。

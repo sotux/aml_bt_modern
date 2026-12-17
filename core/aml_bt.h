@@ -53,6 +53,8 @@ struct aml_bt_config {
     u32 can_switch_sbt;
     u32 isolation;
     u32 manf_cnt;
+    u32 w1u_manf_rows;
+    u32 apcf_manf_len;
     u8 mac[6];
     u8 rc_list[8][6];
     u32 rc_count;

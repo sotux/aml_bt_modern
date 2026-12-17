@@ -29,6 +29,8 @@ const struct of_device_id aml_bt_of_match_table[] = {
 	{ .compatible = "aml,w1u-bt", .data = (void *)(long)AML_BT_W1U },
 	{ .compatible = "aml,w2-bt", .data = (void *)(long)AML_BT_W2 },
 	{ .compatible = "aml,w2l-bt", .data = (void *)(long)AML_BT_W2L },
+	{ .compatible = "amlogic,aml-bt", .data = (void *)(long)AML_BT_W1 },
+	{ .compatible = "amlogic, aml-bt", .data = (void *)(long)AML_BT_W1 },
 	{},
 };
 EXPORT_SYMBOL(aml_bt_of_match_table);
@@ -70,6 +72,9 @@ int aml_bt_get_platform_type(struct device_node *node)
 		return AML_BT_W2;
 	if (of_device_is_compatible(node, "aml,w2l-bt"))
 		return AML_BT_W2L;
+	if (of_device_is_compatible(node, AML_BT_DT_COMPAT_LEGACY_NOSPACE) ||
+	    of_device_is_compatible(node, AML_BT_DT_COMPAT_LEGACY_SPACE))
+		return AML_BT_W1;
 
 	pr_err("No matching platform type found\n");
 	return -ENODEV;

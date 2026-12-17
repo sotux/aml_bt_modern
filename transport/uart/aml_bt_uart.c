@@ -35,7 +35,6 @@
 
 #define AML_BT_UART_TTY_NAME        "ttyS1"
 #define AML_BT_UART_LDISC           28      /* unused ldisc slot */
-#define AML_BT_UART_FW_NAME         "aml/w1_bt_fw_uart.bin"
 
 /* Vendor TCI (Tiny Command Interface) opcodes used by the boot ROM */
 #define TCI_READ_REG                0xfef0
@@ -44,11 +43,14 @@
 #define TCI_DOWNLOAD_BT_FW          0xfef3
 
 #define HCI_VSC_WRITE_BD_ADDR       0xfc1a
+#define HCI_VSC_WAKE_WRITE_DATA     0xfc22
+#define W1U_ROM_START_CODE          0x0cc0006f
 
 /* Address maps as seen by the TCI firmware download command */
 #define ICCM_RAM_BASE               0x000000
 #define DCCM_RAM_BASE               0xd00000
-#define ICCM_ROM_BASE               (256 * 1024)
+#define W1_ICCM_ROM_SIZE            (256 * 1024)
+#define W2L_ICCM_ROM_SIZE           (384 * 1024)
 #define RW_OPERATION_SIZE           248
 
 #define AML_BT_UART_SYNC_TIMEOUT_MS 2000
@@ -226,6 +228,13 @@ static int aml_bt_uart_ldisc_open(struct tty_struct *tty)
         return -ENODEV;
 
     tty->disc_data = aml_bt_uart_global;
+    /*
+     * tty_set_termios_ldisc() resets receive_room to 0 before calling
+     * ldisc open.  Without restoring it the tty core clamps every
+     * receive_buf() call to 0 bytes and no boot-ROM reply is ever seen.
+     */
+    tty->receive_room = 65536;
+    tty_driver_flush_buffer(tty);
     return 0;
 }
 
@@ -250,12 +259,22 @@ static void aml_bt_uart_ldisc_write_wakeup(struct tty_struct *tty)
 {
 }
 
+static int aml_bt_uart_ldisc_recv_buf2(struct tty_struct *tty,
+                                       const unsigned char *cp,
+                                       const char *fp, int count)
+{
+    aml_bt_uart_ldisc_recv_buf(tty, cp, fp, count);
+    return count;
+}
+
 static struct tty_ldisc_ops aml_bt_uart_ldisc_ops = {
+    .owner = THIS_MODULE,
     .name = "aml_bt_uart",
     .num = AML_BT_UART_LDISC,
     .open = aml_bt_uart_ldisc_open,
     .close = aml_bt_uart_ldisc_close,
     .receive_buf = aml_bt_uart_ldisc_recv_buf,
+    .receive_buf2 = aml_bt_uart_ldisc_recv_buf2,
     .write_wakeup = aml_bt_uart_ldisc_write_wakeup,
 };
 
@@ -469,47 +488,89 @@ static int aml_bt_uart_download_block(struct aml_bt_uart *u, u32 addr,
     return 0;
 }
 
+static const char *aml_bt_uart_fw_name(enum aml_bt_platform platform)
+{
+    switch (platform) {
+    case AML_BT_W1U:
+        return "aml/w1u_bt_fw_uart.bin";
+    case AML_BT_W2:
+        return "aml/w2_bt_fw_uart.bin";
+    case AML_BT_W2L:
+        return "aml/w2l_bt_15p4_fw_uart.bin";
+    case AML_BT_W1:
+    default:
+        return "aml/w1_bt_fw_uart.bin";
+    }
+}
+
+static u32 aml_bt_uart_rom_size(enum aml_bt_platform platform)
+{
+    return platform == AML_BT_W2L ? W2L_ICCM_ROM_SIZE : W1_ICCM_ROM_SIZE;
+}
+
 static int aml_bt_uart_download_fw(struct aml_bt_uart *u)
 {
     const struct firmware *fw;
+    const char *name = aml_bt_uart_fw_name(u->bt->platform);
     const u8 *iccm, *dccm;
-    u32 iccm_total, dccm_size, iccm_len, need;
+    u32 rom_size = aml_bt_uart_rom_size(u->bt->platform);
+    u32 hdr_size = (u->bt->platform == AML_BT_W1U) ? 12 : 8;
+    u32 iccm_total, dccm_size, add_size = 0, iccm_len, need;
     int ret;
 
-    ret = request_firmware(&fw, AML_BT_UART_FW_NAME, u->dev);
+    ret = request_firmware(&fw, name, u->dev);
     if (ret) {
-        aml_bt_err(u->bt, "request_firmware(%s) failed: %d\n",
-                   AML_BT_UART_FW_NAME, ret);
+        aml_bt_err(u->bt, "request_firmware(%s) failed: %d\n", name, ret);
         return ret;
     }
 
     if (fw->size < 8) {
-        aml_bt_err(u->bt, "firmware %s too small: %zu\n",
-                   AML_BT_UART_FW_NAME, fw->size);
+        aml_bt_err(u->bt, "firmware %s too small: %zu\n", name, fw->size);
         ret = -EINVAL;
         goto out;
     }
 
     iccm_total = get_unaligned_le32(fw->data);
-    dccm_size = get_unaligned_le32(fw->data + 4);
-    iccm_len = iccm_total > ICCM_ROM_BASE ? iccm_total - ICCM_ROM_BASE : 0;
-    need = 8 + iccm_total + dccm_size;
+    if (u->bt->platform == AML_BT_W1U) {
+        if (fw->size < 12) {
+            aml_bt_err(u->bt, "firmware %s too small: %zu\n",
+                       name, fw->size);
+            ret = -EINVAL;
+            goto out;
+        }
+        add_size = get_unaligned_le32(fw->data + 4);
+        dccm_size = get_unaligned_le32(fw->data + 8);
+        /*
+         * Compatibility with firmware files whose third word is the ROM
+         * start instruction instead of a DCCM size: treat the file as an
+         * 8-byte header with the second word as DCCM size.
+         */
+        if (dccm_size == W1U_ROM_START_CODE) {
+            dccm_size = add_size;
+            add_size = 0;
+            hdr_size = 8;
+        }
+    } else {
+        dccm_size = get_unaligned_le32(fw->data + 4);
+    }
 
+    iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
+    need = hdr_size + iccm_total + add_size + dccm_size;
     if (fw->size < need) {
         aml_bt_err(u->bt, "firmware %s truncated: %zu < %u\n",
-                   AML_BT_UART_FW_NAME, fw->size, need);
+                   name, fw->size, need);
         ret = -EINVAL;
         goto out;
     }
 
     aml_bt_info(u->bt,
-                "UART firmware %s: iccm=%#x dccm=%#x size=%zu\n",
-                AML_BT_UART_FW_NAME, iccm_len, dccm_size, fw->size);
+                "UART firmware %s: iccm=%#x add=%#x dccm=%#x size=%zu\n",
+                name, iccm_len, add_size, dccm_size, fw->size);
 
-    iccm = fw->data + 8 + ICCM_ROM_BASE;
-    dccm = fw->data + 8 + iccm_total;
+    iccm = fw->data + hdr_size + rom_size;
+    dccm = fw->data + hdr_size + iccm_total + add_size;
 
-    ret = aml_bt_uart_download_block(u, ICCM_RAM_BASE + ICCM_ROM_BASE,
+    ret = aml_bt_uart_download_block(u, ICCM_RAM_BASE + rom_size,
                                      iccm, iccm_len);
     if (ret) {
         aml_bt_err(u->bt, "ICCM download failed: %d\n", ret);
@@ -537,8 +598,9 @@ static int aml_bt_uart_update_baudrate(struct aml_bt_uart *u)
     if (ret)
         return ret;
 
-    /* Change the host side baud rate with flow control disabled */
+    /* Match vendor flow: disable flow, switch to 4M, re-enable flow */
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_INIT, false);
+    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, false);
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, true);
 
     ret = aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x01);
@@ -592,14 +654,64 @@ static int aml_bt_uart_disable_event(struct aml_bt_uart *u)
     return aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x00);
 }
 
+static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
+{
+    u8 params[255];
+    u32 mask;
+    u32 total = 0;
+    u8 cnt = 0;
+    int row;
+
+    if (u->bt->platform == AML_BT_W1U && u->bt->config.manf_cnt &&
+        u->bt->config.w1u_manf_rows) {
+        mask = u->bt->config.manf_cnt;
+        for (row = 0; row < 16; row++) {
+            const u8 *row_data = u->bt->config.w1u_manf_data[row];
+            u32 group_len;
+
+            if (!(mask & BIT(row)))
+                continue;
+            group_len = (u32)row_data[0] + 1;
+            if (!row_data[0] || group_len > 16 ||
+                total + group_len + 1 > sizeof(params))
+                continue;
+            memcpy(params + 1 + total, row_data, group_len);
+            total += group_len;
+            cnt++;
+        }
+    }
+
+    if (cnt) {
+        params[0] = cnt;
+        return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
+                                     params, 1 + total);
+    }
+
+    params[0] = 0x19;
+    params[1] = 0xff;
+    params[2] = 0x01;
+    params[3] = 0x0a;
+    params[4] = 0x0b;
+    return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
+                                 params, 5);
+}
+
 static int aml_bt_uart_set_bdaddr(struct aml_bt_uart *u)
 {
     u8 addr[6];
     u8 params[6];
 
-    get_random_bytes(addr, sizeof(addr));
-    addr[0] = 0x22;
-    addr[1] = 0x22;
+    if (u->bt->config.mac[0] || u->bt->config.mac[1] ||
+        u->bt->config.mac[2] || u->bt->config.mac[3] ||
+        u->bt->config.mac[4] || u->bt->config.mac[5]) {
+        memcpy(addr, u->bt->config.mac, sizeof(addr));
+    } else {
+        get_random_bytes(addr, sizeof(addr));
+        addr[0] = 0x22;
+        addr[1] = 0x22;
+        addr[0] &= 0xfe;
+        addr[0] |= 0x02;
+    }
 
     params[0] = addr[5];
     params[1] = addr[4];
@@ -647,6 +759,12 @@ static int aml_bt_uart_fw_init(struct aml_bt_uart *u)
     ret = aml_bt_uart_set_bdaddr(u);
     if (ret) {
         aml_bt_err(u->bt, "set_bdaddr failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = aml_bt_uart_set_wakeup_params(u);
+    if (ret) {
+        aml_bt_err(u->bt, "set_wakeup_params failed: %d\n", ret);
         return ret;
     }
 
@@ -703,6 +821,9 @@ static int aml_bt_uart_open_tty(struct aml_bt_uart *u)
         u->tty = NULL;
         return ret;
     }
+
+    tty_driver_flush_buffer(tty);
+    tty_ldisc_flush(tty);
 
     aml_bt_info(u->bt, "UART %s opened for HCI\n", AML_BT_UART_TTY_NAME);
     return 0;
@@ -854,7 +975,10 @@ static void __exit aml_bt_uart_exit(void)
 module_init(aml_bt_uart_init);
 module_exit(aml_bt_uart_exit);
 
-MODULE_FIRMWARE(AML_BT_UART_FW_NAME);
+MODULE_FIRMWARE("aml/w1_bt_fw_uart.bin");
+MODULE_FIRMWARE("aml/w1u_bt_fw_uart.bin");
+MODULE_FIRMWARE("aml/w2_bt_fw_uart.bin");
+MODULE_FIRMWARE("aml/w2l_bt_15p4_fw_uart.bin");
 MODULE_DESCRIPTION("Amlogic Bluetooth UART HCI Transport");
 MODULE_AUTHOR("AML Bluetooth Team");
 MODULE_LICENSE("GPL v2");

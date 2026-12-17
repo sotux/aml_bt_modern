@@ -76,6 +76,10 @@
 #define AML_BT_REG_DEV_RESET        0xf03058
 #define AML_BT_REG_RAM_PD           0xf03050
 #define AML_BT_REG_PMU_POWER_CFG    0xf03040
+#define AML_BT_REG_DF_A194          0xf06308
+#define AML_BT_REG_FW_MODE          0xf000e0
+#define AML_BT_REG_AON_A53          0xf000d4
+#define AML_BT_REG_AON_A59          0xf000ec
 
 #define AML_BT_W1_ICCM_ROM_SIZE     (256 * 1024)
 #define AML_BT_W1_DCCM_SIZE         (64 * 1024)
@@ -101,6 +105,7 @@ struct aml_bt_sdio_data {
     bool ring_debug_logged;
     bool hci_via_uart;
     u32 bt_base_reg;
+    u32 sram_base_reg;
     u32 misc_ctrl_reg;
     u32 bt_misc_disable_bit;
     u32 rx_event_base;
@@ -247,24 +252,47 @@ static int aml_bt_sdio_xfer_write(struct aml_bt_sdio_data *data,
     return ret;
 }
 
+static int aml_bt_sdio_inc_write(struct aml_bt_sdio_data *data,
+                                 struct sdio_func *func,
+                                 u32 addr, const void *buf, u32 len);
+
+static int aml_bt_sdio_inc_read(struct aml_bt_sdio_data *data,
+                                struct sdio_func *func,
+                                u32 addr, void *buf, u32 len)
+{
+    int ret;
+
+    if (!func || !data->dma_buf || !data->dma_buf_size)
+        return -ENODEV;
+    if (len > data->dma_buf_size)
+        return -EINVAL;
+
+    sdio_claim_host(func);
+    ret = sdio_memcpy_fromio(func, data->dma_buf, addr & 0x1ffff, len);
+    sdio_release_host(func);
+
+    if (!ret)
+        memcpy(buf, data->dma_buf, len);
+    return ret;
+}
+
 static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
 {
-    struct sdio_func *reg_func = data->sram_func ?
-                                data->sram_func : data->map_func;
+    struct sdio_func *reg_func = data->map_func;
     u32 misc;
     int ret;
 
     if (!reg_func)
         return -ENODEV;
 
-    ret = aml_bt_sdio_xfer_read(data, reg_func, data->misc_ctrl_reg,
-                                &misc, sizeof(misc));
+    ret = aml_bt_sdio_inc_read(data, reg_func, data->misc_ctrl_reg,
+                               &misc, sizeof(misc));
     if (ret)
         return ret;
     if (!(misc & BIT(data->bt_misc_disable_bit))) {
         misc |= BIT(data->bt_misc_disable_bit);
-        ret = aml_bt_sdio_xfer_write(data, reg_func, data->misc_ctrl_reg,
-                                     &misc, sizeof(misc));
+        ret = aml_bt_sdio_inc_write(data, reg_func, data->misc_ctrl_reg,
+                                    &misc, sizeof(misc));
     }
     return ret;
 }
@@ -297,12 +325,18 @@ static int aml_bt_sdio_write_map_word(struct aml_bt_sdio_data *data,
                                  &value, sizeof(value));
 }
 
-static int aml_bt_sdio_set_base(struct aml_bt_sdio_data *data, u32 base)
+static int aml_bt_sdio_set_base_reg(struct aml_bt_sdio_data *data,
+                                    u32 reg, u32 base)
 {
     if (!data->map_func)
         return -ENODEV;
     return aml_bt_sdio_inc_write(data, data->map_func,
-                                 data->bt_base_reg, &base, sizeof(base));
+                                 reg, &base, sizeof(base));
+}
+
+static int aml_bt_sdio_set_base(struct aml_bt_sdio_data *data, u32 base)
+{
+    return aml_bt_sdio_set_base_reg(data, data->bt_base_reg, base);
 }
 
 static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
@@ -360,6 +394,21 @@ static int aml_bt_sdio_write_word(struct aml_bt_sdio_data *data,
     return aml_bt_sdio_map_and_write(data, address, (u8 *)&raw, 4);
 }
 
+static int aml_bt_sdio_aon_update(struct aml_bt_dev *dev, u32 addr,
+                                   u32 set, u32 clear)
+{
+    struct aml_bt_sdio_data *data = dev->priv;
+    u32 reg;
+    int ret;
+
+    ret = aml_bt_sdio_read_word(data, addr, &reg);
+    if (ret)
+        return ret;
+    reg &= ~clear;
+    reg |= set;
+    return aml_bt_sdio_write_word(data, addr, reg);
+}
+
 static u32 aml_bt_sdio_le32(const u8 *p)
 {
     return p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
@@ -369,9 +418,16 @@ static u32 aml_bt_sdio_le32(const u8 *p)
 static int aml_bt_sdio_download_block(struct aml_bt_sdio_data *data,
                                       u32 target, const u8 *src, u32 len)
 {
+    struct sdio_func *func = data->sram_base_reg ?
+                             data->sram_func : data->bt_func;
+    u32 base_reg = data->sram_base_reg ?
+                   data->sram_base_reg : data->bt_base_reg;
     u8 *check;
     u32 off = 0;
     int ret = 0;
+
+    if (!func || !data->map_func)
+        return -ENODEV;
 
     check = kmalloc(4096, GFP_KERNEL);
     if (!check)
@@ -379,12 +435,19 @@ static int aml_bt_sdio_download_block(struct aml_bt_sdio_data *data,
 
     while (off < len) {
         u32 chunk = min_t(u32, len - off, 4096);
-        ret = aml_bt_sdio_map_and_write(data, target + off,
-                                        src + off, chunk);
-        if (ret)
-            goto out;
-        ret = aml_bt_sdio_map_and_read(data, target + off,
-                                       check, chunk);
+        u32 addr = target + off;
+        u32 base = addr & 0xfffe0000;
+        u32 window_off = addr & 0x1ffff;
+
+        mutex_lock(&data->sdio_lock);
+        ret = aml_bt_sdio_set_base_reg(data, base_reg, base);
+        if (!ret)
+            ret = aml_bt_sdio_xfer_write(data, func, window_off,
+                                         src + off, chunk);
+        if (!ret)
+            ret = aml_bt_sdio_xfer_read(data, func, window_off,
+                                        check, chunk);
+        mutex_unlock(&data->sdio_lock);
         if (ret)
             goto out;
         if (memcmp(check, src + off, chunk)) {
@@ -392,7 +455,6 @@ static int aml_bt_sdio_download_block(struct aml_bt_sdio_data *data,
             goto out;
         }
         off += chunk;
-        pr_info("aml_bt_sdio: download 0x%x at 0x%08x ok\n", chunk, target);
     }
 
 out:
@@ -404,11 +466,10 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
 {
     struct aml_bt_sdio_data *data = dev->priv;
     const struct firmware *fw;
-    u32 iccm_total, dccm_size, rom_size;
-    u32 iccm_len, dccm_len;
+    u32 iccm_total, dccm_size, add_size = 0, hdr_size = 8;
+    u32 rom_size, iccm_len, dccm_len;
     u32 reg;
     const u8 *iccm, *dccm, *add = NULL;
-    u32 add_size = 0;
     int ret;
 
     if (!dev->fw_name[0])
@@ -433,95 +494,84 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
         goto out;
     }
 
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
-                                 (7 << 16) | 7);
-    if (ret) {
-        aml_bt_err(dev, "dev_reset stage1 failed: %d\n", ret);
-        goto out;
-    }
-    msleep(1);
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
-                                 (4 << 16) | 4);
-    if (ret) {
-        aml_bt_err(dev, "dev_reset stage2 failed: %d\n", ret);
-        goto out;
-    }
-    msleep(1);
-    aml_bt_info(dev, "DEV_RESET done\n");
-
     iccm_total = aml_bt_sdio_le32(fw->data);
     dccm_size = aml_bt_sdio_le32(fw->data + 4);
+
+    if (dev->platform == AML_BT_W1U) {
+        if (fw->size < 12) {
+            aml_bt_err(dev, "W1U firmware too small: %zu\n", fw->size);
+            ret = -EINVAL;
+            goto out;
+        }
+        add_size = aml_bt_sdio_le32(fw->data + 4);
+        dccm_size = aml_bt_sdio_le32(fw->data + 8);
+        hdr_size = 12;
+        if (dccm_size == 0x0cc0006f) {
+            data->firmware_started = true;
+            aml_bt_info(dev, "firmware has no SRAM image to download, skipping\n");
+            goto out;
+        }
+        if (fw->size < hdr_size + iccm_total + add_size + dccm_size) {
+            aml_bt_err(dev, "W1U firmware truncated: %zu\n", fw->size);
+            ret = -EINVAL;
+            goto out;
+        }
+        add = fw->data + hdr_size + iccm_total;
+        aml_bt_info(dev, "W1U: downloading ADD block: addr=%#x len=%#x\n",
+                    AML_BT_W1_ADD_BASE, add_size);
+        ret = aml_bt_sdio_write_map_word(data, 0x8150,
+                                         AML_BT_W1_ADD_BASE & 0xfffe0000);
+        if (!ret)
+            ret = aml_bt_sdio_download_block(data, AML_BT_W1_ADD_BASE,
+                                             add, add_size);
+        if (ret) {
+            aml_bt_err(dev, "W1U: download ADD block failed: %d\n", ret);
+            goto out;
+        }
+        reg = 0;
+        ret = aml_bt_sdio_read_word(data, AML_BT_REG_AON_A53, &reg);
+        if (!ret) {
+            reg &= 0xff7fffff;
+            reg |= (dev->config.system & 1) << 23;
+            ret = aml_bt_sdio_write_word(data, AML_BT_REG_AON_A53, reg);
+        }
+        if (!ret)
+            data->firmware_started = true;
+        goto out;
+    }
 
     if (dev->platform == AML_BT_W2L)
         rom_size = 384 * 1024;
     else
         rom_size = AML_BT_W1_ICCM_ROM_SIZE;
 
-    if ((dev->platform == AML_BT_W1U ||
-         dev->platform == AML_BT_W1) &&
-        fw->size >= 12) {
-        add_size = aml_bt_sdio_le32(fw->data + 4);
-        dccm_size = aml_bt_sdio_le32(fw->data + 8);
+    if (dev->platform == AML_BT_W2L) {
+        ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
+                                     (7 << 16) | 7);
+        if (ret)
+            goto out;
+        msleep(1);
+        ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
+                                     (4 << 16) | 4);
+        if (ret)
+            goto out;
+        msleep(1);
     }
 
-    if (dccm_size == 0x0cc0006f) {
-        data->firmware_started = true;
-        aml_bt_info(dev, "firmware has no SRAM image to download, skipping\n");
+    if (fw->size < hdr_size + iccm_total + dccm_size) {
+        aml_bt_err(dev, "firmware size invalid: size=%zu need=%u\n",
+                   fw->size, hdr_size + iccm_total + dccm_size);
+        ret = -EINVAL;
         goto out;
     }
 
-    aml_bt_info(dev, "fw parsed: iccm=%#x add=%#x dccm=%#x size=%zu\n",
-                iccm_total, add_size, dccm_size, fw->size);
+    iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
+    dccm_len = dccm_size;
+    iccm = fw->data + hdr_size + rom_size;
+    dccm = fw->data + hdr_size + iccm_total;
 
-    if (add_size) {
-        if (fw->size < iccm_total + add_size + 0x10000 + 12) {
-            aml_bt_err(dev, "firmware size invalid (add): %zu\n", fw->size);
-            ret = -EINVAL;
-            goto out;
-        }
-        iccm = fw->data + rom_size + 12;
-        add = fw->data + iccm_total + 12;
-        dccm = fw->data + iccm_total + add_size + 12;
-
-        aml_bt_info(dev, "downloading ADD block: addr=%#x len=%#x\n",
-                    AML_BT_W1_ADD_BASE, add_size);
-        ret = aml_bt_sdio_write_map_word(
-            data, 0x8150, AML_BT_W1_ADD_BASE & 0xfffe0000);
-        if (ret) {
-            aml_bt_err(dev, "write map word failed: %d\n", ret);
-            goto out;
-        }
-        ret = aml_bt_sdio_download_block(data,
-                                         AML_BT_W1_ADD_BASE,
-                                         add, add_size);
-        if (ret) {
-            aml_bt_err(dev, "download ADD block failed: %d\n", ret);
-            goto out;
-        }
-        iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
-        dccm_len = AML_BT_W1_DCCM_SIZE;
-    } else {
-        if (fw->size < rom_size + 8) {
-            aml_bt_err(dev, "firmware size invalid (rom): %zu\n", fw->size);
-            ret = -EINVAL;
-            goto out;
-        }
-        iccm = fw->data + rom_size + 8;
-        dccm = fw->data + iccm_total + 8;
-        iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
-        dccm_len = dccm_size;
-        if (fw->size < rom_size + 8 + iccm_len + dccm_len) {
-            aml_bt_err(dev, "firmware size invalid (iccm/dccm): size=%zu need=%u\n",
-                       fw->size, rom_size + 8 + iccm_len + dccm_len);
-            ret = -EINVAL;
-            goto out;
-        }
-    }
-
-    if (dev->platform == AML_BT_W1U && add_size) {
-        aml_bt_info(dev, "W1U: skipping ICCM/DCCM download (ROM + ADD patch)\n");
-        goto post_download;
-    }
+    aml_bt_info(dev, "fw parsed: iccm=%#x dccm=%#x size=%zu\n",
+                iccm_len, dccm_len, fw->size);
 
     aml_bt_info(dev, "downloading ICCM: addr=%#x len=%#x\n",
                 AML_BT_W1_ICCM_BASE + rom_size, iccm_len);
@@ -534,49 +584,73 @@ static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
     }
     aml_bt_info(dev, "downloading DCCM: addr=%#x len=%#x\n",
                 AML_BT_W1_DCCM_BASE, dccm_len);
-    ret = aml_bt_sdio_download_block(data,
-                                     AML_BT_W1_DCCM_BASE,
+    ret = aml_bt_sdio_download_block(data, AML_BT_W1_DCCM_BASE,
                                      dccm, dccm_len);
     if (ret) {
         aml_bt_err(dev, "download DCCM failed: %d\n", ret);
         goto out;
     }
 
-post_download:
-    aml_bt_info(dev, "fw download done, starting BT core\n");
+    ret = aml_bt_sdio_read_word(data, AML_BT_REG_DF_A194, &reg);
+    if (ret)
+        goto out;
+    reg &= ~0x3U;
+    reg |= dev->config.isolation & 0x3;
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DF_A194, reg);
+    if (ret)
+        goto out;
 
-    ret = aml_bt_sdio_read_word(data, 0xf000d4, &reg);
-    if (ret) {
-        aml_bt_err(dev, "read AON_A53 failed: %d\n", ret);
-        goto out;
+    if (dev->platform == AML_BT_W2L) {
+        ret = aml_bt_sdio_read_word(data, AML_BT_REG_FW_MODE, &reg);
+        if (ret)
+            goto out;
+        reg &= ~0x3U;
+        reg |= dev->config.firmware_mode & 0x3;
+        ret = aml_bt_sdio_write_word(data, AML_BT_REG_FW_MODE, reg);
+        if (ret)
+            goto out;
     }
-    reg &= ~BIT(23);
-    reg |= (dev->config.system & 1) << 23;
-    ret = aml_bt_sdio_write_word(data, 0xf000d4, reg);
-    if (ret) {
-        aml_bt_err(dev, "write AON_A53 failed: %d\n", ret);
-        goto out;
-    }
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_RAM_PD, 0);
-    if (ret) {
-        aml_bt_err(dev, "write RAM_PD failed: %d\n", ret);
-        goto out;
-    }
+
     ret = aml_bt_sdio_read_word(data, AML_BT_REG_PMU_POWER_CFG, &reg);
-    if (ret) {
-        aml_bt_err(dev, "read PMU_POWER_CFG failed: %d\n", ret);
+    if (ret)
         goto out;
-    }
+    reg &= 0xedffffff;
+    reg |= (dev->config.antenna << 28) | (dev->config.bt_sink << 25);
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_PMU_POWER_CFG, reg);
-    if (ret) {
-        aml_bt_err(dev, "write PMU_POWER_CFG failed: %d\n", ret);
+    if (ret)
         goto out;
+
+    ret = aml_bt_sdio_read_word(data, AML_BT_REG_AON_A53, &reg);
+    if (ret)
+        goto out;
+    if (dev->platform == AML_BT_W2L) {
+        reg &= 0xffcf0000;
+        reg |= (dev->config.pin_mux << 20) |
+               (dev->config.factory << 21);
+    } else {
+        reg &= 0xff4f0000;
+        reg |= (dev->config.pin_mux << 20) |
+               (dev->config.factory << 21) |
+               (dev->config.system << 23);
     }
+    reg |= ((dev->config.edr_digit_gain & 0xff) << 8) |
+           (dev->config.br_digit_gain & 0xff);
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_AON_A53, reg);
+    if (ret)
+        goto out;
+
+    ret = aml_bt_sdio_read_word(data, AML_BT_REG_AON_A59, &reg);
+    if (ret)
+        goto out;
+    reg &= ~0x3U;
+    reg |= dev->config.fwlog & 0x3;
+    ret = aml_bt_sdio_write_word(data, AML_BT_REG_AON_A59, reg);
+    if (ret)
+        goto out;
+
     ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET, 0);
-    if (ret) {
-        aml_bt_err(dev, "dev_reset release failed: %d\n", ret);
+    if (ret)
         goto out;
-    }
     msleep(50);
     data->firmware_started = true;
     aml_bt_info(dev, "Amlogic SDIO firmware downloaded and started\n");
@@ -1521,6 +1595,17 @@ static int aml_bt_sdio_open(struct aml_bt_dev *dev)
     sdio_release_host(sdio_data->func);
     aml_bt_info(dev, "SDIO IRQ registered, loading firmware\n");
 
+    if (dev->platform == AML_BT_W2 || dev->platform == AML_BT_W2L) {
+        ret = aml_bt_sdio_aon_update(dev, 0xf00060,
+                                     BIT(24),
+                                     BIT(27) | BIT(26));
+        if (ret) {
+            aml_bt_err(dev, "Failed to clear BT low-power flags: %d\n",
+                       ret);
+            goto err_cleanup;
+        }
+    }
+
     ret = aml_bt_sdio_load_firmware(dev);
     if (ret) {
         aml_bt_err(dev, "Failed to load/start SDIO firmware: %d\n", ret);
@@ -1590,6 +1675,9 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
     /* Release interrupt handler */
     sdio_release_irq(sdio_data->func);
     sdio_release_host(sdio_data->func);
+
+    if (dev->platform == AML_BT_W2 || dev->platform == AML_BT_W2L)
+        aml_bt_sdio_aon_update(dev, 0xf00060, 0, BIT(24));
 
     /* bt_func/map_func are shared with the Wi-Fi SDIO stack; keep enabled */
 
@@ -1762,6 +1850,74 @@ fail:
 
 #define AML_BT_W1_POWER_ATTEMPTS    12
 
+static int aml_bt_sdio_w1_power_off(struct aml_bt_dev *dev)
+{
+    struct aml_bt_sdio_data *data = dev->priv;
+    u32 a12 = 0, a15 = 0, a16 = 0;
+    int i, ret;
+
+    ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A12, &a12);
+    if (ret)
+        return ret;
+    ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A15, &a15);
+    if (ret)
+        return ret;
+
+    ret = aml_bt_sdio_read_word(data, 0xf03040, &a16);
+    if (ret)
+        return ret;
+    a16 |= BIT(30);
+    ret = aml_bt_sdio_write_word(data, 0xf03040, a16);
+    if (ret)
+        return ret;
+
+    a16 &= ~BIT(0);
+    ret = aml_bt_sdio_write_word(data, 0xf03040, a16);
+    if (ret)
+        return ret;
+    msleep(10);
+    a16 &= ~BIT(1);
+    ret = aml_bt_sdio_write_word(data, 0xf03040, a16);
+    if (ret)
+        return ret;
+    msleep(10);
+
+    if ((a15 & 0xf) == 0x8) {
+        a16 |= BIT(1);
+        aml_bt_sdio_write_word(data, 0xf03040, a16);
+        msleep(10);
+    }
+
+    a16 &= ~BIT(31);
+    aml_bt_sdio_write_word(data, 0xf03040, a16);
+    msleep(1);
+
+    for (i = 0; i < 50; i++) {
+        if (!aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A15, &a15) &&
+            (a15 & 0xf) == AML_BT_W1_PMU_ACT_MODE)
+            break;
+        msleep(10);
+    }
+
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A12, a12 | 0xc0);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A22, 0x707);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A18, 0x1787);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A20, 0x0);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A17, 0x707);
+    msleep(1);
+    aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A14, 0x0);
+
+    aml_bt_sdio_w1_host_req(data, 0, (8 << 1) | BIT(0));
+    aml_bt_sdio_w1_host_req(data, BIT(5), 0);
+
+    aml_bt_info(dev, "W1: BT PMU powered off\n");
+    return 0;
+}
+
 static void aml_bt_sdio_w1_start_work(struct work_struct *work)
 {
     struct aml_bt_dev *dev =
@@ -1809,6 +1965,132 @@ static void aml_bt_sdio_w1_start_work(struct work_struct *work)
     ret = aml_bt_uart_start(dev);
     if (ret)
         aml_bt_err(dev, "W1: UART HCI start failed: %d\n", ret);
+}
+
+/*
+ * W1U modules use the same split architecture as W1: the SDIO function
+ * only receives the 15KB ADD patch, while HCI and the main firmware are
+ * handled over UART by aml_bt_uart.
+ */
+static int aml_bt_sdio_w1u_download_add(struct aml_bt_dev *dev)
+{
+    struct aml_bt_sdio_data *data = dev->priv;
+    const struct firmware *fw;
+    u32 iccm_total, add_size, dccm_size;
+    const u8 *add;
+    int ret = 0;
+
+    if (!dev->fw_name[0])
+        return 0;
+
+    ret = request_firmware(&fw, dev->fw_name, dev->dev);
+    if (ret) {
+        aml_bt_err(dev, "W1U: request_firmware(%s) failed: %d\n",
+                   dev->fw_name, ret);
+        return ret;
+    }
+
+    if (fw->size < 12) {
+        aml_bt_err(dev, "W1U: firmware %s too small: %zu\n",
+                   dev->fw_name, fw->size);
+        ret = -EINVAL;
+        goto out;
+    }
+
+    iccm_total = aml_bt_sdio_le32(fw->data);
+    add_size = aml_bt_sdio_le32(fw->data + 4);
+    dccm_size = aml_bt_sdio_le32(fw->data + 8);
+
+    if (dccm_size == 0x0cc0006f) {
+        aml_bt_info(dev, "W1U: firmware has no SRAM code to download\n");
+        goto out;
+    }
+
+    if (!add_size) {
+        aml_bt_info(dev, "W1U: firmware has no ADD patch, skipping\n");
+        goto out;
+    }
+
+    if (fw->size < 12 + iccm_total + add_size + dccm_size) {
+        aml_bt_err(dev, "W1U: firmware truncated: %zu\n", fw->size);
+        ret = -EINVAL;
+        goto out;
+    }
+
+    add = fw->data + 12 + iccm_total;
+    aml_bt_info(dev, "W1U: downloading ADD patch: addr=%#x len=%#x\n",
+                AML_BT_W1_ADD_BASE, add_size);
+
+    ret = aml_bt_sdio_write_map_word(data, data->bt_base_reg,
+                                     AML_BT_W1_ADD_BASE & 0xfffe0000);
+    if (ret) {
+        aml_bt_err(dev, "W1U: write map word failed: %d\n", ret);
+        goto out;
+    }
+
+    ret = aml_bt_sdio_download_block(data, AML_BT_W1_ADD_BASE,
+                                     add, add_size);
+    if (ret)
+        goto out;
+
+    {
+        u32 reg;
+
+        ret = aml_bt_sdio_read_word(data, 0xf000d4, &reg);
+        if (ret)
+            goto out;
+        reg &= 0xff7fffff;
+        reg |= (dev->config.system & 1) << 23;
+        ret = aml_bt_sdio_write_word(data, 0xf000d4, reg);
+    }
+
+out:
+    release_firmware(fw);
+    return ret;
+}
+
+static void aml_bt_sdio_w1u_start_work(struct work_struct *work)
+{
+    struct aml_bt_dev *dev =
+        container_of(work, struct aml_bt_dev, fw_load_work.work);
+    struct aml_bt_sdio_data *data = dev->priv;
+    int attempt, ret = -EIO;
+
+    if (!data)
+        return;
+
+    aml_bt_load_config(dev);
+
+    if (data->bt_func && aml_bt_sdio_owns_func(dev, data->bt_func)) {
+        sdio_claim_host(data->bt_func);
+        ret = sdio_enable_func(data->bt_func);
+        if (!ret)
+            ret = sdio_set_block_size(data->bt_func, 512);
+        sdio_release_host(data->bt_func);
+        if (ret)
+            aml_bt_warn(dev, "W1U: enable BT SDIO func failed: %d\n",
+                        ret);
+    }
+
+    for (attempt = 0; attempt < AML_BT_W1_POWER_ATTEMPTS; attempt++) {
+        ret = aml_bt_sdio_setup_map(data);
+        if (!ret)
+            ret = aml_bt_sdio_aon_update(dev, 0xf000d0, 0, BIT(26));
+        if (!ret)
+            ret = aml_bt_sdio_w1u_download_add(dev);
+        if (!ret) {
+            ret = aml_bt_uart_start(dev);
+            if (!ret)
+                return;
+            aml_bt_err(dev, "W1U: UART HCI start failed: %d\n", ret);
+        } else {
+            aml_bt_warn(dev, "W1U: SDIO ADD download attempt %d failed: %d\n",
+                        attempt + 1, ret);
+        }
+        msleep(500);
+    }
+
+    aml_bt_err(dev, "W1U: giving up on UART HCI start: %d\n", ret);
 }
 
 static int aml_bt_sdio_probe_w1(struct sdio_func *func)
@@ -1929,6 +2211,49 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         strlcpy(dev->fw_name, "aml/w1_bt_fw_uart.bin",
                 sizeof(dev->fw_name));
 
+    /* W1U: HCI is carried over UART, SDIO only downloads the ADD patch. */
+    if (dev->platform == AML_BT_W1U) {
+        sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data),
+                                 GFP_KERNEL);
+        if (!sdio_data) {
+            aml_bt_free_dev(dev);
+            return -ENOMEM;
+        }
+
+        sdio_data->func = func;
+        sdio_data->dma_buf_size = 4096;
+        sdio_data->dma_buf = devm_kmalloc(&func->dev,
+                                          sdio_data->dma_buf_size,
+                                          GFP_KERNEL | GFP_DMA);
+        if (!sdio_data->dma_buf) {
+            aml_bt_free_dev(dev);
+            return -ENOMEM;
+        }
+
+        sdio_data->map_func = aml_bt_sdio_find_func(sdio_data, 1);
+        sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 5);
+        sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
+        sdio_data->bt_base_reg = 0x8150;
+        sdio_data->misc_ctrl_reg = 0x5080;
+        sdio_data->bt_misc_disable_bit = 23;
+        sdio_data->hci_via_uart = true;
+        mutex_init(&sdio_data->sdio_lock);
+
+        dev->priv = sdio_data;
+        dev->transport = AML_BT_SDIO;
+
+        dev_set_drvdata(&func->dev, dev);
+        sdio_set_drvdata(func, dev);
+
+        INIT_DELAYED_WORK(&dev->fw_load_work,
+                          aml_bt_sdio_w1u_start_work);
+        schedule_delayed_work(&dev->fw_load_work,
+                              msecs_to_jiffies(20));
+
+        aml_bt_info(dev, "W1U SDIO device registered (HCI via UART)\n");
+        return 0;
+    }
+
     /* Allocate SDIO-specific data */
     sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data), GFP_KERNEL);
     if (!sdio_data) {
@@ -1961,7 +2286,9 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         sdio_data->cmd_fifo_size = 2048;
     } else {
         sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 7);
+        sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
         sdio_data->bt_base_reg = 0x8170;
+        sdio_data->sram_base_reg = 0x8040;
         sdio_data->misc_ctrl_reg = 0x5080;
         sdio_data->bt_misc_disable_bit = 25;
         sdio_data->rx_event_base = 0x514000;
@@ -2022,9 +2349,11 @@ static void aml_bt_sdio_remove(struct sdio_func *func)
 
     sdio_data = dev->priv;
     if (sdio_data && sdio_data->hci_via_uart) {
-        aml_bt_info(dev, "W1 SDIO device removed\n");
+        aml_bt_info(dev, "SDIO device removed (HCI via UART)\n");
         cancel_delayed_work_sync(&dev->fw_load_work);
         aml_bt_uart_stop();
+        if (dev->platform == AML_BT_W1)
+            aml_bt_sdio_w1_power_off(dev);
         sdio_set_drvdata(func, NULL);
         aml_bt_free_dev(dev);
         return;

@@ -17,15 +17,20 @@
 
 ### 当前状态
 
-- 代码结构：core / transport / platform / firmware / tools / docs 已建立，`Kbuild` 将各源文件编译为独立模块（总源码约 9.9k 行 C/H）。
-- **实现尚未与真实硬件完全对齐**，主要缺口见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节，包括：
-  - 真实固件格式为裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），与 `firmware/aml_bt_firmware.h` 中的自定义 magic/segment 结构不同；
-  - combo 芯片 BT PMU/AON 寄存器（`0xf03000`/`0xf00000`）只能通过 USB CBW / SDIO func / PCIe / UART TCI 访问，不能作为普通 MMIO 映射；`platform/aml_bt_w*.c` 的自有寄存器模型仅兼容旧 SoC 集成式 BT；
-  - USB ring 指针应为环内偏移（现代 USB open 仍混用绝对基址）、W1U 固件头 +8 偏移、下载后寄存器配置不完整；
-  - SDIO 缺少 W1U/W2 下电与 suspend/resume AON 位握手、W2/W2L 配置寄存器与回读校验；缺少 GPIO 按键（`RG_AON_A17` bit5/6）上报；
-  - UART 固件名/头解析、APCF/ManfData/RF 参数/efuse MAC/15.4 coex 未完成；
-  - PM 状态机未操作真实 PMU/AON 寄存器；PCIe 下载/配置序列未完整移植；
-  - USB/SDIO 数据面为 20ms 轮询共享 rings（非硬件数据中断），SCO TX 未实现。
+- 代码结构：core / transport / platform / firmware / tools / docs 已建立，`Kbuild` 将各源文件编译为独立模块（总源码约 10k 行 C/H）。
+- 已完成的关键对齐：
+  - 固件解析改为真实裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），`firmware/aml_bt_firmware.*` 与 USB/SDIO/UART/PCIe 均已按真实格式校验/解析；
+  - UART：修复 `tty_set_ldisc()` 将 `receive_room` 清零导致 TCI 命令永远收不到应答（`0xfef2` 超时）的根因；按平台选择 UART/W1U/W2/W2L 固件并解析头；补齐 `0xFC22` wakeup/ManfData 参数、流控切换顺序、BDADDR 配置；
+  - SDIO：W1 分支移植 PMU 上电与下电（`config_bt_pmu_reg`）；W1U 改为 SDIO 仅下载 ADD patch、HCI 走 UART；W2/W2L 按旧驱动补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 的读改写与回读校验，并处理 AON 低功耗标志；
+  - USB：ring 指针统一为环内偏移；修正 W1U 12 字节头/ADD 偏移；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 8 个 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址；
+  - PCIe：补齐复位/下载后配置、共享 FIFO 初始化与 RX ring 偏移处理；修复 `PMU_POWER_CFG` 被写 0 的问题。
+- **仍存在的缺口**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
+  - `platform/aml_bt_w*.c` 的通用 MMIO 寄存器模型仍只适用于旧 SoC 集成式 BT；combo 芯片真实 PMU/AON 只能通过传输层访问；
+  - SDIO/USB 的系统 suspend/resume 与 WiFi 驱动 `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 唤醒按键（`RG_AON_A17` bit5/6）与 input 上报尚未实现；
+  - UART 缺少 efuse/持久化 MAC 读取（`/etc/bluetooth/aml/bt_addr`）、15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`；
+  - USB 缺少 W2 `BT_INTR_TRANS_FLAG`/`rxrd` 确认、CBW 内联数据细节；W2L 15.4 RX 未实现；
+  - USB/SDIO/PCIe 数据面为 20ms 轮询共享 rings（非硬件数据中断）；`core/aml_bt_pm.c` 仍未直接操作真实 PMU/AON；
+  - PCIe BAR 地址映射与旧 WiFi 公共驱动的协同仍需在实机验证。
 
 ---
 
