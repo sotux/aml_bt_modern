@@ -53,7 +53,7 @@
 #define W2L_ICCM_ROM_SIZE           (384 * 1024)
 #define RW_OPERATION_SIZE           248
 
-#define AML_BT_UART_SYNC_TIMEOUT_MS 2000
+#define AML_BT_UART_SYNC_TIMEOUT_MS 5000
 #define AML_BT_UART_BAUD_INIT       115200
 #define AML_BT_UART_BAUD_OPER       4000000
 
@@ -85,6 +85,11 @@ struct aml_bt_uart {
     bool rx_skip;
     u8 rx_buf[AML_BT_UART_RX_MAX];
 
+    /* Diagnostics */
+    u64 tx_bytes;
+    u32 rx_bytes;
+    u32 rx_packets;
+
     /* HCI TX */
     struct sk_buff_head tx_queue;
     struct work_struct tx_work;
@@ -108,6 +113,7 @@ static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
             return -EIO;
         off += ret;
     }
+    u->tx_bytes += len;
 
     return 0;
 }
@@ -119,19 +125,34 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
     if (u->rx_skip)
         return;
 
+    u->rx_packets++;
+
     if (READ_ONCE(u->sync_active)) {
         u16 opcode;
 
-        if (u->rx_type != HCI_EVENT_PKT || u->rx_need < 6 ||
-            u->rx_buf[0] != HCI_EV_CMD_COMPLETE)
+        if (u->rx_type != HCI_EVENT_PKT || u->rx_need < 6) {
+            aml_bt_info(u->bt,
+                        "sync: ignoring packet type=0x%02x len=%u\n",
+                        u->rx_type, u->rx_need);
             return;
+        }
 
         opcode = u->rx_buf[3] | (u->rx_buf[4] << 8);
         if (opcode != READ_ONCE(u->pending_opcode)) {
-            aml_bt_dbg(u->bt, "sync: ignoring completion for 0x%04x\n",
-                       opcode);
+            aml_bt_info(u->bt,
+                        "sync: ignoring event 0x%02x len=%u opcode=0x%04x (want 0x%04x)\n",
+                        u->rx_buf[0], u->rx_need, opcode,
+                        READ_ONCE(u->pending_opcode));
             return;
         }
+
+        /* Legacy hciattach did not validate the event code and only checked
+         * the opcode/status positioned after the command-complete prefix.
+         */
+        if (u->rx_buf[0] != HCI_EV_CMD_COMPLETE)
+            aml_bt_info(u->bt,
+                        "sync: accepting event 0x%02x for opcode 0x%04x\n",
+                        u->rx_buf[0], opcode);
 
         u->evt_len = min_t(unsigned int, u->rx_need, sizeof(u->evt_buf));
         memcpy(u->evt_buf, u->rx_buf, u->evt_len);
@@ -155,6 +176,7 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
 {
     size_t i;
 
+    u->rx_bytes += count;
     for (i = 0; i < count; i++) {
         u8 c = data[i];
 
@@ -416,7 +438,11 @@ static int aml_bt_uart_sync_xchg(struct aml_bt_uart *u, u16 opcode,
     timeout = wait_for_completion_timeout(&u->evt_complete,
                                           msecs_to_jiffies(AML_BT_UART_SYNC_TIMEOUT_MS));
     if (!timeout) {
-        aml_bt_warn(u->bt, "TCI/HCI opcode 0x%04x timeout\n", opcode);
+        aml_bt_warn(u->bt,
+                    "TCI/HCI opcode 0x%04x timeout (tx=%llu rx=%u pkts=%u active=%d type=0x%02x need=%u pos=%u buf=%u)\n",
+                    opcode, u->tx_bytes, u->rx_bytes, u->rx_packets,
+                    u->rx_active, u->rx_type, u->rx_need, u->rx_pos,
+                    u->tty ? tty_chars_in_buffer(u->tty) : 0);
         ret = -ETIMEDOUT;
         goto done;
     }
