@@ -195,6 +195,7 @@ transport probe (usb/sdio/uart/pcie)
   - 实时诊断：收到 `HCI_EV_NUM_COMP_PKTS` 时统计主机已提交 ACL 数与控制器完成数；若连续 completion 间隔超过 100ms 且仍有在途 ACL，打印 `HCI completion gap`，同时输出 `tty_buf`/`room`/`txq`/`txskb`、最近 ACL 提交年龄、`tty->ops->write()` 返回 0/部分写入次数及最近 TX 阻塞年龄，用于区分控制器空口停顿和主机 UART TX 阻塞。
   - 模块参数 `flow_control`（默认 1）：为 0 时 UART 切换为 2-wire 模式、不使用 CTS/RTS 硬件流控；可在 `/storage/.config/modprobe.d/aml_bt_uart.conf` 中用 `options aml_bt_uart flow_control=0` 覆盖，用于排查 CTS 流控阻塞。同时补齐 `hdev->stat.byte_rx` 统计。
   - 模块参数 `max_acl_pkts`（默认 0 不限制）：在转发 `HCI_OP_READ_BUFFER_SIZE` 的 Command Complete 前，把控制器上报的 `acl_max_pkt` 截断到该值，用来验证 A2DP 停顿是否与主机一次占满 8 个 ACL buffer 有关（可写 `options aml_bt_uart max_acl_pkts=2` 测试）。
+  - 模块参数 `acl_pace_ms`（默认 0 禁用）：诊断用，限制主机连续向 UART 写出的 ACL 包最小间隔；用于验证控制器在 completion 积压后以数毫秒连发导致耳机侧/空口缓冲溢出的假设。
   - 按 `hci_uart` 默认行为设置 `HCI_QUIRK_RESET_ON_CLOSE` 并显式设置 `dev_type=HCI_PRIMARY`：固件初始化末尾已经发送过 HCI Reset，`hci_dev_open()` 初始化阶段不再重复发送 Reset，与旧 `hciattach + hci_uart` 流程一致。
 - 仍需补齐：
   - efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（当前未配置 `aml_bt.conf` MAC 时生成 22:22 前缀随机地址）；

@@ -97,6 +97,7 @@ struct aml_bt_uart {
     unsigned long tx_stall_jiffies;
     u32 tx_zero_writes;
     u32 tx_partial_writes;
+    unsigned long acl_pace_next_jiffies;
 
     /* HCI TX */
     struct sk_buff_head tx_queue;
@@ -115,6 +116,11 @@ MODULE_PARM_DESC(flow_control, "Use UART CTS/RTS hardware flow control (default:
 static unsigned int max_acl_pkts;
 module_param(max_acl_pkts, uint, 0644);
 MODULE_PARM_DESC(max_acl_pkts, "Cap the controller ACL packet count reported to HCI core (0 = no cap)");
+
+/* Optional minimum interval between host ACL packets (diagnostic). */
+static unsigned int acl_pace_ms;
+module_param(acl_pace_ms, uint, 0644);
+MODULE_PARM_DESC(acl_pace_ms, "Minimum interval between ACL packets written to UART (ms, 0 = disabled)");
 
 static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
 {
@@ -430,6 +436,7 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
 
     for (;;) {
         struct sk_buff *skb = u->tx_skb;
+        bool new_skb = false;
         int ret;
 
         if (!skb) {
@@ -437,6 +444,21 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
             if (!skb)
                 break;
             u->tx_skb = skb;
+            new_skb = true;
+        }
+
+        if (new_skb && READ_ONCE(acl_pace_ms) &&
+            hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT) {
+            unsigned long next = READ_ONCE(u->acl_pace_next_jiffies);
+
+            while (time_before(jiffies, next)) {
+                unsigned long remain = next - jiffies;
+
+                msleep(jiffies_to_msecs(remain) + 1);
+                if (READ_ONCE(u->tty) != tty)
+                    return;
+                next = READ_ONCE(u->acl_pace_next_jiffies);
+            }
         }
 
         set_bit(TTY_DO_WRITE_WAKEUP, &tty->flags);
@@ -467,6 +489,9 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
         if (hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT) {
             u->tx_acl_done++;
             u->last_acl_tx_jiffies = jiffies;
+            if (READ_ONCE(acl_pace_ms))
+                WRITE_ONCE(u->acl_pace_next_jiffies,
+                           jiffies + msecs_to_jiffies(READ_ONCE(acl_pace_ms)));
         }
         aml_bt_uart_tx_pkt_complete(u, hci_skb_pkt_type(skb));
         u->tx_skb = NULL;
@@ -487,6 +512,7 @@ static void aml_bt_uart_tx_reset(struct aml_bt_uart *u)
         clear_bit(TTY_DO_WRITE_WAKEUP, &tty->flags);
 
     cancel_work_sync(&u->tx_work);
+    WRITE_ONCE(u->acl_pace_next_jiffies, 0);
 
     if (u->tx_skb) {
         kfree_skb(u->tx_skb);
