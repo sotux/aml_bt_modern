@@ -1706,9 +1706,11 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
 
 /* Vendor W1 BT PMU registers (SDIO func5 mapped addresses) */
 #define AML_BT_W1_RG_AON_A15        0xf0003c
+#define AML_BT_W1_RG_AON_A53        0xf000d4
 #define AML_BT_W1_RG_BT_PMU_A12     0xf03030
 #define AML_BT_W1_RG_BT_PMU_A14     0xf03038
 #define AML_BT_W1_RG_BT_PMU_A15     0xf0303c
+#define AML_BT_W1_RG_BT_PMU_A16     0xf03040
 #define AML_BT_W1_RG_BT_PMU_A17     0xf03044
 #define AML_BT_W1_RG_BT_PMU_A18     0xf03048
 #define AML_BT_W1_RG_BT_PMU_A20     0xf03050
@@ -2046,6 +2048,36 @@ static int aml_bt_sdio_w1_power_off(struct aml_bt_dev *dev)
     aml_bt_info(dev, "W1: BT PMU powered off\n");
     return 0;
 }
+
+int aml_bt_sdio_w1_read_pmu(struct aml_bt_dev *dev, u32 regs[4])
+{
+    struct aml_bt_sdio_data *data;
+    int ret;
+
+    if (!dev || dev->platform != AML_BT_W1 || !regs)
+        return -EOPNOTSUPP;
+
+    data = dev->priv;
+    if (!data || !data->bt_func || !data->map_func)
+        return -ENODEV;
+
+    regs[0] = 0;
+    regs[1] = 0;
+    regs[2] = 0;
+    regs[3] = 0;
+
+    ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A14, &regs[0]);
+    if (ret)
+        return ret;
+    ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A15, &regs[1]);
+    if (ret)
+        return ret;
+    ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A16, &regs[2]);
+    if (ret)
+        return ret;
+    return aml_bt_sdio_read_word(data, AML_BT_W1_RG_AON_A53, &regs[3]);
+}
+EXPORT_SYMBOL_GPL(aml_bt_sdio_w1_read_pmu);
 
 static void aml_bt_sdio_w1_start_work(struct work_struct *work)
 {

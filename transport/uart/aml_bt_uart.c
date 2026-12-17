@@ -52,6 +52,9 @@
 #define HCI_OP_READ_FAILED_CONTACT_COUNTER  0x1401
 #define AML_BT_HCI_OP_READ_AFH_MAP          0x0c06
 
+/* Optional W1 SDIO PMU register snapshot used by the gap probe. */
+extern int aml_bt_sdio_w1_read_pmu(struct aml_bt_dev *dev, u32 regs[4]);
+
 struct aml_bt_hci_rp_read_link_quality {
     u8 status;
     __le16 handle;
@@ -136,6 +139,7 @@ struct aml_bt_uart {
     u16 last_acl_handle;
     bool probe_enabled;
     struct delayed_work gap_probe_work;
+    struct delayed_work keepalive_work;
     struct workqueue_struct *probe_wq;
 };
 
@@ -166,6 +170,16 @@ MODULE_PARM_DESC(acl_pace_ms, "Minimum interval between ACL packets written to U
 static unsigned int gap_probe_ms = 300;
 module_param(gap_probe_ms, uint, 0644);
 MODULE_PARM_DESC(gap_probe_ms, "Probe controller after an ACL completion gap (ms, 0 = disabled)");
+
+/* Send a harmless HCI command periodically to keep the controller active. */
+static unsigned int keepalive_ms;
+module_param(keepalive_ms, uint, 0644);
+MODULE_PARM_DESC(keepalive_ms, "Periodic HCI keepalive interval (ms, 0 = disabled)");
+
+/* Diagnostic UART operational baud rate (default 4M). */
+static unsigned int uart_baud = AML_BT_UART_BAUD_OPER;
+module_param(uart_baud, uint, 0644);
+MODULE_PARM_DESC(uart_baud, "Operational UART baud rate (default: 4000000)");
 
 /* Optional diagnostics/overrides to isolate RF and link-layer issues. */
 static int antenna_override = -1;
@@ -460,7 +474,8 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
     u16 hci_ver = 0, lmp_manufacturer = 0;
     u8 lmp_ver = 0;
     u32 cmd_tx0, byte_tx0, cmd_tx_delta = 0, byte_tx_delta = 0;
-    int cmd_cnt;
+    u32 pmu[4] = { 0, 0, 0, 0 };
+    int cmd_cnt, pmu_err = -ENOENT;
 
     if (!interval || !READ_ONCE(u->probe_enabled) || !hdev ||
         !READ_ONCE(u->probe_wq) || !test_bit(HCI_UP, &hdev->flags))
@@ -477,6 +492,16 @@ static void aml_bt_uart_gap_probe_work(struct work_struct *work)
     handle = READ_ONCE(u->last_acl_handle);
     if (!handle)
         goto requeue;
+
+    {
+        int (*pmu_get)(struct aml_bt_dev *, u32 *) =
+            symbol_get(aml_bt_sdio_w1_read_pmu);
+
+        if (pmu_get) {
+            pmu_err = pmu_get(u->bt, pmu);
+            symbol_put(aml_bt_sdio_w1_read_pmu);
+        }
+    }
 
     rcu_read_lock();
     list_for_each_entry_rcu(conn, &hdev->conn_hash.list, list) {
@@ -659,7 +684,8 @@ probe_log:
                 "rssi=%ldms(err=%d,status=%d,val=%d) lq=%ldms(err=%d,status=%d,val=%u) "
                 "fcc=%ldms(err=%d,status=%d,val=%u) "
                 "txp=%ldms(err=%d,status=%d,val=%d) "
-                "afh=%ldms(err=%d,status=%d,mode=%u,ch=%u)\n",
+                "afh=%ldms(err=%d,status=%d,mode=%u,ch=%u) "
+                "pmu_err=%d pmu_a14=0x%08x pmu_a15=0x%08x pmu_a16=0x%08x aon_a53=0x%08x\n",
                 jiffies_to_msecs(jiffies - ref_jiffies), outstanding,
                 handle, mode, state, cmd_tx_delta, byte_tx_delta, cmd_cnt,
                 ver_ms, ver_err, ver_status, hci_ver, lmp_ver,
@@ -668,7 +694,8 @@ probe_log:
                 lq_ms, lq_err, lq_status, lq,
                 fcc_ms, fcc_err, fcc_status, fcc,
                 txp_ms, txp_err, txp_status, tx_power,
-                afh_ms, afh_err, afh_status, afh_mode, afh_ch);
+                afh_ms, afh_err, afh_status, afh_mode, afh_ch,
+                pmu_err, pmu[0], pmu[1], pmu[2], pmu[3]);
 
 requeue:
     if (READ_ONCE(u->probe_enabled) && READ_ONCE(u->probe_wq))
@@ -841,6 +868,33 @@ static void aml_bt_uart_tx_work(struct work_struct *work)
     }
 }
 
+static void aml_bt_uart_keepalive_work(struct work_struct *work)
+{
+    struct aml_bt_uart *u = container_of(to_delayed_work(work),
+                                         struct aml_bt_uart,
+                                         keepalive_work);
+    struct hci_dev *hdev = READ_ONCE(u->hdev);
+    unsigned int interval = READ_ONCE(keepalive_ms);
+
+    if (!interval || !READ_ONCE(u->probe_enabled) || !hdev ||
+        !test_bit(HCI_UP, &hdev->flags))
+        return;
+
+    if (atomic_read(&hdev->cmd_cnt) > 0) {
+        struct sk_buff *skb;
+
+        skb = aml_bt_uart_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, NULL, 0,
+                                   50);
+        if (!IS_ERR(skb))
+            kfree_skb(skb);
+    }
+
+    if (READ_ONCE(u->probe_enabled) && READ_ONCE(u->probe_wq) &&
+        READ_ONCE(keepalive_ms))
+        queue_delayed_work(u->probe_wq, &u->keepalive_work,
+                           msecs_to_jiffies(READ_ONCE(keepalive_ms)));
+}
+
 static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
 {
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
@@ -854,10 +908,15 @@ static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
                         hdev->pkt_type);
     }
 
-    if (u && READ_ONCE(gap_probe_ms) && READ_ONCE(u->probe_wq)) {
+    if (u && (READ_ONCE(gap_probe_ms) || READ_ONCE(keepalive_ms)) &&
+        READ_ONCE(u->probe_wq)) {
         WRITE_ONCE(u->probe_enabled, true);
-        queue_delayed_work(u->probe_wq, &u->gap_probe_work,
-                           msecs_to_jiffies(1000));
+        if (READ_ONCE(gap_probe_ms))
+            queue_delayed_work(u->probe_wq, &u->gap_probe_work,
+                               msecs_to_jiffies(1000));
+        if (READ_ONCE(keepalive_ms))
+            queue_delayed_work(u->probe_wq, &u->keepalive_work,
+                               msecs_to_jiffies(READ_ONCE(keepalive_ms)));
     }
 
     return 0;
@@ -1196,20 +1255,28 @@ out:
 
 static int aml_bt_uart_update_baudrate(struct aml_bt_uart *u)
 {
-    static const u8 params[8] = {
-        0x28, 0x01, 0xa3, 0x00, 0x09, 0x70, 0x00, 0x00
-    };
+    unsigned int baud = READ_ONCE(uart_baud);
+    u8 params[8];
     int ret;
+
+    if (baud < 1000000 || baud > 4000000)
+        baud = AML_BT_UART_BAUD_OPER;
+
+    put_unaligned_le32(0x00a30128, params);
+    put_unaligned_le32((((40000000U / baud) - 1) & 0x0fffU) |
+                       BIT(12) | BIT(13) | BIT(14), params + 4);
 
     ret = aml_bt_uart_sync_xchg(u, TCI_UPDATE_UART_BAUDRATE,
                                 params, sizeof(params));
     if (ret)
         return ret;
 
-    /* Match vendor flow: disable flow, switch to 4M, re-enable flow */
+    /* Match vendor flow: disable flow, switch baud, re-enable flow */
     aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_INIT, false);
-    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, false);
-    aml_bt_uart_set_termios(u, AML_BT_UART_BAUD_OPER, flow_control);
+    aml_bt_uart_set_termios(u, baud, false);
+    aml_bt_uart_set_termios(u, baud, flow_control);
+    if (baud != AML_BT_UART_BAUD_OPER)
+        aml_bt_info(u->bt, "UART operational baud rate override: %u\n", baud);
 
     /*
      * Legacy hciattach sends 00 00 00 01 for this register, i.e. bit24
@@ -1531,6 +1598,7 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
     skb_queue_head_init(&u->tx_queue);
     INIT_WORK(&u->tx_work, aml_bt_uart_tx_work);
     INIT_DELAYED_WORK(&u->gap_probe_work, aml_bt_uart_gap_probe_work);
+    INIT_DELAYED_WORK(&u->keepalive_work, aml_bt_uart_keepalive_work);
     u->probe_wq = alloc_ordered_workqueue("aml_bt_uart_probe", 0);
     if (!u->probe_wq) {
         kfree(u);
@@ -1559,6 +1627,7 @@ err:
     aml_bt_uart_global = NULL;
     WRITE_ONCE(u->probe_enabled, false);
     cancel_delayed_work_sync(&u->gap_probe_work);
+    cancel_delayed_work_sync(&u->keepalive_work);
     destroy_workqueue(u->probe_wq);
     WRITE_ONCE(u->probe_wq, NULL);
     kfree(u);
@@ -1582,6 +1651,7 @@ void aml_bt_uart_stop(void)
     if (u->hdev) {
         hci_unregister_dev(u->hdev);
         cancel_delayed_work_sync(&u->gap_probe_work);
+        cancel_delayed_work_sync(&u->keepalive_work);
         if (u->probe_wq) {
             destroy_workqueue(u->probe_wq);
             WRITE_ONCE(u->probe_wq, NULL);
@@ -1590,6 +1660,7 @@ void aml_bt_uart_stop(void)
         u->hdev = NULL;
     } else if (u->probe_wq) {
         cancel_delayed_work_sync(&u->gap_probe_work);
+        cancel_delayed_work_sync(&u->keepalive_work);
         destroy_workqueue(u->probe_wq);
         WRITE_ONCE(u->probe_wq, NULL);
     }

@@ -305,7 +305,25 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
       ```bash
       dmesg | grep -E 'aml_wifi: wifi_init_disable|aml_bt.*(WiFi firmware wake|completion gap|HCI firmware)'
       ```
-      预期 `aml_wifi: wifi_init_disable=1: skipping WiFi driver init (BT-only mode)`，BT 注册 `hci0` 时 `WiFi firmware wake handshake complete` 约延迟 5 秒。若此模式下 A2DP 仍卡，可彻底排除 vlsicomm 驱动及 WiFi 硬件初始化影响，问题只剩 W1 BT 固件/空口/耳机/主板射频；若明显改善，再对比 vlsicomm 初始化对共享 RF/AON 寄存器的配置。
+      预期 `aml_wifi: wifi_init_disable=1: skipping WiFi driver init (BT-only mode)`，BT 注册 `hci0` 时 `WiFi firmware wake handshake complete` 约延迟 5 秒。实测 BT-only 模式下仍无明显改善，可排除 vlsicomm 驱动及 WiFi 初始化对共享 RF 的影响，问题只剩 W1 BT 固件、UART 传输、控制器 PMU/空口链路、耳机或主板射频。
+    - 下一轮新增诊断/测试（同一镜像可通过模组参数选择）：
+      - `gap probe` 现在输出 `pmu_err=... pmu_a14=... pmu_a15=... pmu_a16=... aon_a53=...`：
+        ```bash
+        dmesg | grep -E 'aml_bt.*(completion gap|gap probe)'
+        ```
+        重点看 `pmu_a15` 低 4 位：`0x6`=ACT（控制器未睡眠），`0x8`=SLEEP；同时可确认 `pmu_a14` 是否被固件清掉、`aon_a53` 是否异常。
+      - HCI keepalive 测试（验证空闲低功耗假设）：
+        ```bash
+        printf 'options aml_bt_uart keepalive_ms=20\n' > /storage/.config/modprobe.d/aml_bt_uart.conf
+        reboot
+        ```
+        若 gap 明显减少/消失，说明控制器在 43.5ms 包间隔内进入异常低功耗状态；可进一步在驱动内固定保活。
+      - UART 波特率测试（验证 4M UART/固件时序）：
+        ```bash
+        printf 'options aml_bt_uart uart_baud=2000000\n' > /storage/.config/modprobe.d/aml_bt_uart.conf
+        reboot
+        ```
+        也可测试 `1000000`/`3000000`（注意不要与 BT-only 的 `wifi_init_disable` 冲突，可先恢复 WiFi 或保持 BT-only）。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；
