@@ -1064,6 +1064,7 @@ static void aml_rmmod(void)
     w1_wifi_in_rmmod = 1;
 #endif
     pr_debug("===================aml_rmmod start====================\n");
+    aml_wifi_bt_coexist_hw_off_stop();
     hal_exit_priv();
     pr_debug("===================aml_rmmod end====================\n");
     aml_insmod_flag = 0;

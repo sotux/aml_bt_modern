@@ -212,7 +212,7 @@ transport probe (usb/sdio/uart/pcie)
 ### 3.5 WiFi 驱动栈现状
 
 - **W1 WiFi**：已存在于 `wifi/w1/`（从 `w1-aml/project_w1` 复制并适配，约 200 个文件），由 `wifi/w1/vmac/Makefile` 构建 `aml_sdio.ko` 和 `vlsicomm.ko`。
-  - `vlsicomm` 模块参数 `bt_coexist`（默认 1）：设为 0 时 WiFi 驱动不再向 WiFi 固件下发 `phy_set_coexist_en(1)`（`cfg_wifi_bt_coexist_support=0`），用于隔离 WiFi/BT 共存仲裁对蓝牙 A2DP 的影响；WiFi 固件本身仍加载，以保证 BT PMU 上电正常（黑名单 `vlsicomm` 会导致 BT 无法启用）。
+  - `vlsicomm` 模块参数 `bt_coexist`（默认 1）：设为 0 时 WiFi 驱动不再向 WiFi 固件下发 `phy_set_coexist_en(1)`（`cfg_wifi_bt_coexist_support=0`），并且每秒检查/清除 `RG_PMU_A16 bit31`（legacy `config_pmu_reg_off()` 中“infor BT, wifi not work”标志）与 `RG_COEX_WF_OWNER_CTRL bit28`（“close all WIFI coexist thread”），用于彻底隔离 WiFi/BT 共存仲裁对蓝牙 A2DP 的影响；若固件重新置位会打印 `aml_wifi: bt_coexist=0 cleared ...`。WiFi 固件本身仍加载，以保证 BT PMU 上电正常（黑名单 `vlsicomm` 会导致 BT 无法启用）。
 - W1 BT SDIO 上电与旧 `sdio_driver_bt/bt_hal_plateform.c` 对齐：
   - 通过 `symbol_get` 可选调用 `aml_sdio.ko` 导出的 `w1_set_wifi_bt_sdio_driver_bit()` 标记 BT alive（避免 WiFi 卸载时误注销共享 SDIO 驱动），并等待 `w1_wifi_in_insmod` 清零和 `w1_w1_sdio_after_porbe` 置位；
   - 置 `RG_BT_SDIO_PMU_HOST_REQ bit5` 后，在 `w1_aml_wifi_sdio_power_lock()` 保护下循环调用 `w1_host_wake_w1_req()`，确认 WiFi 固件处于 active 状态后再写 PMU 寄存器（旧驱动同顺序，带 5s 超时保护）；

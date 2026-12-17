@@ -29,12 +29,74 @@ unsigned int rxframenum =0;
 #endif
 #include "wifi_common.h"
 #include <linux/inetdevice.h>
+#include <linux/workqueue.h>
 
 #define CHIP_ID_F "CHIP_ID=%04x%08x\n"
 #define CHIP_ID_EFUASE_L 0x8
 #define CHIP_ID_EFUASE_H 0x9
 unsigned char  host_wake_w1_fail_cnt = 0;
 unsigned int   tx_up_required = 0;
+
+static struct delayed_work aml_wifi_bt_coexist_off_work;
+static bool aml_wifi_bt_coexist_off_started;
+static unsigned int aml_wifi_bt_coexist_off_changes;
+
+static void aml_wifi_bt_coexist_hw_off_apply(void)
+{
+    struct hw_interface *hif = hif_get_hw_interface();
+    unsigned int pmu_a16, coex_wf;
+
+    if (!hif || !hif->hif_ops.hi_read_word || !hif->hif_ops.hi_write_word)
+        return;
+
+    pmu_a16 = hif->hif_ops.hi_read_word(RG_PMU_A16);
+    coex_wf = hif->hif_ops.hi_read_word(RG_COEX_WF_OWNER_CTRL);
+
+    if (pmu_a16 & BIT(31))
+        hif->hif_ops.hi_write_word(RG_PMU_A16, pmu_a16 & ~BIT(31));
+    if (coex_wf & BIT(28))
+        hif->hif_ops.hi_write_word(RG_COEX_WF_OWNER_CTRL,
+                                    coex_wf & ~BIT(28));
+
+    if ((pmu_a16 & BIT(31)) || (coex_wf & BIT(28))) {
+        if (aml_wifi_bt_coexist_off_changes++ < 20)
+            pr_info("aml_wifi: bt_coexist=0 cleared PMU_A16=0x%x->0x%x COEX_WF_OWNER=0x%x->0x%x\n",
+                    pmu_a16, pmu_a16 & ~BIT(31),
+                    coex_wf, coex_wf & ~BIT(28));
+    }
+}
+
+static void aml_wifi_bt_coexist_off_work_fn(struct work_struct *work)
+{
+    if (!READ_ONCE(aml_wifi_bt_coexist_off_started))
+        return;
+
+    aml_wifi_bt_coexist_hw_off_apply();
+    queue_delayed_work(system_wq, &aml_wifi_bt_coexist_off_work,
+                       msecs_to_jiffies(1000));
+}
+
+void aml_wifi_bt_coexist_hw_off_start(void)
+{
+    if (aml_wifi_bt_coexist_off_started)
+        return;
+
+    aml_wifi_bt_coexist_off_started = true;
+    INIT_DELAYED_WORK(&aml_wifi_bt_coexist_off_work,
+                      aml_wifi_bt_coexist_off_work_fn);
+    aml_wifi_bt_coexist_hw_off_apply();
+    queue_delayed_work(system_wq, &aml_wifi_bt_coexist_off_work,
+                       msecs_to_jiffies(1000));
+}
+
+void aml_wifi_bt_coexist_hw_off_stop(void)
+{
+    if (!aml_wifi_bt_coexist_off_started)
+        return;
+
+    aml_wifi_bt_coexist_off_started = false;
+    cancel_delayed_work_sync(&aml_wifi_bt_coexist_off_work);
+}
 
 extern struct aml_hal_call_backs * get_hal_call_back_table(void);
 extern unsigned char *g_rx_fifo;

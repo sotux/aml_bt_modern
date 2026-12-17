@@ -2488,6 +2488,8 @@ drv_dev_probe(void)
     /* should not be here. */
     drv_priv->drv_ops.drv_set_bmfm_info(drv_priv, 0, 0, 0, 0);
     drv_hal_enable_coexist(drv_priv->drv_config.cfg_wifi_bt_coexist_support);
+    if (!drv_priv->drv_config.cfg_wifi_bt_coexist_support)
+        aml_wifi_bt_coexist_hw_off_start();
 
     rtnl_lock();
     ndev = drv_priv->drv_wnet_vif_table[0]->vm_ndev;

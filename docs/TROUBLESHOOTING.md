@@ -254,7 +254,7 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
   - `options aml_bt_uart max_acl_pkts=2` 实测：`outstanding` 降为 2 后仍卡，且每次 gap 仍为 `tty_buf=0 txq=0 txskb=0 stall_seen=0`，说明与占满 8 个 ACL buffer/突发补发无关，控制器在低在途包数下同样会停止 completion。
   - 若固定波特率/高 bitpool 下控制器仍周期性停顿，可在默认配置之外再测试 `options aml_bt_uart acl_pace_ms=20`，限制主机 ACL 发包节奏，验证积压后的连续突发是否触发耳机/空口侧反压。
   - 黑名单 `vlsicomm` 后 BT 无法启用，说明 W1 BT PMU/固件启动依赖 WiFi 固件加载；若要隔离 WiFi/BT coex，需保留 WiFi 模块加载但用 `options vlsicomm con_mode=2 vmac1=p2p-dev-wlan0 bt_coexist=0` 关闭共存使能。
-  - `bt_coexist=0` 实测：`/sys/module/vlsicomm/parameters/bt_coexist=0`，`phy_set_coexist_en ... enable 0`，A2DP 仍卡，completion gap 日志特征不变，说明与 WiFi/BT 共存仲裁无关。
+  - `bt_coexist=0` 早期实测：`/sys/module/vlsicomm/parameters/bt_coexist=0`，`phy_set_coexist_en ... enable 0`，A2DP 仍卡；但当时只关闭了 WiFi 固件的软件共存使能，未清除硬件共存 owner/PMU 位。现 `bt_coexist=0` 会额外每秒清除 `RG_PMU_A16 bit31` 与 `RG_COEX_WF_OWNER_CTRL bit28`，可据此确认固件是否重新置位及彻底关闭硬件共存后是否仍卡。
   - 对照旧 `sdio_driver_bt/bt_hal_plateform.c` 补齐 W1 上电握手（标记 BT SDIO alive、等待 WiFi probe/insmod、`w1_host_wake_w1_req()` 唤醒 WiFi 固件、AON_A15 清理顺序），并设置 `HCI_QUIRK_RESET_ON_CLOSE` 去掉 `hci_dev_open` 阶段重复的 HCI Reset；如仍卡，还需要继续从控制器固件/空口侧定位。
   - `flow_control=0` 与 `acl_pace_ms=20` 实测均仍卡，且 gap 仍为 `outstanding=8 txq=0 txskb=0 stall_seen=0`（pacing 时可见 txq 积压），进一步排除主机 UART 流控/突发节奏。
   - 审计发现旧握手代码从未生效：Linux 5.15 `__symbol_get()` 仅允许 `GPL_ONLY` 符号，而 `aml_sdio.ko` 以 `EXPORT_SYMBOL` 导出，`symbol_get()` 全部返回 NULL（内核会打印 `failing symbol_get of non-GPLONLY symbol ...`）。现改为 `EXPORT_SYMBOL_GPL` 并增加缺失符号日志/`request_module()` 兜底；同时修正 `RG_SDIO_IF_MISC_CTRL (0x5080)` 应经 SDIO func2 访问、A12 快照读取移到 WiFi wake 之后。
