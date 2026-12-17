@@ -145,6 +145,8 @@ struct aml_bt_uart {
     bool probe_enabled;
     struct delayed_work gap_probe_work;
     struct delayed_work keepalive_work;
+    struct delayed_work role_work;
+    unsigned int role_retries;
     struct workqueue_struct *probe_wq;
 };
 
@@ -160,10 +162,10 @@ static unsigned int max_acl_pkts;
 module_param(max_acl_pkts, uint, 0644);
 MODULE_PARM_DESC(max_acl_pkts, "Cap the controller ACL packet count reported to HCI core (0 = no cap)");
 
-/* Optional minimum interval between host ACL packets (diagnostic). */
-static unsigned int acl_pace_ms;
+/* Minimum interval between host ACL packets. */
+static unsigned int acl_pace_ms = 10;
 module_param(acl_pace_ms, uint, 0644);
-MODULE_PARM_DESC(acl_pace_ms, "Minimum interval between ACL packets written to UART (ms, 0 = disabled)");
+MODULE_PARM_DESC(acl_pace_ms, "Minimum interval between ACL packets written to UART (ms, 0 = disabled, default: 10)");
 
 /*
  * When an ACL packet remains outstanding longer than this, probe the
@@ -172,9 +174,9 @@ MODULE_PARM_DESC(acl_pace_ms, "Minimum interval between ACL packets written to U
  * problem: a responsive controller returns the command complete while the
  * ACL completion is still pending.
  */
-static unsigned int gap_probe_ms = 300;
+static unsigned int gap_probe_ms;
 module_param(gap_probe_ms, uint, 0644);
-MODULE_PARM_DESC(gap_probe_ms, "Probe controller after an ACL completion gap (ms, 0 = disabled)");
+MODULE_PARM_DESC(gap_probe_ms, "Probe controller after an ACL completion gap (ms, 0 = disabled, default: 0)");
 
 /* Send a harmless HCI command periodically to keep the controller active. */
 static unsigned int keepalive_ms;
@@ -195,9 +197,13 @@ static int bt_sink_override = -1;
 module_param(bt_sink_override, int, 0644);
 MODULE_PARM_DESC(bt_sink_override, "Override BtSink (0/1, -1 = use firmware config)");
 
-static bool br_only;
+static bool br_only = true;
 module_param(br_only, bool, 0644);
-MODULE_PARM_DESC(br_only, "Disable EDR packet types (BR-only link, for RF isolation)");
+MODULE_PARM_DESC(br_only, "Disable EDR packet types (BR-only link, default: true)");
+
+static bool force_central = true;
+module_param(force_central, bool, 0644);
+MODULE_PARM_DESC(force_central, "Force local device to be central for ACL links (default: true)");
 
 static unsigned int max_acl_mtu;
 module_param(max_acl_mtu, uint, 0644);
@@ -268,6 +274,43 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
 
     if (!u->hdev)
         return;
+
+    if (force_central && READ_ONCE(u->probe_wq) &&
+        u->rx_type == HCI_EVENT_PKT) {
+        if (u->rx_buf[0] == HCI_EV_CONN_COMPLETE &&
+            u->rx_need >= 2 + sizeof(struct hci_ev_conn_complete) &&
+            u->rx_buf[1] == sizeof(struct hci_ev_conn_complete)) {
+            const struct hci_ev_conn_complete *ev =
+                (const void *)(u->rx_buf + 2);
+
+            if (!ev->status && ev->link_type == ACL_LINK) {
+                WRITE_ONCE(u->role_retries, 0);
+                queue_delayed_work(u->probe_wq, &u->role_work,
+                                   msecs_to_jiffies(300));
+            }
+        } else if (u->rx_buf[0] == HCI_EV_ENCRYPT_CHANGE &&
+                   u->rx_need >= 2 + sizeof(struct hci_ev_encrypt_change) &&
+                   u->rx_buf[1] == sizeof(struct hci_ev_encrypt_change)) {
+            const struct hci_ev_encrypt_change *ev =
+                (const void *)(u->rx_buf + 2);
+
+            if (!ev->status && ev->encrypt) {
+                WRITE_ONCE(u->role_retries, 0);
+                queue_delayed_work(u->probe_wq, &u->role_work,
+                                   msecs_to_jiffies(100));
+            }
+        } else if (u->rx_buf[0] == HCI_EV_ROLE_CHANGE &&
+                   u->rx_need >= 2 + sizeof(struct hci_ev_role_change) &&
+                   u->rx_buf[1] == sizeof(struct hci_ev_role_change)) {
+            const struct hci_ev_role_change *ev =
+                (const void *)(u->rx_buf + 2);
+
+            if (ev->status && ev->role == HCI_ROLE_SLAVE &&
+                READ_ONCE(u->role_retries) < 10)
+                queue_delayed_work(u->probe_wq, &u->role_work,
+                                   msecs_to_jiffies(300));
+        }
+    }
 
     if (u->rx_type == HCI_EVENT_PKT && (max_acl_pkts || max_acl_mtu) &&
         u->rx_need >= 13 && u->rx_buf[0] == HCI_EV_CMD_COMPLETE &&
@@ -898,6 +941,34 @@ static void aml_bt_uart_keepalive_work(struct work_struct *work)
         READ_ONCE(keepalive_ms))
         queue_delayed_work(u->probe_wq, &u->keepalive_work,
                            msecs_to_jiffies(READ_ONCE(keepalive_ms)));
+}
+
+static void aml_bt_uart_role_work(struct work_struct *work)
+{
+    struct aml_bt_uart *u = container_of(to_delayed_work(work),
+                                         struct aml_bt_uart, role_work);
+    struct hci_dev *hdev = READ_ONCE(u->hdev);
+    struct hci_conn *conn;
+
+    if (!force_central || !hdev || !test_bit(HCI_UP, &hdev->flags))
+        return;
+
+    if (READ_ONCE(u->role_retries) >= 10)
+        return;
+
+    hci_dev_lock(hdev);
+    list_for_each_entry(conn, &hdev->conn_hash.list, list) {
+        if (conn->type != ACL_LINK || conn->role != HCI_ROLE_SLAVE ||
+            !conn->handle || test_bit(HCI_CONN_RSWITCH_PEND, &conn->flags))
+            continue;
+
+        WRITE_ONCE(u->role_retries, READ_ONCE(u->role_retries) + 1);
+        aml_bt_info(u->bt,
+                    "requesting central role for ACL handle 0x%04x (attempt %u)\n",
+                    conn->handle, READ_ONCE(u->role_retries));
+        hci_conn_switch_role(conn, HCI_ROLE_MASTER);
+    }
+    hci_dev_unlock(hdev);
 }
 
 static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
@@ -1678,6 +1749,8 @@ static int aml_bt_uart_register_hdev(struct aml_bt_uart *u)
     hdev->close = aml_bt_uart_hdev_close;
     hdev->flush = aml_bt_uart_hdev_flush;
     hdev->send = aml_bt_uart_hdev_send;
+    if (force_central)
+        hdev->link_mode |= HCI_LM_MASTER;
     SET_HCIDEV_DEV(hdev, u->dev);
 
     ret = hci_register_dev(hdev);
@@ -1725,6 +1798,7 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
     INIT_WORK(&u->tx_work, aml_bt_uart_tx_work);
     INIT_DELAYED_WORK(&u->gap_probe_work, aml_bt_uart_gap_probe_work);
     INIT_DELAYED_WORK(&u->keepalive_work, aml_bt_uart_keepalive_work);
+    INIT_DELAYED_WORK(&u->role_work, aml_bt_uart_role_work);
     u->probe_wq = alloc_ordered_workqueue("aml_bt_uart_probe", 0);
     if (!u->probe_wq) {
         kfree(u);
@@ -1754,6 +1828,7 @@ err:
     WRITE_ONCE(u->probe_enabled, false);
     cancel_delayed_work_sync(&u->gap_probe_work);
     cancel_delayed_work_sync(&u->keepalive_work);
+    cancel_delayed_work_sync(&u->role_work);
     destroy_workqueue(u->probe_wq);
     WRITE_ONCE(u->probe_wq, NULL);
     kfree(u);
@@ -1778,6 +1853,7 @@ void aml_bt_uart_stop(void)
         hci_unregister_dev(u->hdev);
         cancel_delayed_work_sync(&u->gap_probe_work);
         cancel_delayed_work_sync(&u->keepalive_work);
+        cancel_delayed_work_sync(&u->role_work);
         if (u->probe_wq) {
             destroy_workqueue(u->probe_wq);
             WRITE_ONCE(u->probe_wq, NULL);
@@ -1787,6 +1863,7 @@ void aml_bt_uart_stop(void)
     } else if (u->probe_wq) {
         cancel_delayed_work_sync(&u->gap_probe_work);
         cancel_delayed_work_sync(&u->keepalive_work);
+        cancel_delayed_work_sync(&u->role_work);
         destroy_workqueue(u->probe_wq);
         WRITE_ONCE(u->probe_wq, NULL);
     }

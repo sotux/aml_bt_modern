@@ -328,6 +328,32 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
         ```
         若 2M 仍卡，再测试 `uart_baud=1000000`。同时观察 serial 统计中的 `fe/pe/oe`（framing/parity/overrun）计数是否增长。
 
+### 2026-12-17 最新定位与未完成状态（音箱 FC:58:FA:30:A0:47 / ECH-E9）
+
+> 本节记录 CoreELEC `22.0-Piers_devel_20261217202604`、kernel `5.15.196` 上的最新实测结论。前面较早的“仍卡/停顿”记录大多是在未同时启用 BR-only、ACL pacing 与强制 CENTRAL 之前的配置下得到的结果。
+
+已确认的根因链路：
+
+1. **EDR 包导致链路超时**：EDR（2-DH/3-DH）包会触发 W1 控制器 completion 停顿，约 20s 后 `Connection Timeout (0x08)`，BlueZ 重连后重复。`br_only=1` 禁用 EDR 后不再断连。
+2. **ACL pacing 消除脉冲式发包**：仅 BR-only 仍会出现 completion gap，PulseAudio 因 `bytes_to_send > 2 * write_block_size` 调用 `reduce_encoder_bitrate()` 将 bitpool 连续降到 2 并丢弃积压音频（可闻卡顿）。`acl_pace_ms=10` 限制主机 ACL 写出间隔后，在 CENTRAL 角色下可稳定持续 612 字节/14.5ms（SBC 5 frames，bitpool 53，约 337 kbps）。
+3. **链路角色是关键**：`hcitool con` 显示 `lm PERIPHERAL`（音箱主动回连）时，ACL 吞吐明显受限、主机 8 个 ACL credit 很快耗尽，ACL 发送退化为每 50~60ms 一包，completion 跟不上；同一配置 `lm CENTRAL` 时可满速稳定。
+   - 主机主动 `Create Connection` 得到 CENTRAL；音箱主动回连得到 PERIPHERAL。
+   - 驱动已设置 `hdev->link_mode |= HCI_LM_MASTER`（`Accept Connection Request` 请求 `Role: Central`），但 W1/音箱链路仍以 PERIPHERAL 建立。
+   - 建链后立即 `Switch Role -> Central` 会收到 `Role Change Not Allowed (0x21)`（此时尚未加密）；`Encryption Change: Enabled` 之后重试即可成功（`Role Change: Success`）。手动 `hcitool sr FC:58:FA:30:A0:47 0` 在加密后的空闲或 A2DP 播放中均能成功。
+   - 驱动新增 `force_central=1` 与延迟角色切换 work：Connection Complete 后 300ms 尝试；Encryption Change 后 100ms 重试；Role Change 失败时以 300ms 间隔最多重试 10 次。日志形如 `requesting central role for ACL handle 0x0039 (attempt 1)`。实测音箱回连时第 1 次被拒绝，加密后第 2 次成功切回 CENTRAL。
+4. **WiFi 扫描/共存仍未解决**：
+   - `connmanctl disable wifi`（持久化写入 `/storage/.cache/connman/settings` 的 `[WiFi] Enable=false`）后，使用 `br_only=1 + acl_pace_ms=10 + CENTRAL` 连续 120s 播放测试：8406 个 ACL/RTP 包、bitpool 53 恒定、337.4 kbps、最大 TX 间隔 15.4ms、0 次 bitpool 下降/断连/completion gap。
+   - WiFi 使能（connman 周期扫描）时仍会出现偶发 40~150ms 停顿并触发 PulseAudio 降 bitpool/丢音。用户需要保留 WiFi，因此该问题仍需继续处理（可在新参数组合下复核 `bt_coexist=0`，或定位 connman 扫描期间 SDIO/共存路径影响）。
+   - 运行时写 `/sys/module/vlsicomm/parameters/wifi_radio_disable=1` 曾导致本机网络/系统失联并需要重启，后续不要直接作为常规测试手段。
+
+当前代码与设备状态：
+
+- `aml_bt_modern` 工作树有未提交修改（`transport/uart/aml_bt_uart.c`）：`br_only` 默认改为 `true`、`acl_pace_ms` 默认 `10`、`gap_probe_ms` 默认 `0`、新增 `force_central` 默认 `true` 及上述角色切换 work。尚未 commit/push。
+- 设备通过 `/storage/.cache/kernel-overlays/btfix`（配置 `/storage/.cache/kernel-overlays/50-btfix.conf`）加载临时编译的新 `aml_bt_uart.ko`；`/storage/.config/modprobe.d/aml_bt_uart.conf` 已删除。已安装镜像仍为 `22.0-Piers_devel_20261217202604`，CoreELEC `package.mk` 仍指向 `7e78390`，尚未重新构建升级镜像。正式更新镜像前必须移除该 overlay。
+- 设备当前已关闭 WiFi（`connmanctl disable wifi`，WiFi `Powered=False`），但用户仍需 WiFi；`hcitool con` 当前为 `handle 57 lm CENTRAL AUTH ENCRYPT`。
+- 用户反馈：当前配置下通过 Kodi 播放音乐仍感觉卡顿（`music_ok=false`）。当前 Kodi 音频流为 `float32le 2ch 88200Hz`、音量 20%、`Buffer Latency ~310ms`、`Sink Latency ~83ms`；Kodi 日志在切换/重开 PulseAudio sink 时出现 `Sink Timer expired for more than buffer time`。已抓取 `/tmp/cap13.btsnoop`（15s Kodi 播放期间）尚未分析，下一步需结合该 trace 与 Kodi/PulseAudio 的 88.2k→44.1k 重采样、缓冲设置继续定位。
+- 设备上临时测试文件：`/storage/test_tone60.wav`、`/tmp/cap*.btsnoop`、`/storage/btmon*.btsnoop` 等，待正式修复完成后清理；WiFi 用户设置也需恢复。
+
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - BDADDR 已支持 W1 eFuse BT MAC 读取（`BD address from eFuse: ...`），并回退到 `/etc/bluetooth/aml/bt_addr` 或 CoreELEC `/storage/.config/bt_addr`；无有效地址时生成 22:22 前缀随机地址并写入持久化文件；
 - 缺少 15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`；

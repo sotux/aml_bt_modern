@@ -23,7 +23,8 @@
   - UART：修复 `tty_set_ldisc()` 将 `receive_room` 清零以及 H4 状态机 `rx_need` 过早完成导致 TCI 命令收不到应答（`0xfef2` 超时）的根因；按平台选择 UART/W1U/W2/W2L 固件并解析头；补齐 `0xFC22` wakeup/ManfData 参数、流控切换顺序、BDADDR 配置；
   - SDIO：W1 分支移植 PMU 上电与下电（`config_bt_pmu_reg`）；W1U 改为 SDIO 仅下载 ADD patch、HCI 走 UART；W2/W2L 按旧驱动补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 的读改写与回读校验，并处理 AON 低功耗标志；
   - USB：ring 指针统一为环内偏移；修正 W1U 12 字节头/ADD 偏移；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 8 个 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址；
-  - PCIe：补齐复位/下载后配置、共享 FIFO 初始化与 RX ring 偏移处理；修复 `PMU_POWER_CFG` 被写 0 的问题。
+  - PCIe：补齐复位/下载后配置、共享 FIFO 初始化与 RX ring 偏移处理；修复 `PMU_POWER_CFG` 被写 0 的问题；
+  - W1 A2DP：默认改为 BR-only + `acl_pace_ms=10`，并强制/自动恢复 CENTRAL 链路角色（含加密后重试 role switch）；实测配合关闭 WiFi 扫描时连续 120s 播放稳定，保留 WiFi 与 Kodi 88.2k 播放路径仍在继续定位（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) 的 2026-12-17 最新定位）。
 - **WiFi 栈现状**：`wifi/w1` 已从 `w1-aml` 复制并适配（生成 `aml_sdio.ko`、`vlsicomm.ko`）；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)。
 - **仍存在的缺口**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - `platform/aml_bt_w*.c` 的通用 MMIO 寄存器模型仍只适用于旧 SoC 集成式 BT；combo 芯片真实 PMU/AON 只能通过传输层访问；
