@@ -253,6 +253,8 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
   - 实测结果（Tanix-X4/W1）：所有 108~2556ms completion gap 日志均为 `tty_buf=0 room=4095 txq=0 txskb=0 zero=0 partial=0 stall_seen=0`，最后一次 ACL 提交距今与 gap 同量级（最长 2224ms），说明包早已全部交给 UART/控制器，主机 TX 与 CTS 流控均未阻塞；停顿确定在控制器/空口侧。
   - `options aml_bt_uart max_acl_pkts=2` 实测：`outstanding` 降为 2 后仍卡，且每次 gap 仍为 `tty_buf=0 txq=0 txskb=0 stall_seen=0`，说明与占满 8 个 ACL buffer/突发补发无关，控制器在低在途包数下同样会停止 completion。
   - 黑名单 `vlsicomm` 后 BT 无法启用，说明 W1 BT PMU/固件启动依赖 WiFi 固件加载；若要隔离 WiFi/BT coex，需保留 WiFi 模块加载但用 `options vlsicomm con_mode=2 vmac1=p2p-dev-wlan0 bt_coexist=0` 关闭共存使能。
+  - `bt_coexist=0` 实测：`/sys/module/vlsicomm/parameters/bt_coexist=0`，`phy_set_coexist_en ... enable 0`，A2DP 仍卡，completion gap 日志特征不变，说明与 WiFi/BT 共存仲裁无关。
+  - 对照旧 `sdio_driver_bt/bt_hal_plateform.c` 补齐 W1 上电握手（标记 BT SDIO alive、等待 WiFi probe/insmod、`w1_host_wake_w1_req()` 唤醒 WiFi 固件、AON_A15 清理顺序），并设置 `HCI_QUIRK_RESET_ON_CLOSE` 去掉 `hci_dev_open` 阶段重复的 HCI Reset；如仍卡，还需要继续从控制器固件/空口侧定位。
 
 **已知限制/待补齐（对照旧 `aml_hciattach`）**：
 - 尚未实现 efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（未配置 `aml_bt.conf` MAC 时使用随机 22:22 前缀地址）；

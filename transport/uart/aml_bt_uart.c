@@ -1076,7 +1076,15 @@ static int aml_bt_uart_register_hdev(struct aml_bt_uart *u)
         return -ENOMEM;
 
     hdev->bus = HCI_UART;
+    hdev->dev_type = HCI_PRIMARY;
     hci_set_drvdata(hdev, u);
+    /*
+     * hci_uart sets HCI_QUIRK_RESET_ON_CLOSE by default when userspace
+     * (hciattach) has already reset the controller.  We also reset the
+     * controller at the end of aml_bt_uart_fw_init(), so skip the extra
+     * HCI Reset during hci_dev_open() to match the legacy init sequence.
+     */
+    set_bit(HCI_QUIRK_RESET_ON_CLOSE, &hdev->quirks);
     hdev->open = aml_bt_uart_hdev_open;
     hdev->close = aml_bt_uart_hdev_close;
     hdev->flush = aml_bt_uart_hdev_flush;

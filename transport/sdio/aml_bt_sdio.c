@@ -17,6 +17,7 @@
 #include <linux/mmc/card.h>
 #include <linux/firmware.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
 #include <linux/crc32.h>
@@ -1758,6 +1759,112 @@ static int aml_bt_sdio_w1_host_req(struct aml_bt_sdio_data *data,
 }
 
 /*
+ * The vendor BT driver coordinates with the W1 WiFi SDIO common driver
+ * (aml_sdio.ko) before touching the shared BT PMU:
+ *   - mark the BT SDIO driver alive so WiFi unload keeps the SDIO core;
+ *   - wait until WiFi module probing has finished;
+ *   - wake the WiFi firmware through the exported wake callback.
+ * Keep the same ordering and keep the references optional so old/new
+ * module combinations still bind.
+ */
+extern unsigned char (*w1_host_wake_w1_req)(void);
+extern unsigned char w1_wifi_in_insmod;
+extern unsigned char w1_w1_sdio_after_porbe;
+extern void w1_aml_wifi_sdio_power_lock(void);
+extern void w1_aml_wifi_sdio_power_unlock(void);
+extern void w1_set_wifi_bt_sdio_driver_bit(bool is_register, int shift);
+
+#define AML_BT_W1_WIFI_TIMEOUT_MS   5000
+
+static void aml_bt_sdio_w1_set_alive(bool alive)
+{
+    void (*set_bit_fn)(bool, int);
+
+    set_bit_fn = symbol_get(w1_set_wifi_bt_sdio_driver_bit);
+    if (set_bit_fn) {
+        set_bit_fn(alive, 0);
+        symbol_put(w1_set_wifi_bt_sdio_driver_bit);
+    }
+}
+
+static void aml_bt_sdio_w1_wait_wifi_ready(void)
+{
+    unsigned char *in_insmod;
+    unsigned char *after_probe;
+    unsigned long timeout;
+
+    in_insmod = symbol_get(w1_wifi_in_insmod);
+    after_probe = symbol_get(w1_w1_sdio_after_porbe);
+    if (!in_insmod && !after_probe)
+        return;
+
+    timeout = jiffies + msecs_to_jiffies(AML_BT_W1_WIFI_TIMEOUT_MS);
+    while (time_before(jiffies, timeout)) {
+        bool insmod = in_insmod ? READ_ONCE(*in_insmod) : false;
+        bool probed = after_probe ? READ_ONCE(*after_probe) : true;
+
+        if (!insmod && probed)
+            break;
+        msleep(10);
+    }
+
+    if (in_insmod)
+        symbol_put(w1_wifi_in_insmod);
+    if (after_probe)
+        symbol_put(w1_w1_sdio_after_porbe);
+}
+
+static int aml_bt_sdio_w1_wake_wifi(struct aml_bt_dev *dev)
+{
+    unsigned char (**wake_sym)(void);
+    void (*lock_fn)(void);
+    void (*unlock_fn)(void);
+    unsigned long timeout;
+    int ret = 0;
+
+    wake_sym = symbol_get(w1_host_wake_w1_req);
+    if (!wake_sym)
+        return 0;
+
+    lock_fn = symbol_get(w1_aml_wifi_sdio_power_lock);
+    unlock_fn = symbol_get(w1_aml_wifi_sdio_power_unlock);
+
+    if (lock_fn)
+        lock_fn();
+
+    timeout = jiffies + msecs_to_jiffies(AML_BT_W1_WIFI_TIMEOUT_MS);
+    for (;;) {
+        unsigned char (*wake_fn)(void) = READ_ONCE(*wake_sym);
+
+        if (wake_fn && wake_fn()) {
+            ret = 0;
+            break;
+        }
+        if (time_after(jiffies, timeout)) {
+            /* Keep legacy behavior when WiFi module is not loaded. */
+            ret = wake_fn ? -ETIMEDOUT : 0;
+            break;
+        }
+        msleep(10);
+    }
+
+    if (unlock_fn)
+        unlock_fn();
+
+    if (lock_fn)
+        symbol_put(w1_aml_wifi_sdio_power_lock);
+    if (unlock_fn)
+        symbol_put(w1_aml_wifi_sdio_power_unlock);
+    symbol_put(w1_host_wake_w1_req);
+
+    if (ret)
+        aml_bt_warn(dev, "W1: WiFi firmware wake timed out\n");
+    else
+        aml_bt_info(dev, "W1: WiFi firmware wake handshake complete\n");
+    return ret;
+}
+
+/*
  * Port of the vendor config_bt_pmu_reg(BT_PWR_ON) sequence from
  * sdio_driver_bt/bt_hal_plateform.c.  Brings the BT PMU FSM to
  * PMU_ACT_MODE so the boot ROM starts running.
@@ -1765,7 +1872,7 @@ static int aml_bt_sdio_w1_host_req(struct aml_bt_sdio_data *data,
 static int aml_bt_sdio_w1_power_on(struct aml_bt_dev *dev)
 {
     struct aml_bt_sdio_data *data = dev->priv;
-    u32 a12 = 0, a15 = 0, aon = 0;
+    u32 a12 = 0, a15 = 0;
     int i, ret;
 
     aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A12, &a12);
@@ -1777,13 +1884,9 @@ static int aml_bt_sdio_w1_power_on(struct aml_bt_dev *dev)
         return ret;
     }
 
-    /* clear the wake/suspend bits of the AON interface register */
-    if (!aml_bt_sdio_read_word(data, AML_BT_W1_RG_AON_A15, &aon)) {
-        u32 cleared = aon & ~(BIT(31) | BIT(30));
-
-        if (cleared != aon)
-            aml_bt_sdio_write_word(data, AML_BT_W1_RG_AON_A15, cleared);
-    }
+    ret = aml_bt_sdio_w1_wake_wifi(dev);
+    if (ret)
+        return ret;
 
     /* BT work flag && xosc/bbpll/ao_iso/pmu mask */
     ret = aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A14, 0x1f);
@@ -1940,6 +2043,9 @@ static void aml_bt_sdio_w1_start_work(struct work_struct *work)
             aml_bt_warn(dev, "W1: enable BT SDIO func failed: %d\n", ret);
     }
 
+    aml_bt_sdio_w1_set_alive(true);
+    aml_bt_sdio_w1_wait_wifi_ready();
+
     /*
      * The WiFi firmware has to be awake before the BT PMU FSM reacts.
      * WiFi is loaded independently, so retry for a while instead of
@@ -1959,12 +2065,27 @@ static void aml_bt_sdio_w1_start_work(struct work_struct *work)
 
     if (ret) {
         aml_bt_err(dev, "W1: giving up on BT PMU power on: %d\n", ret);
+        aml_bt_sdio_w1_set_alive(false);
         return;
     }
 
+    /* Match the legacy platform probe: clear AON wake/suspend bits after power-on */
+    {
+        u32 aon;
+
+        if (!aml_bt_sdio_read_word(data, AML_BT_W1_RG_AON_A15, &aon)) {
+            u32 cleared = aon & ~(BIT(31) | BIT(30));
+
+            if (cleared != aon)
+                aml_bt_sdio_write_word(data, AML_BT_W1_RG_AON_A15, cleared);
+        }
+    }
+
     ret = aml_bt_uart_start(dev);
-    if (ret)
+    if (ret) {
         aml_bt_err(dev, "W1: UART HCI start failed: %d\n", ret);
+        aml_bt_sdio_w1_set_alive(false);
+    }
 }
 
 /*
@@ -2352,8 +2473,10 @@ static void aml_bt_sdio_remove(struct sdio_func *func)
         aml_bt_info(dev, "SDIO device removed (HCI via UART)\n");
         cancel_delayed_work_sync(&dev->fw_load_work);
         aml_bt_uart_stop();
-        if (dev->platform == AML_BT_W1)
+        if (dev->platform == AML_BT_W1) {
             aml_bt_sdio_w1_power_off(dev);
+            aml_bt_sdio_w1_set_alive(false);
+        }
         sdio_set_drvdata(func, NULL);
         aml_bt_free_dev(dev);
         return;
