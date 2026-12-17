@@ -234,7 +234,9 @@ BT PMU 上电、时钟/复位控制和固件下载，HCI 数据与控制走的�
    (Bus: UART)。
 
 **已修复**：
-- 旧版本出现 `TCI/HCI opcode 0xfef2 timeout` 的根因是 Linux 5.15 `tty_set_ldisc()` 会把 `tty->receive_room` 清 0，tty core 随后把接收长度截断为 0，UART 应答永远到不了驱动。现代码在 ldisc `open` 中恢复 `receive_room = 65536` 并提供 `receive_buf2`，同时打开 tty 后 flush；
+- 旧版本出现 `TCI/HCI opcode 0xfef2 timeout` 有两个叠加根因：
+  1. Linux 5.15 `tty_set_ldisc()` 会把 `tty->receive_room` 清 0，tty core 随后把接收长度截断为 0，UART 应答永远到不了驱动。现代码在 ldisc `open` 中恢复 `receive_room = 65536` 并提供 `receive_buf2`，同时打开 tty 后 flush；
+  2. H4 接收状态机在收到 packet type（`0x04` 等）后把 `rx_need` 重新置 0，导致 payload 第一个字节（event code）就满足 `rx_pos >= rx_need` 而提前结束收包，真正的 event 永远无法聚合完整。现改为以 header 长度初始化 `rx_need`，解析出 payload 长度后再延长到完整包长。
 - 已按平台选择固件名并解析真实裸头（W1/W2/W2L 8 字节，W1U 12 字节 + ADD，W2L 384K ROM）；
 - 已补齐 `0xFC22` wakeup/ManfData 参数；RF 参数使用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`；W1U 的 SDIO ADD patch 由 SDIO 驱动在启动 UART 前下载。
 

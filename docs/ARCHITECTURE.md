@@ -309,7 +309,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 
 已修复（2026-12-17 第二轮）：
 1. 固件格式：`firmware/aml_bt_firmware.*` 已改为真实裸头解析（W1/W2/W2L 8 字节，W1U 12 字节+ADD，W2L 384K ROM）；各传输不再使用虚构 magic/segment 格式。
-2. UART：修复 `tty_set_ldisc()` 清零 `tty->receive_room` 导致 TCI 应答被 tty core 丢弃（`0xfef2` 超时）的根因；按平台选择固件/头解析；补齐 `0xFC22` wakeup/ManfData 参数、W1U 8 字节头兼容判断与流控时序。
+2. UART：修复 `tty_set_ldisc()` 清零 `tty->receive_room` 以及 H4 状态机 `rx_need` 过早完成（`0xfef2` 超时）的根因；按平台选择固件/头解析；补齐 `0xFC22` wakeup/ManfData 参数、W1U 8 字节头兼容判断与流控时序。
 3. SDIO：W1 已移植上电与下电序列；W1U 改为 SDIO 仅下载 ADD patch + UART HCI；W2/W2L 补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 读改写与回读校验；W2/W2L open/close 更新 AON_A24 位。
 4. USB：ring 指针统一为环内偏移；W1U 12 字节头/ADD 偏移修正；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址。
 5. PCIe：补齐下载后寄存器配置、FIFO/TX 队列初始化与 RX ring 偏移处理，修复 `REG_PMU_POWER_CFG` 被写 0。

@@ -10,7 +10,7 @@
 - 核心、传输层、平台层、固件加载、HCI 命令队列、数据通道、PM、DT 模块均已建立并可编译。
 - 已完成与旧驱动的关键对齐（详见 [LEGACY_MODERN_MAPPING.md](./LEGACY_MODERN_MAPPING.md)）：
   - 固件解析改为真实裸头（W1/W2/W2L 8 字节，W1U 12 字节 + ADD，W2L 384K ROM）；
-  - UART 修复 `tty_set_ldisc()` 清零 `receive_room` 导致的 TCI 超时，按平台选择固件/头，补齐 0xFC22 wakeup 参数；
+  - UART 修复 `tty_set_ldisc()` 清零 `receive_room` 以及 H4 状态机 `rx_need` 过早完成导致的 TCI 超时，按平台选择固件/头，补齐 0xFC22 wakeup 参数；
   - SDIO W1 上电/下电、W1U SDIO ADD patch + UART HCI、W2/W2L 下载后寄存器配置与 AON 标志；
   - USB ring 偏移语义、W1U 固件头/ADD、复位与寄存器配置、INIT_FLAG/TX 队列初始化；PCIe 下载后配置与 ring 初始化。
 - 仍存在的缺口：

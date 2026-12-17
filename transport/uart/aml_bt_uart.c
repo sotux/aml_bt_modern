@@ -164,7 +164,6 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
 
             u->rx_type = c;
             u->rx_hdr_exp = 0;
-            u->rx_need = 0;
             u->rx_pos = 0;
             u->rx_skip = false;
 
@@ -183,6 +182,8 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
                 break;
             }
 
+            /* Wait for at least the packet header before completing. */
+            u->rx_need = u->rx_hdr_exp;
             u->rx_active = true;
             continue;
         }
@@ -195,6 +196,9 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
             unsigned int plen = 0;
 
             switch (u->rx_type) {
+            case HCI_COMMAND_PKT:
+                plen = u->rx_buf[2];
+                break;
             case HCI_EVENT_PKT:
                 plen = u->rx_buf[1];
                 break;

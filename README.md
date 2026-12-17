@@ -20,7 +20,7 @@
 - 代码结构：core / transport / platform / firmware / tools / docs 已建立，`Kbuild` 将各源文件编译为独立模块（总源码约 10k 行 C/H）。
 - 已完成的关键对齐：
   - 固件解析改为真实裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），`firmware/aml_bt_firmware.*` 与 USB/SDIO/UART/PCIe 均已按真实格式校验/解析；
-  - UART：修复 `tty_set_ldisc()` 将 `receive_room` 清零导致 TCI 命令永远收不到应答（`0xfef2` 超时）的根因；按平台选择 UART/W1U/W2/W2L 固件并解析头；补齐 `0xFC22` wakeup/ManfData 参数、流控切换顺序、BDADDR 配置；
+  - UART：修复 `tty_set_ldisc()` 将 `receive_room` 清零以及 H4 状态机 `rx_need` 过早完成导致 TCI 命令收不到应答（`0xfef2` 超时）的根因；按平台选择 UART/W1U/W2/W2L 固件并解析头；补齐 `0xFC22` wakeup/ManfData 参数、流控切换顺序、BDADDR 配置；
   - SDIO：W1 分支移植 PMU 上电与下电（`config_bt_pmu_reg`）；W1U 改为 SDIO 仅下载 ADD patch、HCI 走 UART；W2/W2L 按旧驱动补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 的读改写与回读校验，并处理 AON 低功耗标志；
   - USB：ring 指针统一为环内偏移；修正 W1U 12 字节头/ADD 偏移；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 8 个 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址；
   - PCIe：补齐复位/下载后配置、共享 FIFO 初始化与 RX ring 偏移处理；修复 `PMU_POWER_CFG` 被写 0 的问题。
