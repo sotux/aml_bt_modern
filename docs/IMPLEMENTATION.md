@@ -196,6 +196,7 @@ transport probe (usb/sdio/uart/pcie)
   - 模块参数 `flow_control`（默认 1）：为 0 时 UART 切换为 2-wire 模式、不使用 CTS/RTS 硬件流控；可在 `/storage/.config/modprobe.d/aml_bt_uart.conf` 中用 `options aml_bt_uart flow_control=0` 覆盖，用于排查 CTS 流控阻塞。同时补齐 `hdev->stat.byte_rx` 统计。
   - 模块参数 `max_acl_pkts`（默认 0 不限制）：在转发 `HCI_OP_READ_BUFFER_SIZE` 的 Command Complete 前，把控制器上报的 `acl_max_pkt` 截断到该值，用来验证 A2DP 停顿是否与主机一次占满 8 个 ACL buffer 有关（可写 `options aml_bt_uart max_acl_pkts=2` 测试）。
   - 模块参数 `acl_pace_ms`（默认 0 禁用）：诊断用，限制主机连续向 UART 写出的 ACL 包最小间隔；用于验证控制器在 completion 积压后以数毫秒连发导致耳机侧/空口缓冲溢出的假设。
+  - completion gap 日志已补充 UART RX 侧信息（`rx_gap`、`rx_batches`、`rx_batch`），用于区分主机 RX 处理延迟和控制器真的未发 event。
   - 按 `hci_uart` 默认行为设置 `HCI_QUIRK_RESET_ON_CLOSE` 并显式设置 `dev_type=HCI_PRIMARY`：固件初始化末尾已经发送过 HCI Reset，`hci_dev_open()` 初始化阶段不再重复发送 Reset，与旧 `hciattach + hci_uart` 流程一致。
 - 仍需补齐：
   - efuse/`/etc/bluetooth/aml/bt_addr` 持久化 MAC（当前未配置 `aml_bt.conf` MAC 时生成 22:22 前缀随机地址）；
@@ -214,7 +215,10 @@ transport probe (usb/sdio/uart/pcie)
 - W1 BT SDIO 上电与旧 `sdio_driver_bt/bt_hal_plateform.c` 对齐：
   - 通过 `symbol_get` 可选调用 `aml_sdio.ko` 导出的 `w1_set_wifi_bt_sdio_driver_bit()` 标记 BT alive（避免 WiFi 卸载时误注销共享 SDIO 驱动），并等待 `w1_wifi_in_insmod` 清零和 `w1_w1_sdio_after_porbe` 置位；
   - 置 `RG_BT_SDIO_PMU_HOST_REQ bit5` 后，在 `w1_aml_wifi_sdio_power_lock()` 保护下循环调用 `w1_host_wake_w1_req()`，确认 WiFi 固件处于 active 状态后再写 PMU 寄存器（旧驱动同顺序，带 5s 超时保护）；
-  - `AON_A15` bit31/30 的清理移到 PMU 上电完成之后，与旧 platform probe 顺序一致。
+  - `AON_A15` bit31/30 的清理移到 PMU 上电完成之后，与旧 platform probe 顺序一致；
+  - W1/W1U 的 `RG_SDIO_IF_MISC_CTRL (0x5080)` 改为通过 SDIO function 2 访问（旧 `aml_w1_bt_hi_read_word` 经 `hi_read_word -> func2`），function 1 仅用于 `RG_SCFG_FUNC5_BADDR_A (0x8150)` 与 `RG_BT_SDIO_PMU_HOST_REQ (0x231)`；
+  - 读取 BT PMU `A12` 快照的时机移到 `w1_host_wake_w1_req()` 之后，与旧 `config_bt_pmu_reg()` 完全一致；
+  - `aml_sdio.ko` 的 WiFi 协调符号改为 `EXPORT_SYMBOL_GPL`：Linux 5.15 的 `symbol_get()` 对非 `GPL_ONLY` 导出符号直接返回 NULL，原 `EXPORT_SYMBOL` 导致以上握手代码实际上从未执行；同时缺少符号时 `request_module("aml_sdio")` 尝试加载公共 SDIO 驱动并打印日志。
 - **W2 WiFi**：**尚未移植**；现代树中无 `wifi/w2/`，`Kbuild`/CoreELEC `package.mk` 均未构建 W2 WiFi，`firmware/` 中也没有 `wifi_w2_fw_*.bin`/RF 配置。
 - 旧 W2 WiFi 位于 `w2-aml/`，为 fullmac 架构（`aml_drv/fullmac` + `aml_drv/aml_bus`），支持 SDIO/USB/PCIe，构建 `w2.ko` + `w2_comm.ko`，与 W1 vmac 不能简单复制复用。
 - 当前决策：**W2 WiFi 暂不移植**；后续移植范围、所需固件/RF 文件及 CoreELEC 集成步骤记录在 [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)。

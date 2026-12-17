@@ -98,6 +98,10 @@ struct aml_bt_uart {
     u32 tx_zero_writes;
     u32 tx_partial_writes;
     unsigned long acl_pace_next_jiffies;
+    unsigned long last_rx_jiffies;
+    unsigned long rx_gap_ms;
+    u32 rx_batches;
+    u32 rx_last_batch;
 
     /* HCI TX */
     struct sk_buff_head tx_queue;
@@ -233,14 +237,15 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
                 time_after(u->tx_stall_jiffies, u->last_comp_jiffies);
 
             aml_bt_warn(u->bt,
-                        "HCI completion gap %lums: outstanding=%llu tx_acl=%llu comp=%llu tty_buf=%d room=%d txq=%u txskb=%u last_acl_age=%lums zero=%u partial=%u stall_seen=%d stall_age=%lums\n",
+                        "HCI completion gap %lums: outstanding=%llu tx_acl=%llu comp=%llu tty_buf=%d room=%d txq=%u txskb=%u last_acl_age=%lums zero=%u partial=%u stall_seen=%d stall_age=%lums rx_gap=%lums rx_batches=%u rx_batch=%u\n",
                         gap_ms, outstanding, u->tx_acl_done, u->comp_pkts,
                         tty ? tty_chars_in_buffer(tty) : -1,
                         tty ? tty_write_room(tty) : -1,
                         skb_queue_len(&u->tx_queue),
                         u->tx_skb ? u->tx_skb->len : 0,
                         acl_age, u->tx_zero_writes,
-                        u->tx_partial_writes, stall_seen, stall_age);
+                        u->tx_partial_writes, stall_seen, stall_age,
+                        u->rx_gap_ms, u->rx_batches, u->rx_last_batch);
         }
 
         u->comp_pkts += pkts;
@@ -262,6 +267,11 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
     struct hci_dev *hdev = READ_ONCE(u->hdev);
 
     u->rx_bytes += count;
+    u->rx_batches++;
+    u->rx_last_batch = count;
+    u->rx_gap_ms = u->last_rx_jiffies ?
+        jiffies_to_msecs(jiffies - u->last_rx_jiffies) : 0;
+    u->last_rx_jiffies = jiffies;
     if (hdev)
         hdev->stat.byte_rx += count;
     for (i = 0; i < count; i++) {

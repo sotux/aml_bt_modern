@@ -279,7 +279,14 @@ static int aml_bt_sdio_inc_read(struct aml_bt_sdio_data *data,
 
 static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
 {
-    struct sdio_func *reg_func = data->map_func;
+    /*
+     * Legacy W1/W1U access RG_SDIO_IF_MISC_CTRL (0x5080) through SDIO
+     * function 2 (the WiFi register window), while the func5 base-address
+     * register 0x8150 and PMU host-req byte 0x231 live on function 1.
+     */
+    struct sdio_func *reg_func =
+        (data->hci_via_uart && data->sram_func) ?
+        data->sram_func : data->map_func;
     u32 misc;
     int ret;
 
@@ -1776,7 +1783,7 @@ extern void w1_set_wifi_bt_sdio_driver_bit(bool is_register, int shift);
 
 #define AML_BT_W1_WIFI_TIMEOUT_MS   5000
 
-static void aml_bt_sdio_w1_set_alive(bool alive)
+static void aml_bt_sdio_w1_set_alive(struct aml_bt_dev *dev, bool alive)
 {
     void (*set_bit_fn)(bool, int);
 
@@ -1784,19 +1791,32 @@ static void aml_bt_sdio_w1_set_alive(bool alive)
     if (set_bit_fn) {
         set_bit_fn(alive, 0);
         symbol_put(w1_set_wifi_bt_sdio_driver_bit);
+    } else if (alive) {
+        aml_bt_info(dev, "W1: WiFi SDIO alive helper unavailable\n");
     }
 }
 
-static void aml_bt_sdio_w1_wait_wifi_ready(void)
+static void aml_bt_sdio_w1_wait_wifi_ready(struct aml_bt_dev *dev)
 {
     unsigned char *in_insmod;
     unsigned char *after_probe;
     unsigned long timeout;
+    bool requested = false;
 
     in_insmod = symbol_get(w1_wifi_in_insmod);
     after_probe = symbol_get(w1_w1_sdio_after_porbe);
-    if (!in_insmod && !after_probe)
+    if ((!in_insmod || !after_probe) && !requested) {
+        requested = true;
+        request_module("aml_sdio");
+        if (!in_insmod)
+            in_insmod = symbol_get(w1_wifi_in_insmod);
+        if (!after_probe)
+            after_probe = symbol_get(w1_w1_sdio_after_porbe);
+    }
+    if (!in_insmod && !after_probe) {
+        aml_bt_info(dev, "W1: WiFi SDIO core symbols unavailable, skipping wait\n");
         return;
+    }
 
     timeout = jiffies + msecs_to_jiffies(AML_BT_W1_WIFI_TIMEOUT_MS);
     while (time_before(jiffies, timeout)) {
@@ -1823,8 +1843,10 @@ static int aml_bt_sdio_w1_wake_wifi(struct aml_bt_dev *dev)
     int ret = 0;
 
     wake_sym = symbol_get(w1_host_wake_w1_req);
-    if (!wake_sym)
+    if (!wake_sym) {
+        aml_bt_info(dev, "W1: WiFi wake callback unavailable, skipping wake\n");
         return 0;
+    }
 
     lock_fn = symbol_get(w1_aml_wifi_sdio_power_lock);
     unlock_fn = symbol_get(w1_aml_wifi_sdio_power_unlock);
@@ -1875,8 +1897,6 @@ static int aml_bt_sdio_w1_power_on(struct aml_bt_dev *dev)
     u32 a12 = 0, a15 = 0;
     int i, ret;
 
-    aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A12, &a12);
-
     /* keep the shared WiFi/BT SDIO block alive */
     ret = aml_bt_sdio_w1_host_req(data, 0, BIT(5));
     if (ret) {
@@ -1887,6 +1907,9 @@ static int aml_bt_sdio_w1_power_on(struct aml_bt_dev *dev)
     ret = aml_bt_sdio_w1_wake_wifi(dev);
     if (ret)
         return ret;
+
+    /* Legacy reads the PMU snapshot only after the WiFi wake handshake. */
+    aml_bt_sdio_read_word(data, AML_BT_W1_RG_BT_PMU_A12, &a12);
 
     /* BT work flag && xosc/bbpll/ao_iso/pmu mask */
     ret = aml_bt_sdio_write_word(data, AML_BT_W1_RG_BT_PMU_A14, 0x1f);
@@ -2043,8 +2066,8 @@ static void aml_bt_sdio_w1_start_work(struct work_struct *work)
             aml_bt_warn(dev, "W1: enable BT SDIO func failed: %d\n", ret);
     }
 
-    aml_bt_sdio_w1_set_alive(true);
-    aml_bt_sdio_w1_wait_wifi_ready();
+    aml_bt_sdio_w1_set_alive(dev, true);
+    aml_bt_sdio_w1_wait_wifi_ready(dev);
 
     /*
      * The WiFi firmware has to be awake before the BT PMU FSM reacts.
@@ -2065,7 +2088,7 @@ static void aml_bt_sdio_w1_start_work(struct work_struct *work)
 
     if (ret) {
         aml_bt_err(dev, "W1: giving up on BT PMU power on: %d\n", ret);
-        aml_bt_sdio_w1_set_alive(false);
+        aml_bt_sdio_w1_set_alive(dev, false);
         return;
     }
 
@@ -2084,7 +2107,7 @@ static void aml_bt_sdio_w1_start_work(struct work_struct *work)
     ret = aml_bt_uart_start(dev);
     if (ret) {
         aml_bt_err(dev, "W1: UART HCI start failed: %d\n", ret);
-        aml_bt_sdio_w1_set_alive(false);
+        aml_bt_sdio_w1_set_alive(dev, false);
     }
 }
 
@@ -2224,6 +2247,12 @@ static int aml_bt_sdio_probe_w1(struct sdio_func *func)
     if (ret)
         return ret;
 
+    /* W1 HCI is registered by the UART transport, not the SDIO core dev. */
+    if (dev->hdev) {
+        hci_free_dev(dev->hdev);
+        dev->hdev = NULL;
+    }
+
     sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data), GFP_KERNEL);
     if (!sdio_data) {
         aml_bt_free_dev(dev);
@@ -2317,6 +2346,15 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         ret = aml_bt_alloc_dev(&func->dev, AML_BT_W1, &dev);
     if (ret)
         return ret;
+
+    if (dev->platform == AML_BT_W1U ||
+        (id && id->vendor == SDIO_VENDOR_ID_AML_EFUSE)) {
+        /* W1U HCI is registered by the UART transport. */
+        if (dev->hdev) {
+            hci_free_dev(dev->hdev);
+            dev->hdev = NULL;
+        }
+    }
 
     if (dev->platform == AML_BT_W2L)
         strlcpy(dev->fw_name, "aml/w2l_bt_15p4_fw_uart.bin",
@@ -2475,7 +2513,7 @@ static void aml_bt_sdio_remove(struct sdio_func *func)
         aml_bt_uart_stop();
         if (dev->platform == AML_BT_W1) {
             aml_bt_sdio_w1_power_off(dev);
-            aml_bt_sdio_w1_set_alive(false);
+            aml_bt_sdio_w1_set_alive(dev, false);
         }
         sdio_set_drvdata(func, NULL);
         aml_bt_free_dev(dev);

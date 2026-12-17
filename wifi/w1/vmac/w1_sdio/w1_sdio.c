@@ -1470,18 +1470,18 @@ void  w1_aml_w1_sdio_exit(void)
 //EXPORT_SYMBOL(w1_aml_w1_sdio_exit);
 
 EXPORT_SYMBOL(w1_w1_sdio_driver_insmoded);
-EXPORT_SYMBOL(w1_wifi_in_insmod);
+EXPORT_SYMBOL_GPL(w1_wifi_in_insmod);
 EXPORT_SYMBOL(w1_wifi_in_rmmod);
-EXPORT_SYMBOL(w1_w1_sdio_after_porbe);
-EXPORT_SYMBOL(w1_host_wake_w1_req);
+EXPORT_SYMBOL_GPL(w1_w1_sdio_after_porbe);
+EXPORT_SYMBOL_GPL(w1_host_wake_w1_req);
 EXPORT_SYMBOL(w1_host_suspend_req);
 EXPORT_SYMBOL(w1_host_resume_req);
 EXPORT_SYMBOL(w1_wifi_sdio_access);
 EXPORT_SYMBOL(w1_wifi_irq_enable);
 EXPORT_SYMBOL(w1_wifi_hal_probe_done);
 
-EXPORT_SYMBOL(w1_aml_wifi_sdio_power_lock);
-EXPORT_SYMBOL(w1_aml_wifi_sdio_power_unlock);
+EXPORT_SYMBOL_GPL(w1_aml_wifi_sdio_power_lock);
+EXPORT_SYMBOL_GPL(w1_aml_wifi_sdio_power_unlock);
 /*w1_set_wifi_bt_sdio_driver_bit() is used to determine whether to unregister sdio power driver.
   *Only when w1_sdio_wifi_bt_alive is 0, then call w1_aml_w1_sdio_exit().
 */
@@ -1500,7 +1500,7 @@ void w1_set_wifi_bt_sdio_driver_bit(bool is_register, int shift)
     }
     AML_W1_BT_WIFI_MUTEX_OFF();
 }
-EXPORT_SYMBOL(w1_set_wifi_bt_sdio_driver_bit);
+EXPORT_SYMBOL_GPL(w1_set_wifi_bt_sdio_driver_bit);
 EXPORT_SYMBOL(w1_g_w1_hwif_sdio);
 EXPORT_SYMBOL(w1_g_w1_hif_ops);
 
