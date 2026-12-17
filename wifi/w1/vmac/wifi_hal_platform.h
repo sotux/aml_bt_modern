@@ -44,6 +44,7 @@ extern char * aml_wifi_get_vif1_name(void);
 extern int aml_wifi_get_vif0_opmode(void);
 extern int aml_wifi_get_vif1_opmode(void);
 extern unsigned int aml_wifi_get_con_mode(void);
+extern int aml_wifi_get_bt_coexist(void);
 extern unsigned int aml_wifi_get_platform_verid(void);
 extern char *aml_wifi_get_bus_type(void);
 extern char *aml_wifi_get_fw_type(void);

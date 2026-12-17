@@ -208,6 +208,7 @@ transport probe (usb/sdio/uart/pcie)
 ### 3.5 WiFi 驱动栈现状
 
 - **W1 WiFi**：已存在于 `wifi/w1/`（从 `w1-aml/project_w1` 复制并适配，约 200 个文件），由 `wifi/w1/vmac/Makefile` 构建 `aml_sdio.ko` 和 `vlsicomm.ko`。
+  - `vlsicomm` 模块参数 `bt_coexist`（默认 1）：设为 0 时 WiFi 驱动不再向 WiFi 固件下发 `phy_set_coexist_en(1)`（`cfg_wifi_bt_coexist_support=0`），用于隔离 WiFi/BT 共存仲裁对蓝牙 A2DP 的影响；WiFi 固件本身仍加载，以保证 BT PMU 上电正常（黑名单 `vlsicomm` 会导致 BT 无法启用）。
 - **W2 WiFi**：**尚未移植**；现代树中无 `wifi/w2/`，`Kbuild`/CoreELEC `package.mk` 均未构建 W2 WiFi，`firmware/` 中也没有 `wifi_w2_fw_*.bin`/RF 配置。
 - 旧 W2 WiFi 位于 `w2-aml/`，为 fullmac 架构（`aml_drv/fullmac` + `aml_drv/aml_bus`），支持 SDIO/USB/PCIe，构建 `w2.ko` + `w2_comm.ko`，与 W1 vmac 不能简单复制复用。
 - 当前决策：**W2 WiFi 暂不移植**；后续移植范围、所需固件/RF 文件及 CoreELEC 集成步骤记录在 [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)。

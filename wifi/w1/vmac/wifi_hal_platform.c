@@ -795,6 +795,7 @@ static int vif1opmode = -1;
 static char *vmac0 = "wlan0";
 static char *vmac1 = "p2p-dev-wlan0";
 static unsigned int con_mode = ((1 << WIFINET_M_STA) | (1 << WIFINET_M_P2P_DEV));
+static int bt_coexist = 1;
 static int en_rf_test = 0;
 
 static char *plt_ver = NULL;
@@ -925,6 +926,11 @@ char *aml_wifi_get_vif1_name(void)
 unsigned int aml_wifi_get_con_mode(void)
 {
     return con_mode;
+}
+
+int aml_wifi_get_bt_coexist(void)
+{
+    return bt_coexist;
 }
 
 void aml_wifi_set_con_mode(void *wifimac)
@@ -1090,6 +1096,8 @@ module_param(vif1opmode, int, S_IRUGO);
 module_param(vmac0, charp, S_IRUGO);
 module_param(vmac1, charp, S_IRUGO);
 module_param(con_mode, int, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+module_param(bt_coexist, int, 0644);
+MODULE_PARM_DESC(bt_coexist, "Enable WiFi/BT coexistence arbitration (default: 1)");
 module_param(plt_ver, charp, S_IRUGO);
 module_param(sdblksize, int, S_IRUGO);
 module_param(en_rf_test, int, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
