@@ -55,6 +55,12 @@
 | **[LEGACY_HCI_AND_PM.md](./LEGACY_HCI_AND_PM.md)** | HCI 数据面、RC 列表、功耗管理、恢复机制、调试与共存驱动 | 2026-12-17 |
 | **[LEGACY_MODERN_MAPPING.md](./LEGACY_MODERN_MAPPING.md)** | 旧实现到 `aml_bt_modern` 的映射与差异/坑点清单 | 2026-12-17 |
 
+### 固件逆向分析（新增）
+
+| 文档 | 说明 | 更新日期 |
+|------|------|---------|
+| **[W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md)** | W1 蓝牙固件 `w1_bt_fw_uart.bin` 逆向分析：镜像布局、启动流程、HCI 分发、UART/ACL 通路与 A2DP 停顿线索 | 2026-12-18 |
+
 ### 项目进度文档
 
 | 文档 | 说明 | 更新日期 |
