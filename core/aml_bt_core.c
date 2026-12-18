@@ -339,7 +339,7 @@ err:
 	aml_bt_warn(dev, "failed to register 15.4 coex devices: %d\n", ret);
 	return ret;
 }
-EXPORT_SYMBOL(aml_bt_coex_init);
+EXPORT_SYMBOL_GPL(aml_bt_coex_init);
 
 void aml_bt_coex_cleanup(struct aml_bt_dev *dev)
 {
@@ -361,7 +361,7 @@ void aml_bt_coex_cleanup(struct aml_bt_dev *dev)
 	dev->coex = NULL;
 	kfree(c);
 }
-EXPORT_SYMBOL(aml_bt_coex_cleanup);
+EXPORT_SYMBOL_GPL(aml_bt_coex_cleanup);
 
 int aml_bt_coex_rx_15p4(struct aml_bt_dev *dev, const u8 *packet, u32 len)
 {
@@ -387,7 +387,7 @@ int aml_bt_coex_rx_15p4(struct aml_bt_dev *dev, const u8 *packet, u32 len)
 	wake_up_interruptible(thread ? &c->thread_wq : &c->zigbee_wq);
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_coex_rx_15p4);
+EXPORT_SYMBOL_GPL(aml_bt_coex_rx_15p4);
 
 static ssize_t bt_logctrl_show(struct device *d,
 			       struct device_attribute *attr, char *buf)
@@ -504,7 +504,7 @@ int aml_bt_sysfs_register(struct aml_bt_dev *dev)
 	device_create_file(dev->dev, &dev_attr_bt_logctrl);
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_sysfs_register);
+EXPORT_SYMBOL_GPL(aml_bt_sysfs_register);
 
 
 /**
@@ -588,7 +588,7 @@ int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
     *out_dev = dev;
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_alloc_dev);
+EXPORT_SYMBOL_GPL(aml_bt_alloc_dev);
 
 static int aml_bt_hex_byte(const char *p)
 {
@@ -753,7 +753,7 @@ int aml_bt_load_config(struct aml_bt_dev *dev)
                 dev->config.system);
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_load_config);
+EXPORT_SYMBOL_GPL(aml_bt_load_config);
 
 /**
  * aml_bt_free_dev - Free and cleanup a Bluetooth device
@@ -794,7 +794,7 @@ void aml_bt_free_dev(struct aml_bt_dev *dev)
         hci_free_dev(dev->hdev);
     }
 }
-EXPORT_SYMBOL(aml_bt_free_dev);
+EXPORT_SYMBOL_GPL(aml_bt_free_dev);
 
 /**
  * aml_bt_open - HCI device open callback
@@ -841,7 +841,7 @@ int aml_bt_open(struct hci_dev *hdev)
 
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_open);
+EXPORT_SYMBOL_GPL(aml_bt_open);
 
 /**
  * aml_bt_close - HCI device close callback
@@ -866,7 +866,7 @@ int aml_bt_close(struct hci_dev *hdev)
 
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_close);
+EXPORT_SYMBOL_GPL(aml_bt_close);
 
 int aml_bt_setup(struct hci_dev *hdev)
 {
@@ -876,13 +876,13 @@ int aml_bt_setup(struct hci_dev *hdev)
 		return -ENODEV;
 	return aml_bt_dev_reset(dev);
 }
-EXPORT_SYMBOL(aml_bt_setup);
+EXPORT_SYMBOL_GPL(aml_bt_setup);
 
 int aml_bt_shutdown(struct hci_dev *hdev)
 {
 	return aml_bt_close(hdev);
 }
-EXPORT_SYMBOL(aml_bt_shutdown);
+EXPORT_SYMBOL_GPL(aml_bt_shutdown);
 
 int aml_bt_flush(struct hci_dev *hdev)
 {
@@ -894,7 +894,7 @@ int aml_bt_flush(struct hci_dev *hdev)
 	skb_queue_purge(&dev->tx_queue);
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_flush);
+EXPORT_SYMBOL_GPL(aml_bt_flush);
 
 static int aml_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 {
@@ -969,7 +969,7 @@ int aml_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
     kfree_skb(skb);
     return -ENODEV;
 }
-EXPORT_SYMBOL(aml_bt_send);
+EXPORT_SYMBOL_GPL(aml_bt_send);
 
 /**
  * aml_bt_register_device - Register device with HCI core
@@ -1043,7 +1043,7 @@ int aml_bt_register_device(struct aml_bt_dev *dev)
 
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_register_device);
+EXPORT_SYMBOL_GPL(aml_bt_register_device);
 
 /**
  * aml_bt_unregister_device - Unregister device from HCI core
@@ -1070,7 +1070,7 @@ int aml_bt_unregister_device(struct aml_bt_dev *dev)
 
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_unregister_device);
+EXPORT_SYMBOL_GPL(aml_bt_unregister_device);
 
 /**
  * aml_bt_dev_reset - Reset the Bluetooth device
@@ -1114,7 +1114,7 @@ int aml_bt_dev_reset(struct aml_bt_dev *dev)
 
     return ret;
 }
-EXPORT_SYMBOL(aml_bt_dev_reset);
+EXPORT_SYMBOL_GPL(aml_bt_dev_reset);
 
 /**
  * aml_bt_load_firmware - Load firmware from filesystem
@@ -1148,7 +1148,7 @@ int aml_bt_load_firmware(struct aml_bt_dev *dev)
 
     return 0;
 }
-EXPORT_SYMBOL(aml_bt_load_firmware);
+EXPORT_SYMBOL_GPL(aml_bt_load_firmware);
 
 /**
  * aml_bt_release_firmware - Release loaded firmware
@@ -1162,7 +1162,7 @@ void aml_bt_release_firmware(struct aml_bt_dev *dev)
         aml_bt_dbg(dev, "Firmware released\n");
     }
 }
-EXPORT_SYMBOL(aml_bt_release_firmware);
+EXPORT_SYMBOL_GPL(aml_bt_release_firmware);
 
 /**
  * aml_bt_irq_handler - Interrupt handler
@@ -1207,7 +1207,7 @@ irqreturn_t aml_bt_irq_handler(int irq, void *data)
 
     return IRQ_HANDLED;
 }
-EXPORT_SYMBOL(aml_bt_irq_handler);
+EXPORT_SYMBOL_GPL(aml_bt_irq_handler);
 
 static int __init aml_bt_core_init(void)
 {

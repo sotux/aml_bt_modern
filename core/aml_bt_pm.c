@@ -62,7 +62,7 @@ int aml_bt_pm_init(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_pm_init);
+EXPORT_SYMBOL_GPL(aml_bt_pm_init);
 
 /**
  * aml_bt_pm_cleanup - Cleanup power management
@@ -80,7 +80,7 @@ void aml_bt_pm_cleanup(struct aml_bt_dev *dev)
 
 	aml_bt_dbg(dev, "Power management cleaned up\n");
 }
-EXPORT_SYMBOL(aml_bt_pm_cleanup);
+EXPORT_SYMBOL_GPL(aml_bt_pm_cleanup);
 
 /**
  * aml_bt_enter_sleep - Enter sleep mode
@@ -136,7 +136,7 @@ int aml_bt_enter_sleep(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_enter_sleep);
+EXPORT_SYMBOL_GPL(aml_bt_enter_sleep);
 
 /**
  * aml_bt_exit_sleep - Exit sleep mode
@@ -192,7 +192,7 @@ int aml_bt_exit_sleep(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_exit_sleep);
+EXPORT_SYMBOL_GPL(aml_bt_exit_sleep);
 
 /**
  * aml_bt_set_power_state - Set power state
@@ -233,7 +233,7 @@ int aml_bt_set_power_state(struct aml_bt_dev *dev,
 
 	return ret;
 }
-EXPORT_SYMBOL(aml_bt_set_power_state);
+EXPORT_SYMBOL_GPL(aml_bt_set_power_state);
 
 /**
  * aml_bt_get_power_state - Get power state
@@ -254,7 +254,7 @@ enum aml_bt_power_state aml_bt_get_power_state(struct aml_bt_dev *dev)
 
 	return state;
 }
-EXPORT_SYMBOL(aml_bt_get_power_state);
+EXPORT_SYMBOL_GPL(aml_bt_get_power_state);
 
 /**
  * aml_bt_wakeup_irq - Handle wakeup interrupt
@@ -275,7 +275,7 @@ int aml_bt_wakeup_irq(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_wakeup_irq);
+EXPORT_SYMBOL_GPL(aml_bt_wakeup_irq);
 
 /**
  * aml_bt_sleep_timeout_handler - Sleep timeout handler
@@ -312,7 +312,7 @@ int aml_bt_suspend(struct device *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_suspend);
+EXPORT_SYMBOL_GPL(aml_bt_suspend);
 
 /**
  * aml_bt_resume - System resume
@@ -342,7 +342,7 @@ int aml_bt_resume(struct device *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_resume);
+EXPORT_SYMBOL_GPL(aml_bt_resume);
 
 /**
  * aml_bt_runtime_suspend - Runtime suspend
@@ -351,7 +351,7 @@ int aml_bt_runtime_suspend(struct device *dev)
 {
 	return aml_bt_suspend(dev);
 }
-EXPORT_SYMBOL(aml_bt_runtime_suspend);
+EXPORT_SYMBOL_GPL(aml_bt_runtime_suspend);
 
 /**
  * aml_bt_runtime_resume - Runtime resume
@@ -360,7 +360,7 @@ int aml_bt_runtime_resume(struct device *dev)
 {
 	return aml_bt_resume(dev);
 }
-EXPORT_SYMBOL(aml_bt_runtime_resume);
+EXPORT_SYMBOL_GPL(aml_bt_runtime_resume);
 
 /**
  * aml_bt_pm_get_stats - Get PM statistics
@@ -383,7 +383,7 @@ int aml_bt_pm_get_stats(struct aml_bt_dev *dev, u64 *sleep_ms,
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_pm_get_stats);
+EXPORT_SYMBOL_GPL(aml_bt_pm_get_stats);
 
 /* Power management operations */
 const struct dev_pm_ops aml_bt_pm_ops = {
@@ -392,7 +392,7 @@ const struct dev_pm_ops aml_bt_pm_ops = {
 	.runtime_suspend = aml_bt_runtime_suspend,
 	.runtime_resume = aml_bt_runtime_resume,
 };
-EXPORT_SYMBOL(aml_bt_pm_ops);
+EXPORT_SYMBOL_GPL(aml_bt_pm_ops);
 
 MODULE_DESCRIPTION("Amlogic Bluetooth Power Management");
 MODULE_AUTHOR("AML Bluetooth Team");

@@ -106,6 +106,7 @@ WiFi 模块由 CoreELEC `package.mk` 单独在 `wifi/w1/vmac` 下编译；如改
 - 配置键名和位域必须与旧驱动一致；新增/修改配置时同步更新 `struct aml_bt_config`、解析逻辑、默认值和文档。
 - 涉及寄存器/共享内存地址时注明来源旧文件或 `docs/LEGACY_*.md`，避免魔法数无依据。
 - 不要在驱动中引入阻塞操作到原子上下文；使用已有的锁/队列/工作队列约定。
+- 所有模块导出符号统一使用 `EXPORT_SYMBOL_GPL`；Linux 5.15 的 `symbol_get()` 仅接受 `GPL_ONLY` 导出符号，使用 `EXPORT_SYMBOL` 会导致跨模块动态获取返回 NULL。
 - 修改行为后同步更新相关文档（`README.md`、`docs/ARCHITECTURE.md`、`docs/IMPLEMENTATION.md`、`docs/LEGACY_MODERN_MAPPING.md`）。
 
 ## 8. 提交与 CoreELEC 集成

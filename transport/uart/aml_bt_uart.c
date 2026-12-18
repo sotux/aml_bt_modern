@@ -1831,7 +1831,7 @@ bool aml_bt_uart_ready(void)
 {
     return aml_bt_uart_global != NULL;
 }
-EXPORT_SYMBOL(aml_bt_uart_ready);
+EXPORT_SYMBOL_GPL(aml_bt_uart_ready);
 
 int aml_bt_uart_start(struct aml_bt_dev *dev)
 {
@@ -1900,7 +1900,7 @@ err:
     kfree(u);
     return ret;
 }
-EXPORT_SYMBOL(aml_bt_uart_start);
+EXPORT_SYMBOL_GPL(aml_bt_uart_start);
 
 void aml_bt_uart_stop(void)
 {
@@ -1940,7 +1940,7 @@ void aml_bt_uart_stop(void)
 
     kfree(u);
 }
-EXPORT_SYMBOL(aml_bt_uart_stop);
+EXPORT_SYMBOL_GPL(aml_bt_uart_stop);
 
 static int __init aml_bt_uart_init(void)
 {

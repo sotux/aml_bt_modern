@@ -1397,7 +1397,7 @@ void *w1_aml_mem_prealloc(int section, unsigned long size)
                 return NULL;
     }
 }
-EXPORT_SYMBOL(w1_aml_mem_prealloc);
+EXPORT_SYMBOL_GPL(w1_aml_mem_prealloc);
 
 static int aml_init_wlan_mem(void)
 {
@@ -1453,7 +1453,7 @@ err_out:
 
     return err;
 }
-EXPORT_SYMBOL(w1_aml_w1_sdio_init);
+EXPORT_SYMBOL_GPL(w1_aml_w1_sdio_init);
 
 void  w1_aml_w1_sdio_exit(void)
 {
@@ -1467,18 +1467,18 @@ void  w1_aml_w1_sdio_exit(void)
     for (i = 0; i < ARRAY_SIZE(sdio_dma_buf); i++)
         kfree(sdio_dma_buf[i]);
 }
-//EXPORT_SYMBOL(w1_aml_w1_sdio_exit);
+//EXPORT_SYMBOL_GPL(w1_aml_w1_sdio_exit);
 
-EXPORT_SYMBOL(w1_w1_sdio_driver_insmoded);
+EXPORT_SYMBOL_GPL(w1_w1_sdio_driver_insmoded);
 EXPORT_SYMBOL_GPL(w1_wifi_in_insmod);
-EXPORT_SYMBOL(w1_wifi_in_rmmod);
+EXPORT_SYMBOL_GPL(w1_wifi_in_rmmod);
 EXPORT_SYMBOL_GPL(w1_w1_sdio_after_porbe);
 EXPORT_SYMBOL_GPL(w1_host_wake_w1_req);
-EXPORT_SYMBOL(w1_host_suspend_req);
-EXPORT_SYMBOL(w1_host_resume_req);
-EXPORT_SYMBOL(w1_wifi_sdio_access);
-EXPORT_SYMBOL(w1_wifi_irq_enable);
-EXPORT_SYMBOL(w1_wifi_hal_probe_done);
+EXPORT_SYMBOL_GPL(w1_host_suspend_req);
+EXPORT_SYMBOL_GPL(w1_host_resume_req);
+EXPORT_SYMBOL_GPL(w1_wifi_sdio_access);
+EXPORT_SYMBOL_GPL(w1_wifi_irq_enable);
+EXPORT_SYMBOL_GPL(w1_wifi_hal_probe_done);
 
 EXPORT_SYMBOL_GPL(w1_aml_wifi_sdio_power_lock);
 EXPORT_SYMBOL_GPL(w1_aml_wifi_sdio_power_unlock);
@@ -1501,8 +1501,8 @@ void w1_set_wifi_bt_sdio_driver_bit(bool is_register, int shift)
     AML_W1_BT_WIFI_MUTEX_OFF();
 }
 EXPORT_SYMBOL_GPL(w1_set_wifi_bt_sdio_driver_bit);
-EXPORT_SYMBOL(w1_g_w1_hwif_sdio);
-EXPORT_SYMBOL(w1_g_w1_hif_ops);
+EXPORT_SYMBOL_GPL(w1_g_w1_hwif_sdio);
+EXPORT_SYMBOL_GPL(w1_g_w1_hif_ops);
 
 static int aml_w1_sdio_insmod(void)
 {

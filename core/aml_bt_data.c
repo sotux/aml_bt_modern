@@ -52,7 +52,7 @@ int aml_bt_data_chan_add(struct aml_bt_dev *dev, u16 handle,
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_data_chan_add);
+EXPORT_SYMBOL_GPL(aml_bt_data_chan_add);
 
 /**
  * aml_bt_data_chan_remove - Remove ACL channel
@@ -81,7 +81,7 @@ int aml_bt_data_chan_remove(struct aml_bt_dev *dev, u16 handle)
 	spin_unlock_irq(&dev->acl_channels_lock);
 	return -ENOENT;
 }
-EXPORT_SYMBOL(aml_bt_data_chan_remove);
+EXPORT_SYMBOL_GPL(aml_bt_data_chan_remove);
 
 /**
  * aml_bt_data_send_acl - Send ACL data
@@ -110,7 +110,7 @@ int aml_bt_data_send_acl(struct aml_bt_dev *dev, struct sk_buff *skb)
 	kfree_skb(skb);
 	return -ENODEV;
 }
-EXPORT_SYMBOL(aml_bt_data_send_acl);
+EXPORT_SYMBOL_GPL(aml_bt_data_send_acl);
 
 /**
  * aml_bt_data_recv_acl - Receive ACL data
@@ -151,7 +151,7 @@ int aml_bt_data_recv_acl(struct aml_bt_dev *dev, struct sk_buff *skb)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_data_recv_acl);
+EXPORT_SYMBOL_GPL(aml_bt_data_recv_acl);
 
 /**
  * aml_bt_data_send_sco - Send SCO audio frame
@@ -179,7 +179,7 @@ int aml_bt_data_send_sco(struct aml_bt_dev *dev, struct sk_buff *skb)
 	kfree_skb(skb);
 	return -ENODEV;
 }
-EXPORT_SYMBOL(aml_bt_data_send_sco);
+EXPORT_SYMBOL_GPL(aml_bt_data_send_sco);
 
 /**
  * aml_bt_data_recv_sco - Receive SCO audio frame
@@ -206,7 +206,7 @@ int aml_bt_data_recv_sco(struct aml_bt_dev *dev, struct sk_buff *skb)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_data_recv_sco);
+EXPORT_SYMBOL_GPL(aml_bt_data_recv_sco);
 
 /**
  * aml_bt_data_get_chan_stats - Get channel statistics
@@ -239,7 +239,7 @@ int aml_bt_data_get_chan_stats(struct aml_bt_dev *dev, u16 handle,
 	spin_unlock_irq(&dev->acl_channels_lock);
 	return -ENOENT;
 }
-EXPORT_SYMBOL(aml_bt_data_get_chan_stats);
+EXPORT_SYMBOL_GPL(aml_bt_data_get_chan_stats);
 
 /**
  * aml_bt_data_clear_stats - Clear channel statistics
@@ -270,7 +270,7 @@ int aml_bt_data_clear_stats(struct aml_bt_dev *dev, u16 handle)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_data_clear_stats);
+EXPORT_SYMBOL_GPL(aml_bt_data_clear_stats);
 
 /**
  * aml_bt_data_cleanup - Cleanup all data channels
@@ -292,7 +292,7 @@ void aml_bt_data_cleanup(struct aml_bt_dev *dev)
 
 	aml_bt_dbg(dev, "Data channels cleaned up\n");
 }
-EXPORT_SYMBOL(aml_bt_data_cleanup);
+EXPORT_SYMBOL_GPL(aml_bt_data_cleanup);
 
 MODULE_DESCRIPTION("Amlogic Bluetooth Data Packet Processing");
 MODULE_AUTHOR("AML Bluetooth Team");

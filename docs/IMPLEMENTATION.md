@@ -64,6 +64,8 @@ transport/: usb/aml_bt_usb.c   sdio/aml_bt_sdio.c
 | `platform/aml_bt_w1.ko` / `aml_bt_w2.ko` / `aml_bt_w2l.ko` | `platform/aml_bt_w*.c` | 平台识别/配置；`dev->base=NULL`，残留 MMIO/DMA 代码不执行 |
 | `firmware/aml_bt_firmware.ko` | `firmware/aml_bt_firmware.c` | 固件加载/校验框架（已支持真实裸头与平台固件名） |
 
+> 模块间导出符号统一使用 `EXPORT_SYMBOL_GPL`，确保其它 GPL 模块通过 `symbol_get()` 获取符号时可用；Linux 5.15 的 `__symbol_get()` 会拒绝非 `GPL_ONLY` 符号。
+
 ### 1.2 关键数据结构
 
 `struct aml_bt_dev`（`core/aml_bt.h`）包含：

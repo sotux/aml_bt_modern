@@ -45,7 +45,7 @@ const struct of_device_id aml_bt_of_match_table[] = {
 	{ .compatible = "amlogic, aml-bt", .data = (void *)(long)AML_BT_W1 },
 	{},
 };
-EXPORT_SYMBOL(aml_bt_of_match_table);
+EXPORT_SYMBOL_GPL(aml_bt_of_match_table);
 
 /**
  * aml_bt_get_platform_type - Parse platform type
@@ -91,7 +91,7 @@ int aml_bt_get_platform_type(struct device_node *node)
 	pr_err("No matching platform type found\n");
 	return -ENODEV;
 }
-EXPORT_SYMBOL(aml_bt_get_platform_type);
+EXPORT_SYMBOL_GPL(aml_bt_get_platform_type);
 
 /**
  * aml_bt_get_firmware_name - Get firmware filename
@@ -116,7 +116,7 @@ int aml_bt_get_firmware_name(struct device_node *node, char *name,
 	strlcpy(name, fw_name, size);
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_get_firmware_name);
+EXPORT_SYMBOL_GPL(aml_bt_get_firmware_name);
 
 /**
  * aml_bt_get_clk_rate - Get clock rate
@@ -132,7 +132,7 @@ unsigned long aml_bt_get_clk_rate(struct device_node *node)
 
 	return rate ? rate : 24000000;
 }
-EXPORT_SYMBOL(aml_bt_get_clk_rate);
+EXPORT_SYMBOL_GPL(aml_bt_get_clk_rate);
 
 /**
  * aml_bt_get_irq - Get interrupt number
@@ -156,7 +156,7 @@ int aml_bt_get_irq(struct device_node *node, struct aml_bt_dev *dev)
 
 	return irq;
 }
-EXPORT_SYMBOL(aml_bt_get_irq);
+EXPORT_SYMBOL_GPL(aml_bt_get_irq);
 
 /**
  * aml_bt_get_gpio - Get GPIO descriptor
@@ -179,7 +179,7 @@ struct gpio_desc *aml_bt_get_gpio(struct device *dev, const char *name)
 
 	return gd;
 }
-EXPORT_SYMBOL(aml_bt_get_gpio);
+EXPORT_SYMBOL_GPL(aml_bt_get_gpio);
 
 /**
  * aml_bt_get_clk - Get clock handle
@@ -202,7 +202,7 @@ struct clk *aml_bt_get_clk(struct device *dev, const char *name)
 
 	return clk;
 }
-EXPORT_SYMBOL(aml_bt_get_clk);
+EXPORT_SYMBOL_GPL(aml_bt_get_clk);
 
 static void aml_bt_report_key(struct aml_bt_dev *dev, unsigned int keycode,
 			      const char *name)
@@ -241,7 +241,7 @@ int aml_bt_handle_wake_keys(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_handle_wake_keys);
+EXPORT_SYMBOL_GPL(aml_bt_handle_wake_keys);
 
 int aml_bt_input_init(struct aml_bt_dev *dev)
 {
@@ -284,7 +284,7 @@ int aml_bt_input_init(struct aml_bt_dev *dev)
 	dev->input_registered = true;
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_input_init);
+EXPORT_SYMBOL_GPL(aml_bt_input_init);
 
 void aml_bt_input_cleanup(struct aml_bt_dev *dev)
 {
@@ -300,7 +300,7 @@ void aml_bt_input_cleanup(struct aml_bt_dev *dev)
 		dev->input_dev = NULL;
 	}
 }
-EXPORT_SYMBOL(aml_bt_input_cleanup);
+EXPORT_SYMBOL_GPL(aml_bt_input_cleanup);
 
 static void aml_bt_wake_work(struct work_struct *work)
 {
@@ -406,7 +406,7 @@ int aml_bt_init_wakeup_irq(struct aml_bt_dev *dev)
 							    "aml_bt_wakeup");
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_init_wakeup_irq);
+EXPORT_SYMBOL_GPL(aml_bt_init_wakeup_irq);
 
 void aml_bt_cleanup_wakeup_irq(struct aml_bt_dev *dev)
 {
@@ -429,7 +429,7 @@ void aml_bt_cleanup_wakeup_irq(struct aml_bt_dev *dev)
 	if (dev->dev)
 		device_init_wakeup(dev->dev, false);
 }
-EXPORT_SYMBOL(aml_bt_cleanup_wakeup_irq);
+EXPORT_SYMBOL_GPL(aml_bt_cleanup_wakeup_irq);
 
 int aml_bt_sync_rc_list(struct aml_bt_dev *dev, bool clear)
 {
@@ -451,7 +451,7 @@ int aml_bt_sync_rc_list(struct aml_bt_dev *dev, bool clear)
 	}
 	return dev->write_mem(dev, addr, (const u8 *)list, sizeof(list));
 }
-EXPORT_SYMBOL(aml_bt_sync_rc_list);
+EXPORT_SYMBOL_GPL(aml_bt_sync_rc_list);
 
 /**
  * aml_bt_parse_dt - Parse device tree
@@ -536,7 +536,7 @@ int aml_bt_parse_dt(struct device_node *node, struct aml_bt_dev *dev)
 	aml_bt_info(dev, "Device tree parsing complete\n");
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_parse_dt);
+EXPORT_SYMBOL_GPL(aml_bt_parse_dt);
 
 MODULE_DESCRIPTION("Amlogic Bluetooth Device Tree Support");
 MODULE_AUTHOR("AML Bluetooth Team");

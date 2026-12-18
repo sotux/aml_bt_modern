@@ -54,7 +54,7 @@ int aml_bt_cmd_queue_init(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_cmd_queue_init);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_queue_init);
 
 /**
  * aml_bt_cmd_queue_cleanup - Cleanup command queue
@@ -90,7 +90,7 @@ void aml_bt_cmd_queue_cleanup(struct aml_bt_dev *dev)
 
 	aml_bt_dbg(dev, "Command queue cleaned up\n");
 }
-EXPORT_SYMBOL(aml_bt_cmd_queue_cleanup);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_queue_cleanup);
 
 /**
  * aml_bt_cmd_send - Send HCI command
@@ -186,7 +186,7 @@ int aml_bt_cmd_send(struct aml_bt_dev *dev, struct sk_buff *skb, u8 flags)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_cmd_send);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_send);
 
 /**
  * aml_bt_cmd_send_sync - Send command synchronously
@@ -218,7 +218,7 @@ int aml_bt_cmd_send_sync(struct aml_bt_dev *dev, struct sk_buff *skb,
 
 	return dev->cmd_result;
 }
-EXPORT_SYMBOL(aml_bt_cmd_send_sync);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_send_sync);
 
 /**
  * aml_bt_cmd_process_event - Process HCI event
@@ -284,7 +284,7 @@ int aml_bt_cmd_process_event(struct aml_bt_dev *dev, u8 event_code,
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_cmd_process_event);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_process_event);
 
 /**
  * aml_bt_cmd_get_status - Get queue status
@@ -306,7 +306,7 @@ int aml_bt_cmd_get_status(struct aml_bt_dev *dev, u16 *pending,
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_cmd_get_status);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_get_status);
 
 /**
  * aml_bt_cmd_timeout_handler - Timeout handler
@@ -363,7 +363,7 @@ int aml_bt_cmd_timeout_check(struct aml_bt_dev *dev)
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_cmd_timeout_check);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_timeout_check);
 
 /**
  * aml_bt_cmd_cancel - Cancel command by opcode
@@ -407,7 +407,7 @@ int aml_bt_cmd_cancel(struct aml_bt_dev *dev, u16 opcode)
 	spin_unlock_irq(&q->lock);
 	return -ENOENT;
 }
-EXPORT_SYMBOL(aml_bt_cmd_cancel);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_cancel);
 
 /**
  * aml_bt_cmd_cancel_all - Cancel all pending commands
@@ -444,7 +444,7 @@ void aml_bt_cmd_cancel_all(struct aml_bt_dev *dev)
 
 	aml_bt_dbg(dev, "All commands cancelled\n");
 }
-EXPORT_SYMBOL(aml_bt_cmd_cancel_all);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_cancel_all);
 
 /**
  * aml_bt_cmd_get_stats - Get queue statistics
@@ -467,7 +467,7 @@ int aml_bt_cmd_get_stats(struct aml_bt_dev *dev, u32 *sent,
 
 	return 0;
 }
-EXPORT_SYMBOL(aml_bt_cmd_get_stats);
+EXPORT_SYMBOL_GPL(aml_bt_cmd_get_stats);
 
 MODULE_DESCRIPTION("Amlogic Bluetooth HCI Command Processing");
 MODULE_AUTHOR("AML Bluetooth Team");
