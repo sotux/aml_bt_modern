@@ -17,6 +17,8 @@
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
+struct input_dev;
+
 /* Driver version */
 #define AML_BT_VERSION          "5.15.1-modern"
 #define AML_BT_DRIVER_NAME      "aml_bt"
@@ -117,6 +119,10 @@ struct aml_bt_dev {
     struct gpio_desc *btwakeup_gpio;
     struct gpio_desc *hostwake_gpio;
     int wake_irq;
+    bool wake_irq_requested;
+    bool wake_work_initialized;
+    struct input_dev *input_dev;
+    bool input_registered;
     struct wakeup_source *wakeup_source;
     struct work_struct wake_work;
     struct aml_bt_config config;
@@ -160,11 +166,21 @@ struct aml_bt_dev {
     
     /* Platform-specific data */
     void *priv;
+    void *coex;
 
     /* Transport callbacks */
     int (*open)(struct aml_bt_dev *dev);
     int (*close)(struct aml_bt_dev *dev);
     int (*send)(struct aml_bt_dev *dev, struct sk_buff *skb);
+
+    /* Optional register and shared-memory access for AON/PMU and RC list */
+    int (*read_reg)(struct aml_bt_dev *dev, u32 addr, u32 *val);
+    int (*write_reg)(struct aml_bt_dev *dev, u32 addr, u32 val);
+    int (*read_mem)(struct aml_bt_dev *dev, u32 addr, u8 *buf, u32 len);
+    int (*write_mem)(struct aml_bt_dev *dev, u32 addr, const u8 *buf, u32 len);
+    int (*transport_suspend)(struct aml_bt_dev *dev);
+    int (*transport_resume)(struct aml_bt_dev *dev);
+    int (*send_15p4)(struct aml_bt_dev *dev, struct sk_buff *skb);
 };
 
 /* Transport callbacks */
@@ -195,6 +211,18 @@ void aml_bt_free_dev(struct aml_bt_dev *dev);
 /* Power management */
 int aml_bt_suspend(struct device *dev);
 int aml_bt_resume(struct device *dev);
+
+/* Device-tree, wakeup key and input helpers */
+int aml_bt_init_wakeup_irq(struct aml_bt_dev *dev);
+void aml_bt_cleanup_wakeup_irq(struct aml_bt_dev *dev);
+int aml_bt_input_init(struct aml_bt_dev *dev);
+void aml_bt_input_cleanup(struct aml_bt_dev *dev);
+int aml_bt_handle_wake_keys(struct aml_bt_dev *dev);
+int aml_bt_sync_rc_list(struct aml_bt_dev *dev, bool clear);
+int aml_bt_coex_init(struct aml_bt_dev *dev);
+void aml_bt_coex_cleanup(struct aml_bt_dev *dev);
+int aml_bt_coex_rx_15p4(struct aml_bt_dev *dev, const u8 *packet, u32 len);
+int aml_bt_sysfs_register(struct aml_bt_dev *dev);
 
 /* Firmware loading */
 int aml_bt_load_firmware(struct aml_bt_dev *dev);

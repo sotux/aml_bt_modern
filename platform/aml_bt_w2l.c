@@ -341,31 +341,19 @@ static int aml_bt_w2l_probe(struct platform_device *pdev)
     platform_set_drvdata(pdev, dev);
     g_w2l_dev = dev;
 
-    /* Get register resources */
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-    if (!res) {
-        dev_err(&pdev->dev, "No memory resource found\n");
-        return -ENODEV;
-    }
+    dev->base = NULL;
+    if (res)
+        dev_warn(&pdev->dev,
+                 "Ignoring platform MMIO resource; use transport register access\n");
+    else
+        dev_info(&pdev->dev, "SDIO/USB/PCIe transport mode\n");
 
-    dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-    if (!dev->base) {
-        dev_err(&pdev->dev, "Failed to map register memory\n");
-        return -ENOMEM;
-    }
-
-    dev->config.reg_base = dev->base;
-    dev->config.reg_phys = res->start;
-
-    /* Get interrupt resource */
     res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-    if (!res) {
-        dev_err(&pdev->dev, "No interrupt resource found\n");
-        return -ENODEV;
+    if (res) {
+        dev->irq = res->start;
+        dev->config.irq = dev->irq;
     }
-
-    dev->irq = res->start;
-    dev->config.irq = dev->irq;
     dev->config.type = AML_BT_PLATFORM_W2L;
 
     /* Initialize clock */
@@ -373,20 +361,21 @@ static int aml_bt_w2l_probe(struct platform_device *pdev)
     if (ret)
         return ret;
 
-    /* Initialize power management */
-    ret = aml_bt_w2l_init_power(dev);
-    if (ret)
-        goto err_clock;
-
-    /* Initialize interrupt handling */
-    ret = aml_bt_w2l_init_interrupt(dev);
-    if (ret)
-        goto err_clock;
-
-    /* Enable W2L-specific features */
-    aml_bt_w2l_enable_hw_accel(dev);
-    aml_bt_w2l_enable_dma(dev);
-    aml_bt_w2l_enable_cache(dev);
+    if (dev->base) {
+        ret = aml_bt_w2l_init_power(dev);
+        if (ret)
+            goto err_clock;
+    }
+    if (dev->base && dev->irq) {
+        ret = aml_bt_w2l_init_interrupt(dev);
+        if (ret)
+            goto err_clock;
+    }
+    if (dev->base) {
+        aml_bt_w2l_enable_hw_accel(dev);
+        aml_bt_w2l_enable_dma(dev);
+        aml_bt_w2l_enable_cache(dev);
+    }
 
     dev_info(&pdev->dev, "W2L platform probe successful (features: 0x%08x)\n",
              dev->features);
@@ -413,8 +402,8 @@ static int aml_bt_w2l_remove(struct platform_device *pdev)
 
     dev_info(&pdev->dev, "Removing Amlogic Bluetooth W2L platform\n");
 
-    /* Disable interrupt */
-    free_irq(dev->irq, dev);
+    if (dev->base && dev->irq)
+        free_irq(dev->irq, dev);
 
     /* Disable clock */
     if (dev->clk) {
@@ -444,6 +433,8 @@ static int aml_bt_w2l_suspend(struct platform_device *pdev, pm_message_t state)
         return 0;
 
     dev_dbg(&pdev->dev, "Suspending W2L platform\n");
+    if (!dev->base)
+        return 0;
 
     /* Set to sleep power mode */
     aml_bt_w2l_set_bits(dev, AML_W2L_REG_POWER_CTRL, 0x3, 0x1);
@@ -465,6 +456,8 @@ static int aml_bt_w2l_resume(struct platform_device *pdev)
         return 0;
 
     dev_dbg(&pdev->dev, "Resuming W2L platform\n");
+    if (!dev->base)
+        return 0;
 
     /* Set back to active power mode */
     aml_bt_w2l_set_bits(dev, AML_W2L_REG_POWER_CTRL, 0x3, 0x2);

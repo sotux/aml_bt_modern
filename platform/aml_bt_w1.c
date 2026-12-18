@@ -298,21 +298,17 @@ static int aml_bt_w1_probe(struct platform_device *pdev)
     platform_set_drvdata(pdev, dev);
     g_w1_dev = dev;
 
-    /* Get register resources */
+    /*
+     * Register access is transport-owned (SDIO/USB/PCIe).  Mapping a
+     * platform MMIO resource here would touch unrelated SoC registers.
+     */
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-    if (res) {
-        dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-        if (!dev->base)
-            dev_warn(&pdev->dev, "Failed to map register memory; continuing\n");
-    } else {
-        dev_warn(&pdev->dev, "No memory resource found; SDIO/USB transport mode\n");
-        dev->base = NULL;
-    }
-
-    if (res) {
-        dev->config.reg_base = dev->base;
-        dev->config.reg_phys = res->start;
-    }
+    dev->base = NULL;
+    if (res)
+        dev_warn(&pdev->dev,
+                 "Ignoring platform MMIO resource; use transport register access\n");
+    else
+        dev_info(&pdev->dev, "SDIO/USB transport mode\n");
 
     /* Get interrupt resource */
     res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
@@ -371,12 +367,10 @@ static int aml_bt_w1_remove(struct platform_device *pdev)
 
     dev_info(&pdev->dev, "Removing Amlogic Bluetooth W1 platform\n");
 
-    /* Cancel any pending work */
-    cancel_work_sync(&dev->irq_work);
-
-    /* Disable interrupt */
-    if (dev->irq)
+    if (dev->base && dev->irq) {
+        cancel_work_sync(&dev->irq_work);
         free_irq(dev->irq, dev);
+    }
 
     /* Disable clock */
     if (dev->clk) {

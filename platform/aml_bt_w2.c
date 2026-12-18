@@ -271,20 +271,13 @@ static int aml_bt_w2_probe(struct platform_device *pdev)
     platform_set_drvdata(pdev, dev);
     g_w2_dev = dev;
 
-    /* Get register resources */
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-    if (res) {
-        dev->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-        if (!dev->base)
-            dev_warn(&pdev->dev, "Failed to map register memory; continuing\n");
-    } else {
-        dev_warn(&pdev->dev, "No memory resource found; SDIO/USB transport mode\n");
-    }
-
-    if (res) {
-        dev->config.reg_base = dev->base;
-        dev->config.reg_phys = res->start;
-    }
+    dev->base = NULL;
+    if (res)
+        dev_warn(&pdev->dev,
+                 "Ignoring platform MMIO resource; use transport register access\n");
+    else
+        dev_info(&pdev->dev, "SDIO/USB transport mode\n");
 
     /* Get interrupt resource */
     res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
@@ -339,8 +332,8 @@ static int aml_bt_w2_remove(struct platform_device *pdev)
 
     dev_info(&pdev->dev, "Removing Amlogic Bluetooth W2 platform\n");
 
-    /* Disable interrupt */
-    free_irq(dev->irq, dev);
+    if (dev->base && dev->irq)
+        free_irq(dev->irq, dev);
 
     /* Disable clock */
     if (dev->clk) {
@@ -370,6 +363,8 @@ static int aml_bt_w2_suspend(struct platform_device *pdev, pm_message_t state)
         return 0;
 
     dev_dbg(&pdev->dev, "Suspending W2 platform\n");
+    if (!dev->base)
+        return 0;
 
     /* Set to sleep power mode */
     aml_bt_w2_set_bits(dev, AML_W2_REG_POWER_CTRL,
@@ -393,6 +388,8 @@ static int aml_bt_w2_resume(struct platform_device *pdev)
         return 0;
 
     dev_dbg(&pdev->dev, "Resuming W2 platform\n");
+    if (!dev->base)
+        return 0;
 
     /* Set back to active power mode */
     aml_bt_w2_set_bits(dev, AML_W2_REG_POWER_CTRL,

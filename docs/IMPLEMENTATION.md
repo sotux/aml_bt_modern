@@ -13,11 +13,13 @@
   - UART 修复 `tty_set_ldisc()` 清零 `receive_room` 以及 H4 状态机 `rx_need` 过早完成导致的 TCI 超时，按平台选择固件/头，补齐 0xFC22 wakeup 参数；
   - SDIO W1 上电/下电、W1U SDIO ADD patch + UART HCI、W2/W2L 下载后寄存器配置与 AON 标志；
   - USB ring 偏移语义、W1U 固件头/ADD、复位与寄存器配置、INIT_FLAG/TX 队列初始化；PCIe 下载后配置与 ring 初始化。
-- 仍存在的缺口：
-  - combo 芯片 BT PMU/AON 寄存器只能通过传输层命令访问；`platform/aml_bt_w*.c` 仍是旧 SoC MMIO 模型；
-  - SDIO/USB 系统 suspend/resume 与 WiFi `bus_suspend_cnt` 握手、GPIO 按键上报未实现；
-  - UART efuse/持久化 MAC、15.4/coex 与字符设备未实现；USB W2 私有 CBW 细节、W2L 15.4 RX 未实现；
-  - 真实硬件细节以 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)、[LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md) 和各传输文档为准。
+- 第三轮已补齐：
+  - 核心：`read_reg/write_reg/read_mem/write_mem` 与 PM 回调；`input_btrcu` 输入设备与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee` 与 `aml_rclist`/`bt_logctrl` sysfs；
+  - SDIO/USB/PCIe：suspend/resume（W2/W2L 弱引用 WiFi `w2_g_wifi_pm` 握手、A24/A52/A17/PMU 唤醒）、W2L 15.4 RX/TX、USB sink_mode 动态轮询与 CBW inline 可选路径；
+  - UART：`HCI_15P4_PKT` 分帧分流、APCF 配置下发、W1U `/dev/stpbt` 触发；
+  - 平台层：移除旧 SoC 虚构 MMIO 寄存器访问。
+- 仍需实机验证：W2 CBW `BT_INTR_TRANS_FLAG`/`rxrd` 协议与 `cbw_inline`、URB 异步数据面、W2L 15.4 记录对齐、PCIe/WiFi 公共驱动协同及各平台实际 suspend/resume。
+- 真实硬件细节以 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)、[LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md) 和各传输文档为准。
 
 ---
 
@@ -135,7 +137,7 @@ transport probe (usb/sdio/uart/pcie)
 - 匹配表：`aml,w1-bt`, `aml,w1u-bt`, `aml,w2-bt`, `aml,w2l-bt`；
 - 属性：`aml,platform`（w1/w1u/w2/w2l）、`aml,firmware`、`aml,clk-rate`、`aml,power-domain`、`interrupts`、`clocks`（`core`/`peripheral`）、`reset-gpios`、`enable-gpios`/`bt_en-gpios`、`btwakeup-gpios`、`hostwake-gpios`；
 - `aml_bt_parse_dt()` 设置 `dev->platform/irq/clk_*/gpio*`，并为 `btwakeup` 注册下降沿 IRQ → `aml_bt_wakeup_isr()` → `aml_bt_wake_work()` + `wakeup_source`；
-- 旧驱动 DT 节点名 `aml_bt` + `btwakeup-gpios`（`of_find_node_by_name`）；现代兼容性需确保 DTS 使用上述 compatible/属性。旧驱动唤醒后还会读取 `RG_AON_A17` bit5/6 上报 `KEY_POWER`/`KEY_NETFLIX`，现代尚未实现。
+- 旧驱动 DT 节点名 `aml_bt` + `btwakeup-gpios`（`of_find_node_by_name`）；现代已兼容该节点属性并注册 `input_btrcu` 输入设备，唤醒后读取 `RG_AON_A17(0xf00044)` bit5/6、清位并上报 `KEY_POWER`/`KEY_NETFLIX(468)`。
 
 ---
 
@@ -153,12 +155,13 @@ transport probe (usb/sdio/uart/pcie)
   - 端点：W1/W1U 使用 EP1；W2/W2L 使用 EP2；
   - W1U 固件刷写使用 `WF_SRAM_RFU_ADDR=0x938000` 中转：写 SRAM → `DRIVER_FW_STATUS(0x93d7fc) bit0=1` → `CMD_OTHER_CMD` 发目标地址/长度 → 等 FW 清 bit0；W2/W2L 直接写目标 SRAM。
 - 共享内存地址、ring 记录格式、TX 8 槽位描述符（prio/handle/status）见 [LEGACY_TRANSPORT_USB.md](./LEGACY_TRANSPORT_USB.md)。
-- 现代流程：`probe` 注册 HCI；`open` 复位保持/加载固件并配置寄存器 → `aml_bt_usb_init_rings()`（INIT_FLAG、RX/CMD 零指针、8 TX 队列描述符）→ 启动 CPU → 启动 20ms `poll_work`；`send` 入 `tx_queue` → `tx_work` 写 CMD FIFO/TX 槽/15.4 FIFO；`poll_work` 用环内偏移解析 type/event/data ring → `hci_recv_frame()`；`close` 停止 work/清队列。
+- 现代流程：`probe` 注册 HCI；`open` 复位保持/加载固件并配置寄存器 → `aml_bt_usb_init_rings()`（INIT_FLAG、RX/CMD 零指针、8 TX 队列描述符）→ 启动 CPU → 启动动态 poll（普通 8ms / sink_mode 1ms，`poll_ms` 可覆盖）；`send` 入 `tx_queue` → `tx_work` 写 CMD FIFO/TX 槽/15.4 FIFO；`poll_work` 用环内偏移解析 type/event/data ring → `hci_recv_frame()`；`close` 停止 work/清队列。
 - 已修正：
   - ring 指针统一为环内偏移（不再与绝对基址混用）；
   - W1U 12 字节头/ADD 偏移、RFU 中转下载（chunk 长度与状态轮询）、W1U/W2 复位保持与下载后寄存器配置（`PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59`/`DF_A194`/`FW_MODE`）；
   - `DRIVER_FW_STATUS INIT_FLAG` 与 8 TX 队列描述符初始化；W2L 15.4 TX FIFO 基址修正为 `0x703000`。
-- 仍需补齐：W2 `BT_INTR_TRANS_FLAG` / `rxrd` 确认 / CBW 内联数据细节；W2L 15.4 RX；URB pool 目前未用于数据面（仍为轮询）。
+- 第三轮补齐：`cbw_inline` 可选 CBW reserved 内联数据（W2/ep2，<401 字节，`resv[479]/[480]=0xff`）；`meta+20` 解析 `sink_mode` 动态轮询（8ms / 1ms，`poll_ms` 可覆盖）；W2L 15.4 RX (`0x702000`, meta+8/+28) 与 TX (`0x703000`, meta+40/+44) 接入；USB `suspend/resume/reset_resume` 接入核心 PM。
+- 仍需实机验证：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 由 WiFi 公共驱动携带，BT 侧未强制启用；URB pool 仍未用于数据面（仍为轮询）。
 
 ### 3.2 SDIO（`transport/sdio/aml_bt_sdio.c`）
 
@@ -175,7 +178,7 @@ transport probe (usb/sdio/uart/pcie)
   - W2/W2L：`open()` 使能 func1/5/7、`sdio_claim_irq`、更新 `AON_A24`（置 bit24，清 bit26/27）、加载固件（通过 func2 随机 RAM 窗口 + `RG_SCFG_FUNC2_BADDR_A(0x8040)` 分块下载并回读 memcmp，按平台写 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59`）、`aml_bt_sdio_init_rings()`、启动 20ms poll work；
   - `send()`：CMD 写 CMD FIFO（W1U `0x93c260`/2048，W2/W2L `0x518000`/4096，r/w 指针 `0x93b060/64` 或 `0x510000/04`）；ACL/SCO 入 `tx_queue`；W2L 15.4 写 `0x73000` FIFO 与 `0x514028/0x51402c` 指针；
   - `close()`：取消 work、清 TX 队列、release IRQ、W2/W2L 清 `AON_A24 bit24`；不 disable func1/5，因与 WiFi 共享。
-- 仍需补齐：系统 suspend/resume 与 WiFi `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 按键（`RG_AON_A17` bit5/6）与 input 上报；W2L 15.4 SDIO 路径。
+- 第三轮补齐：挂载 `aml_bt_pm_ops`；W1U suspend/resume 维护 `AON_A52` bit26；W2/W2L 弱引用 `w2_g_wifi_pm` 检查/等待 `bus_suspend_cnt`，suspend 写 rclist + `AON_A24` bit26=1/bit25=0，resume 置 bit25、检测 PMU 睡眠并 `wake_fw`、等 `A17` bit29 清零、清 rclist；W2L open 清 `AON_A16` bit28；15.4 RX/TX FIFO 按旧 W2L 布局实现（TX 基址修正为 `0x703000`）。
 
 ### 3.3 UART（`transport/uart/aml_bt_uart.c`）
 
@@ -190,7 +193,7 @@ transport probe (usb/sdio/uart/pcie)
   - 按平台选择固件名并解析真实头（W1/W2/W2L 8 字节，W1U 12 字节含 ADD 偏移与 `0x0cc0006f` 兼容判断，W2L 384K ROM）；
   - 波特率切换按旧时序关流控 115200 → 4M → 开流控，再写 `0xa70014=0x01000000`（bit24 置位，旧代码字节为 `00 00 00 01`）、`0xf03050=0` 并回读；
   - 补齐 `0xFC22` wakeup/ManfData（W1U 使用 `W1UManfData` + `Manfcnt` 按位选择，W2/W2L 使用默认 APCF 参数，W1 按旧流程不下发）；
-  - RF 参数采用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`（与旧 `hw_config_set_rf_params` 一致）；W1U SDIO 由 SDIO 侧先行下载 ADD patch，UART 不再依赖 `/dev/stpbt`。
+  - RF 参数采用配置中的 `BtAntenna`/`BtSink` 写 `0xf03040`（与旧 `hw_config_set_rf_params` 一致）；W1U SDIO 由 SDIO 侧先行下载 ADD patch，UART 在固件初始化前打开/关闭 `/dev/stpbt` 以兼容旧触发流程（节点不存在时静默跳过）。
   - HCI TX 路径按 `hci_ldisc.c` 方式实现 tty 部分写续传：保存未写完的 `tx_skb`，设置 `TTY_DO_WRITE_WAKEUP`，在 ldisc `write_wakeup` 中重新调度 `tx_work`；不再在 UART xmit ring 满时丢弃 ACL/SCO 包。RX 回调处理完后调用 `tty_unthrottle`。
   - 实时诊断：收到 `HCI_EV_NUM_COMP_PKTS` 时统计主机已提交 ACL 数与控制器完成数；若连续 completion 间隔超过 100ms 且仍有在途 ACL，打印 `HCI completion gap`，同时输出 `tty_buf`/`room`/`txq`/`txskb`、最近 ACL 提交年龄、`tty->ops->write()` 返回 0/部分写入次数及最近 TX 阻塞年龄，用于区分控制器空口停顿和主机 UART TX 阻塞。
   - 模块参数 `flow_control`（默认 1）：为 0 时 UART 切换为 2-wire 模式、不使用 CTS/RTS 硬件流控；可在 `/storage/.config/modprobe.d/aml_bt_uart.conf` 中用 `options aml_bt_uart flow_control=0` 覆盖，用于排查 CTS 流控阻塞。同时补齐 `hdev->stat.byte_rx` 统计。
@@ -206,14 +209,16 @@ transport probe (usb/sdio/uart/pcie)
   - 模块参数 `uart_baud`（默认 4000000）：动态改写 TCI `0xfef2` 的 UART 模式寄存器（`0x00a30128`，40MHz 时钟）并切换本地 tty 波特率，支持 1M/2M/3M/4M 用于排查 4M UART 时序/固件问题。
   - 按 `hci_uart` 默认行为设置 `HCI_QUIRK_RESET_ON_CLOSE` 并显式设置 `dev_type=HCI_PRIMARY`：固件初始化末尾已经发送过 HCI Reset，`hci_dev_open()` 初始化阶段不再重复发送 Reset，与旧 `hciattach + hci_uart` 流程一致。
   - BDADDR 优先级：`aml_bt.conf` 中配置的 MAC → W1 eFuse BT MAC（`word2[31:16]` + `word3`，对应旧 `AML_IWP_GET_BT_MAC`，由 `aml_bt_sdio_w1_read_efuse_mac()` 经 SDIO func5 访问 `0xf04000` eFuse 控制器读取）→ `/etc/bluetooth/aml/bt_addr` → CoreELEC `/storage/.config/bt_addr` → 生成 22:22 前缀随机地址并写回持久化文件。
-- 仍需补齐：
-  - 15.4/coex（`hci_uart_proto "AML"`、HCI_15P4_PKT 分流、`/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`）。
+- 第三轮补齐：
+  - H4 RX 解析支持 `HCI_15P4_PKT(0x10)`（4 字节头，长度字段偏移 2/3 加 2），按首字节 `0xFA`/`0xF5` 分流到核心提供的 `/dev/aml_thread`、`/dev/aml_zigbee`；字符设备写按 H4 类型经 `send_15p4` 回到 UART TX 队列（保留 pacing/部分写续传）。
+  - `0xFC22` 参数优先使用 `aml_bt.conf` 的 `APCF_config_manf_data`/`ManfData`（支持 `0122FC` 头或裸 payload）；W1U 仍优先 `W1UManfData`+`Manfcnt` 分组；W1U 固件下载前打开/关闭 `/dev/stpbt` 触发 SDIO ADD patch。
+  - `/dev/bt_logctrl` 以传输设备 sysfs 属性提供，读写 `RG_AON_A59` bit[1:0]（经 `read_reg/write_reg`）。
 
 ### 3.4 PCIe（`transport/pci/aml_bt_pcie.c`）
 
 - W2/W2L PCIe（VID `0x1F35`，PID `0x0602/0x0642/...`）；BAR0/2/4 映射。
 - 旧 `w2_pcie_bt.c` 流程：reset 保持 `0x70007→1ms→0x40004`；逐字写 ICCM/DCCM 并读回校验；配置 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59`；`REG_DEV_RESET=0`，50ms 后采 `REG_FW_PC(0x200034)` 三次。
-- 现代实现已补齐：下载后同一组寄存器配置、共享 FIFO 指针清零、8 TX 队列初始化、`REG_DEV_RESET=0` 启动 CPU、RX ring 按偏移解析并回写读指针；BAR 地址窗口仍需在实机确认。
+- 现代实现已补齐：下载后同一组寄存器配置、共享 FIFO 指针清零、8 TX 队列初始化、`REG_DEV_RESET=0` 启动 CPU、RX ring 按偏移解析并回写读指针；第三轮增加寄存器/共享内存回调与 suspend/resume（A24/A52、PMU 睡眠唤醒、A17 bit29 等待、RC list 同步），并挂载 `aml_bt_pm_ops`；BAR 地址窗口仍需在实机确认。
 
 ### 3.5 WiFi 驱动栈现状
 

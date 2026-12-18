@@ -74,10 +74,10 @@
     - **指针语义（已核对旧驱动）**：固件指针寄存器保存的是环内偏移（0..size-1）。旧驱动 `gdsl_fifo_init()` 将 `r/w` 初始化为 0，`gdsl_fifo_get_data()/copy_data()` 用 `base_addr + offset` 访问，并用 `& 0xff`/`& 0x1fff` 掩码写回。
     - 现代 USB `aml_bt_usb_open()` 读到 `r==0` 时把 `rx_type_r/rx_event_r/rx_data_r` 改成 SRAM 绝对基址（`rx_event_base` 等），但 `meta+32/+36/+16` 读到的 type_w/event_w/data_w 仍是（或可能是）固件写入的偏移；`aml_bt_usb_ring_diff()` 直接做差会导致下溢/错位。需像现代 SDIO 一样统一使用环内偏移并在 `ring_next` 中使用 `base=0`，或在读写时统一加上 base 归一化。
     - 现代 `read_pointers` 写回到 `rx_event_base`（16 字节），与旧驱动一致。
-    - 现代 poll_work 固定 20ms，旧驱动正常 8ms/sink 1ms 且根据 sink_mode 动态调整；现代未实现 sink_mode 解析（`meta+20`）。
+    - 旧驱动正常 8ms/sink 1ms 且根据 sink_mode 动态调整；现代已在第三轮实现 `meta+20` 解析与动态 poll（`poll_ms` 可覆盖）。
     - 现代 type_ring 使用 `(type_off + i) & (size-1)` 假定 size 为 2 的幂（256 可以，但通用性需用模运算）。
     - 现代 ACL record 解析假定 record header 为 8 字节、handle 在 +4、len 在 +6；旧驱动 W1U/W2 的数据格式需对照（旧 `gdsl_read_data`/`process_data_to_skb` 解析为 4 字节对齐，头部布局可能不同），需要实测确认。
-    - W2L 15.4 未实现（现代注释已标 unsupported）。
+    - W2L 15.4 已在第三轮实现 RX/TX FIFO 与 coex 分流（见第 5 节）。
     - 现代 WD TX 命令/ACL 队列：检查是否实现了旧驱动 8 个 TX 队列 + prio/status 三元组更新（`aml_bt_usb_tx_work`/`send_hci_cmd` 需核对）；W1U 的 CMD FIFO 读/写指针地址应为 `0x93b060/0x93b064`（现代 open 正确使用）但 `AML_BT_W1_CMD_BASE=0x93c260` 与 2024 版 0x93c000 不同，应使用旧 `w1u_usb_bt.c` 的 0x93c260。
     - 现代 USB `open()` 中直接读取 meta 并在 load_firmware 后立即访问 SRAM，旧驱动还需要 `DRIVER_FW_STATUS (0x93d7fc/0x5101fc)` 的 INIT_FLAG 握手与 TX 队列初始化（写 128 字节队列状态区）。
 
@@ -112,7 +112,7 @@
 - 现代 `core/aml_bt_hci.c` 实现了命令队列/超时管理（最多 10 条），旧驱动没有独立命令队列（直接 FIFO 写）。新命令队列需确保不重复发送或与固件流控一致（旧驱动由固件 TX queue/status 管理 ACL，不管理 HCI cmd 的完成事件匹配；BlueZ 自己管理 cmd 超时）。
 - 现代 `core/aml_bt_core.c` 配置解析 `aml_bt_parse_config_line()` 需覆盖旧配置所有键及 `ManfData`/`W1UManfData`/`APCF_config_manf_data`，检查默认 `system`（W2 SDIO 默认 1、其它 0）等差异。
 - 现代 `core/aml_bt_dt.c`：DT 使用 `aml_bt_wake_work` + `aml_bt_wakeup_isr`（下降沿），但：
-  - 旧驱动唤醒后需读取 `RG_AON_A17` bit5/6 上报 `KEY_POWER`/`KEY_NETFLIX`（通过 input 设备 `input_btdrv`），现代只做 wakeup_source 唤醒，未实现按键读取/input 注册；
+  - 旧驱动唤醒后读取 `RG_AON_A17` bit5/6 上报 `KEY_POWER`/`KEY_NETFLIX`（input 设备 `input_btrcu`）；现代已在第三轮实现按键读取/input 注册（见第 5 节）；
   - 旧驱动 DT 节点名 `aml_bt` + 属性 `btwakeup-gpios`，现代 `aml_bt_get_platform_type()` 的 compatible 表需包含实际 DTS 使用的 compatible（见旧 DTS/`DEVICE_TREE_*` 文档）。
 - 现代 `core/aml_bt_pm.c` 没有实现旧驱动的 AON/PMU 低功耗标志与握手（`AON_A24/A52 bit24-27`、`AON_A17 bit29`、`RG_BT_PMU_A15/16` sleep/wake、`bus_suspend_cnt`、WiFi 8s 等待 handshake），需要补齐到各传输/芯片平台实现中。
 - 现代代码没有 RC 列表 sysfs（`rc_list.c`）、manfdata 写固件共享内存（`FIFO_FW_MANFDATA_ADDR`/`FIFO_FW_MAC_ADDR`）以及 `dev_attr` 交互；BlueZ 侧可能依赖 `bt_addr`/配置。
@@ -155,3 +155,18 @@
 - 配置解析：修正 `APCF_config_manf_data` 误覆盖 `Manfcnt` 的问题，补充 `W1UManfData` 行数记录。
 
 仍未完成：系统 suspend/resume 与 WiFi `bus_suspend_cnt` 握手、GPIO 按键上报、UART 15.4/coex 字符设备、USB W2 私有 CBW 细节与 W2L 15.4 RX、平台层虚构 MMIO 清理、PCIe BAR 映射实机验证。
+
+
+## 5. 第三轮修复状态（2026-12-17）
+
+已落地：
+- 核心：`struct aml_bt_dev` 增加真实寄存器/共享内存与 transport PM 回调；`core/aml_bt_dt.c` 实现 `input_btrcu`（`KEY_POWER`/`KEY_NETFLIX=468`）与 `RG_AON_A17` 按键处理、旧 `aml_bt` 节点 `btwakeup-gpios` 兼容；`core/aml_bt_pm.c` 挂接 transport suspend/resume；`core/aml_bt_core.c` 统一提供 `/dev/aml_thread`、`/dev/aml_zigbee` 与 `aml_rclist`/`bt_logctrl` sysfs（RC list W1U `0x93bba0`、W2/W2L `0x514940`）。
+- SDIO：`.drv.pm = &aml_bt_pm_ops`；W1U A52 bit26；W2/W2L 弱引用 `w2_g_wifi_pm` 的 `bus_suspend_cnt` 握手与 A24/A17/PMU resume 序列；W2L A16 bit28 清理；W2L 15.4 RX/TX FIFO（修正 TX 基址 `0x703000`）。
+- UART：`HCI_15P4_PKT` 4 字节头解析与 coex 分流；`APCF_config_manf_data` 真正下发；W1U `/dev/stpbt` 触发；字符设备发送经 `send_15p4` 进入 UART TX 队列。
+- USB：可选的 CBW reserved inline 数据（`cbw_inline=1`）；`sink_mode` 动态 poll（8ms/1ms，`poll_ms` 覆盖）；W2L 15.4 RX/TX FIFO；USB PM 回调及 TX 满队修复。
+- PCIe：真实寄存器/共享内存回调与 PM；平台层 `aml_bt_w*.c` 移除虚构 MMIO 寄存器操作。
+
+仍需硬件/组合栈验证：
+- W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 属于 WiFi 公共驱动的 CBW 携带协议，BT 侧未强制启用；`cbw_inline` 默认关闭。
+- `w2_g_wifi_pm` 弱符号在 WiFi 驱动未加载时为空（跳过握手并告警）。
+- W2L 15.4 FIFO 记录对齐/流控、PCIe BAR 与旧 WiFi 驱动协同、各平台真实 suspend/resume 均需实机确认。

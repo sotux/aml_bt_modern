@@ -48,6 +48,8 @@ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #define TCI_UPDATE_UART_BAUDRATE    0xfef2
 #define TCI_DOWNLOAD_BT_FW          0xfef3
 
+#define HCI_15P4_PKT                0x10
+#define HCI_15P4_HDR_SIZE           4
 #define HCI_VSC_WRITE_BD_ADDR       0xfc1a
 #define HCI_VSC_WAKE_WRITE_DATA     0xfc22
 #define W1U_ROM_START_CODE          0x0cc0006f
@@ -239,6 +241,11 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
 
     u->rx_packets++;
 
+    if (u->rx_type == HCI_15P4_PKT) {
+        aml_bt_coex_rx_15p4(u->bt, u->rx_buf, u->rx_need);
+        return;
+    }
+
     if (READ_ONCE(u->sync_active)) {
         u16 opcode;
 
@@ -410,7 +417,8 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
         u8 c = data[i];
 
         if (!u->rx_active) {
-            if (c < HCI_COMMAND_PKT || c > HCI_EVENT_PKT)
+            if ((c < HCI_COMMAND_PKT || c > HCI_EVENT_PKT) &&
+                c != HCI_15P4_PKT)
                 continue;
 
             u->rx_type = c;
@@ -430,6 +438,9 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
                 break;
             case HCI_EVENT_PKT:
                 u->rx_hdr_exp = HCI_EVENT_HDR_SIZE;
+                break;
+            case HCI_15P4_PKT:
+                u->rx_hdr_exp = HCI_15P4_HDR_SIZE;
                 break;
             }
 
@@ -458,6 +469,9 @@ static void aml_bt_uart_rx_bytes(struct aml_bt_uart *u, const u8 *data, size_t c
                 break;
             case HCI_SCODATA_PKT:
                 plen = u->rx_buf[2];
+                break;
+            case HCI_15P4_PKT:
+                plen = get_unaligned_le16(u->rx_buf + 2) + 2;
                 break;
             default:
                 plen = 0;
@@ -1048,17 +1062,10 @@ static int aml_bt_uart_hdev_flush(struct hci_dev *hdev)
     return 0;
 }
 
-static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
+static int aml_bt_uart_queue_skb(struct aml_bt_uart *u, struct sk_buff *skb)
 {
-    struct aml_bt_uart *u = hci_get_drvdata(hdev);
-    u8 pkt_type;
+    u8 pkt_type = hci_skb_pkt_type(skb);
 
-    if (!u || !READ_ONCE(u->tty)) {
-        kfree_skb(skb);
-        return -ENODEV;
-    }
-
-    pkt_type = hci_skb_pkt_type(skb);
     if (pkt_type == HCI_ACLDATA_PKT && skb->len >= 2)
         WRITE_ONCE(u->last_acl_handle,
                    get_unaligned_le16(skb->data) & 0x0fff);
@@ -1067,8 +1074,30 @@ static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
 
     skb_queue_tail(&u->tx_queue, skb);
     schedule_work(&u->tx_work);
-
     return 0;
+}
+
+static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
+{
+    struct aml_bt_uart *u = hci_get_drvdata(hdev);
+
+    if (!u || !READ_ONCE(u->tty)) {
+        kfree_skb(skb);
+        return -ENODEV;
+    }
+    return aml_bt_uart_queue_skb(u, skb);
+}
+
+static int aml_bt_uart_dev_send_15p4(struct aml_bt_dev *dev,
+                                     struct sk_buff *skb)
+{
+    struct aml_bt_uart *u = aml_bt_uart_global;
+
+    if (!u || u->bt != dev || !READ_ONCE(u->tty)) {
+        kfree_skb(skb);
+        return -ENODEV;
+    }
+    return aml_bt_uart_queue_skb(u, skb);
 }
 
 static void aml_bt_uart_set_termios(struct aml_bt_uart *u, unsigned int baud,
@@ -1447,6 +1476,19 @@ static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
                                      params, 1 + total);
     }
 
+    if (u->bt->config.apcf_manf_len) {
+        const u8 *data = u->bt->config.apcf_manf_data;
+        u32 len = u->bt->config.apcf_manf_len;
+
+        if (len >= 4 && data[0] == 0x01 && data[1] == 0x22 &&
+            data[2] == 0xfc && data[3] <= len - 4)
+            return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
+                                         data + 4, data[3]);
+        if (len <= sizeof(params))
+            return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
+                                         data, len);
+    }
+
     params[0] = 0x19;
     params[1] = 0xff;
     params[2] = 0x01;
@@ -1605,9 +1647,22 @@ static int aml_bt_uart_set_bdaddr(struct aml_bt_uart *u)
                                  sizeof(params));
 }
 
+static void aml_bt_uart_trigger_w1u_stpbt(void)
+{
+    struct file *f;
+
+    f = filp_open("/dev/stpbt", O_RDWR, 0);
+    if (IS_ERR(f))
+        return;
+    filp_close(f, NULL);
+}
+
 static int aml_bt_uart_fw_init(struct aml_bt_uart *u)
 {
     int ret;
+
+    if (u->bt->platform == AML_BT_W1U)
+        aml_bt_uart_trigger_w1u_stpbt();
 
     ret = aml_bt_uart_update_baudrate(u);
     if (ret) {
@@ -1806,6 +1861,8 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
     }
 
     aml_bt_uart_global = u;
+    dev->send_15p4 = aml_bt_uart_dev_send_15p4;
+    aml_bt_coex_init(dev);
 
     ret = aml_bt_uart_open_tty(u);
     if (ret)
@@ -1825,6 +1882,8 @@ err_tty:
     aml_bt_uart_close_tty(u);
 err:
     aml_bt_uart_global = NULL;
+    if (dev->send_15p4 == aml_bt_uart_dev_send_15p4)
+        dev->send_15p4 = NULL;
     WRITE_ONCE(u->probe_enabled, false);
     cancel_delayed_work_sync(&u->gap_probe_work);
     cancel_delayed_work_sync(&u->keepalive_work);
@@ -1844,6 +1903,8 @@ void aml_bt_uart_stop(void)
         return;
 
     aml_bt_uart_global = NULL;
+    if (u->bt && u->bt->send_15p4 == aml_bt_uart_dev_send_15p4)
+        u->bt->send_15p4 = NULL;
 
     aml_bt_uart_tx_reset(u);
 

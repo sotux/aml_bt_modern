@@ -12,7 +12,10 @@
 #include <linux/of_irq.h>
 #include <linux/of_gpio.h>
 #include <linux/clk.h>
+#include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
+#include <linux/input-event-codes.h>
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
 #include <linux/pm_wakeup.h>
@@ -22,6 +25,15 @@
 #include "aml_bt_pm.h"
 
 #define pr_fmt(fmt) "aml_bt_dt: " fmt
+
+#define AML_BT_AON_A17_REG		0xf00044
+#define AML_BT_AON_A17_POWER_KEY	BIT(5)
+#define AML_BT_AON_A17_NETFLIX_KEY	BIT(6)
+#define AML_BT_KEY_NETFLIX		468
+#define AML_BT_INPUT_NAME		"input_btrcu"
+#define AML_BT_INPUT_PHYS		"aml_bt/input0"
+#define AML_BT_RC_LIST_ADDR		0x514940
+#define AML_BT_RC_LIST_MAX		8
 
 /* Device tree match table */
 const struct of_device_id aml_bt_of_match_table[] = {
@@ -192,6 +204,104 @@ struct clk *aml_bt_get_clk(struct device *dev, const char *name)
 }
 EXPORT_SYMBOL(aml_bt_get_clk);
 
+static void aml_bt_report_key(struct aml_bt_dev *dev, unsigned int keycode,
+			      const char *name)
+{
+	if (!dev->input_dev || !dev->input_registered)
+		return;
+
+	input_report_key(dev->input_dev, keycode, 1);
+	input_sync(dev->input_dev);
+	input_report_key(dev->input_dev, keycode, 0);
+	input_sync(dev->input_dev);
+	aml_bt_info(dev, "wake key: %s\n", name);
+}
+
+int aml_bt_handle_wake_keys(struct aml_bt_dev *dev)
+{
+	u32 key;
+	int ret;
+
+	if (!dev || !dev->read_reg || !dev->write_reg)
+		return 0;
+
+	ret = dev->read_reg(dev, AML_BT_AON_A17_REG, &key);
+	if (ret)
+		return ret;
+
+	if (key & AML_BT_AON_A17_POWER_KEY) {
+		key &= ~AML_BT_AON_A17_POWER_KEY;
+		dev->write_reg(dev, AML_BT_AON_A17_REG, key);
+		aml_bt_report_key(dev, KEY_POWER, "power");
+	} else if (key & AML_BT_AON_A17_NETFLIX_KEY) {
+		key &= ~AML_BT_AON_A17_NETFLIX_KEY;
+		dev->write_reg(dev, AML_BT_AON_A17_REG, key);
+		aml_bt_report_key(dev, AML_BT_KEY_NETFLIX, "netflix");
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_handle_wake_keys);
+
+int aml_bt_input_init(struct aml_bt_dev *dev)
+{
+	struct input_dev *idev;
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+	if (dev->input_registered)
+		return 0;
+
+	idev = input_allocate_device();
+	if (!idev)
+		return -ENOMEM;
+
+	idev->name = AML_BT_INPUT_NAME;
+	idev->phys = AML_BT_INPUT_PHYS;
+	idev->dev.parent = dev->dev;
+	idev->id.bustype = BUS_ISA;
+	idev->id.vendor = 0x0001;
+	idev->id.product = 0x0001;
+	idev->id.version = 0x0100;
+	idev->rep[REP_DELAY] = 0xffffffff;
+	idev->rep[REP_PERIOD] = 0xffffffff;
+	idev->keycodesize = sizeof(unsigned short);
+	idev->keycodemax = 0x1ff;
+
+	set_bit(EV_KEY, idev->evbit);
+	set_bit(KEY_POWER, idev->keybit);
+	set_bit(AML_BT_KEY_NETFLIX, idev->keybit);
+
+	ret = input_register_device(idev);
+	if (ret) {
+		aml_bt_warn(dev, "input_register_device failed: %d\n", ret);
+		input_free_device(idev);
+		return ret;
+	}
+
+	dev->input_dev = idev;
+	dev->input_registered = true;
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_input_init);
+
+void aml_bt_input_cleanup(struct aml_bt_dev *dev)
+{
+	if (!dev)
+		return;
+
+	if (dev->input_registered && dev->input_dev) {
+		input_unregister_device(dev->input_dev);
+		dev->input_dev = NULL;
+		dev->input_registered = false;
+	} else if (dev->input_dev) {
+		input_free_device(dev->input_dev);
+		dev->input_dev = NULL;
+	}
+}
+EXPORT_SYMBOL(aml_bt_input_cleanup);
+
 static void aml_bt_wake_work(struct work_struct *work)
 {
 	struct aml_bt_dev *dev =
@@ -199,6 +309,7 @@ static void aml_bt_wake_work(struct work_struct *work)
 
 	if (dev->wakeup_source)
 		__pm_stay_awake(dev->wakeup_source);
+	aml_bt_handle_wake_keys(dev);
 	aml_bt_wakeup_irq(dev);
 	if (dev->wakeup_source)
 		__pm_relax(dev->wakeup_source);
@@ -213,6 +324,132 @@ static irqreturn_t aml_bt_wakeup_isr(int irq, void *data)
 	queue_work(dev->workqueue, &dev->wake_work);
 	return IRQ_HANDLED;
 }
+
+static struct gpio_desc *aml_bt_find_wakeup_gpio(struct aml_bt_dev *dev)
+{
+	struct device_node *np;
+	struct gpio_desc *gd;
+	int gpio, ret;
+
+	if (dev->btwakeup_gpio)
+		return dev->btwakeup_gpio;
+
+	gd = devm_gpiod_get_optional(dev->dev, "btwakeup", GPIOD_IN);
+	if (!IS_ERR_OR_NULL(gd))
+		return gd;
+	if (IS_ERR(gd))
+		aml_bt_dbg(dev, "btwakeup GPIO lookup failed: %ld\n",
+			   PTR_ERR(gd));
+
+	np = of_find_node_by_name(NULL, "aml_bt");
+	if (!np)
+		np = of_find_compatible_node(NULL, NULL, "amlogic,aml-bt");
+	if (!np)
+		return NULL;
+
+	gpio = of_get_named_gpio(np, "btwakeup-gpios", 0);
+	of_node_put(np);
+	if (!gpio_is_valid(gpio))
+		return NULL;
+
+	ret = devm_gpio_request_one(dev->dev, gpio, GPIOF_IN,
+				    "aml_bt_wakeup");
+	if (ret) {
+		aml_bt_warn(dev, "legacy btwakeup GPIO request failed: %d\n",
+			    ret);
+		return NULL;
+	}
+	return gpio_to_desc(gpio);
+}
+
+int aml_bt_init_wakeup_irq(struct aml_bt_dev *dev)
+{
+	struct gpio_desc *gd;
+	int irq, ret;
+
+	if (!dev || !dev->dev)
+		return -EINVAL;
+
+	if (!dev->wake_work_initialized) {
+		INIT_WORK(&dev->wake_work, aml_bt_wake_work);
+		dev->wake_work_initialized = true;
+	}
+	if (dev->wake_irq_requested)
+		return 0;
+	if (!dev->workqueue)
+		return 0;
+
+	gd = aml_bt_find_wakeup_gpio(dev);
+	if (!gd)
+		return 0;
+	dev->btwakeup_gpio = gd;
+
+	irq = gpiod_to_irq(gd);
+	if (irq < 0) {
+		aml_bt_warn(dev, "btwakeup GPIO has no IRQ: %d\n", irq);
+		return irq;
+	}
+
+	ret = request_irq(irq, aml_bt_wakeup_isr, IRQF_TRIGGER_FALLING,
+			  "aml_bt_wakeup", dev);
+	if (ret) {
+		aml_bt_warn(dev, "failed to request wakeup IRQ %d: %d\n",
+			    irq, ret);
+		return ret;
+	}
+
+	dev->wake_irq = irq;
+	dev->wake_irq_requested = true;
+	device_init_wakeup(dev->dev, true);
+	if (!dev->wakeup_source)
+		dev->wakeup_source = wakeup_source_register(dev->dev,
+							    "aml_bt_wakeup");
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_init_wakeup_irq);
+
+void aml_bt_cleanup_wakeup_irq(struct aml_bt_dev *dev)
+{
+	if (!dev)
+		return;
+
+	if (dev->wake_work_initialized)
+		cancel_work_sync(&dev->wake_work);
+
+	if (dev->wake_irq_requested && dev->wake_irq >= 0) {
+		free_irq(dev->wake_irq, dev);
+		dev->wake_irq_requested = false;
+	}
+	dev->wake_irq = -1;
+
+	if (dev->wakeup_source) {
+		wakeup_source_unregister(dev->wakeup_source);
+		dev->wakeup_source = NULL;
+	}
+	if (dev->dev)
+		device_init_wakeup(dev->dev, false);
+}
+EXPORT_SYMBOL(aml_bt_cleanup_wakeup_irq);
+
+int aml_bt_sync_rc_list(struct aml_bt_dev *dev, bool clear)
+{
+	u8 list[AML_BT_RC_LIST_MAX][6];
+	u32 count, i, addr;
+
+	if (!dev || !dev->write_mem || dev->platform == AML_BT_W1)
+		return 0;
+
+	addr = dev->platform == AML_BT_W1U ? 0x93bba0 :
+					     AML_BT_RC_LIST_ADDR;
+	memset(list, 0, sizeof(list));
+	if (!clear) {
+		count = min_t(u32, dev->config.rc_count, AML_BT_RC_LIST_MAX);
+		for (i = 0; i < count; i++)
+			memcpy(list[i], dev->config.rc_list[i], 6);
+	}
+	return dev->write_mem(dev, addr, (const u8 *)list, sizeof(list));
+}
+EXPORT_SYMBOL(aml_bt_sync_rc_list);
 
 /**
  * aml_bt_parse_dt - Parse device tree
@@ -280,21 +517,9 @@ int aml_bt_parse_dt(struct device_node *node, struct aml_bt_dev *dev)
 	btwakeup_gpio = devm_gpiod_get_optional(dev->dev, "btwakeup", GPIOD_IN);
 	if (IS_ERR(btwakeup_gpio))
 		btwakeup_gpio = NULL;
-	if (!IS_ERR_OR_NULL(btwakeup_gpio)) {
+	if (!IS_ERR_OR_NULL(btwakeup_gpio))
 		dev->btwakeup_gpio = btwakeup_gpio;
-		dev->wake_irq = gpiod_to_irq(btwakeup_gpio);
-		if (dev->wake_irq >= 0 && dev->workqueue) {
-			INIT_WORK(&dev->wake_work, aml_bt_wake_work);
-			if (!request_irq(dev->wake_irq, aml_bt_wakeup_isr,
-					 IRQF_TRIGGER_FALLING,
-					 "aml_bt_wakeup", dev)) {
-				device_init_wakeup(dev->dev, true);
-				dev->wakeup_source =
-					wakeup_source_register(dev->dev,
-							       "aml_bt_wakeup");
-			}
-		}
-	}
+	aml_bt_init_wakeup_irq(dev);
 
 	hostwake_gpio = aml_bt_get_gpio(dev->dev, "hostwake");
 	if (!IS_ERR_OR_NULL(hostwake_gpio))

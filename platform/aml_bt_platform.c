@@ -127,14 +127,17 @@ int aml_bt_platform_get_config(struct platform_device *pdev,
     }
     cfg->type = (enum aml_bt_platform_type)ret;
 
-    /* Get register base address (optional, may use ioctl instead) */
+    /*
+     * BT PMU/AON registers live in the transport address space (SDIO/USB/
+     * PCIe); do not ioremap platform resources here.  Keep only the
+     * physical address for diagnostics.
+     */
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
     if (res) {
         cfg->reg_phys = res->start;
-        cfg->reg_base = ioremap(res->start, resource_size(res));
-        if (!cfg->reg_base) {
-            dev_warn(&pdev->dev, "Failed to map registers\n");
-        }
+        cfg->reg_base = NULL;
+        dev_warn(&pdev->dev,
+                 "Ignoring platform MMIO resource; use transport register access\n");
     }
 
     /* Get interrupt number */

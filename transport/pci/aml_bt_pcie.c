@@ -13,6 +13,7 @@
 
 #include "../../core/aml_bt.h"
 #include "../../core/aml_bt_hci.h"
+#include "../../core/aml_bt_pm.h"
 
 #define AML_BT_PCI_VENDOR 0x1f35
 #define AML_BT_PCI_PRODUCT_A 0x0602
@@ -94,6 +95,125 @@ static void aml_bt_pcie_write_word(struct aml_bt_pcie_data *data,
 	u8 *p = aml_bt_pcie_map(data, address);
 	if (p)
 		writel(value, p);
+}
+
+static int aml_bt_pcie_read_reg_cb(struct aml_bt_dev *dev, u32 addr,
+				   u32 *val)
+{
+	struct aml_bt_pcie_data *data = dev ? dev->priv : NULL;
+	u8 *p;
+
+	if (!data)
+		return -ENODEV;
+	p = aml_bt_pcie_map(data, addr);
+	if (!p)
+		return -EINVAL;
+	*val = readl(p);
+	return 0;
+}
+
+static int aml_bt_pcie_write_reg_cb(struct aml_bt_dev *dev, u32 addr,
+				    u32 val)
+{
+	struct aml_bt_pcie_data *data = dev ? dev->priv : NULL;
+	u8 *p;
+
+	if (!data)
+		return -ENODEV;
+	p = aml_bt_pcie_map(data, addr);
+	if (!p)
+		return -EINVAL;
+	writel(val, p);
+	return 0;
+}
+
+static int aml_bt_pcie_read_mem_cb(struct aml_bt_dev *dev, u32 addr,
+				   u8 *buf, u32 len)
+{
+	struct aml_bt_pcie_data *data = dev ? dev->priv : NULL;
+	u8 *p;
+
+	if (!data)
+		return -ENODEV;
+	p = aml_bt_pcie_map(data, addr);
+	if (!p)
+		return -EINVAL;
+	memcpy_fromio(buf, p, len);
+	return 0;
+}
+
+static int aml_bt_pcie_write_mem_cb(struct aml_bt_dev *dev, u32 addr,
+				    const u8 *buf, u32 len)
+{
+	struct aml_bt_pcie_data *data = dev ? dev->priv : NULL;
+	u8 *p;
+
+	if (!data)
+		return -ENODEV;
+	p = aml_bt_pcie_map(data, addr);
+	if (!p)
+		return -EINVAL;
+	memcpy_toio(p, buf, len);
+	return 0;
+}
+
+static int aml_bt_pcie_transport_suspend(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pcie_data *data = dev ? dev->priv : NULL;
+	u32 reg;
+
+	if (!data)
+		return -ENODEV;
+	if (dev->platform == AML_BT_W1U) {
+		aml_bt_sync_rc_list(dev, false);
+		reg = aml_bt_pcie_read_word(data, 0xf000d0);
+		aml_bt_pcie_write_word(data, 0xf000d0, reg | BIT(26));
+		return 0;
+	}
+	aml_bt_sync_rc_list(dev, false);
+	reg = aml_bt_pcie_read_word(data, 0xf00060);
+	reg &= ~BIT(25);
+	reg |= BIT(26);
+	aml_bt_pcie_write_word(data, 0xf00060, reg);
+	return 0;
+}
+
+static int aml_bt_pcie_transport_resume(struct aml_bt_dev *dev)
+{
+	struct aml_bt_pcie_data *data = dev ? dev->priv : NULL;
+	u32 reg;
+	int i, retry;
+
+	if (!data)
+		return -ENODEV;
+	if (dev->platform == AML_BT_W1U) {
+		reg = aml_bt_pcie_read_word(data, 0xf000d0);
+		aml_bt_pcie_write_word(data, 0xf000d0, reg & ~BIT(26));
+		return 0;
+	}
+
+	reg = aml_bt_pcie_read_word(data, 0xf00060);
+	aml_bt_pcie_write_word(data, 0xf00060, reg | BIT(25));
+	usleep_range(1000, 1000);
+	for (retry = 0; retry < 4; retry++) {
+		if ((aml_bt_pcie_read_word(data, 0xf0303c) & 0xf) == 0x7 ||
+		    (aml_bt_pcie_read_word(data, 0xf0303c) & 0xf) == 0x8) {
+			usleep_range(1000, 1000);
+			reg = aml_bt_pcie_read_word(data, 0xf03040);
+			reg &= ~BIT(0);
+			reg |= BIT(1);
+			aml_bt_pcie_write_word(data, 0xf03040, reg);
+		}
+		for (i = 0; i < 6; i++) {
+			if (!(aml_bt_pcie_read_word(data, 0xf00044) & BIT(29)))
+				break;
+			usleep_range(10000, 10000);
+		}
+		if (i < 6)
+			break;
+	}
+	aml_bt_sync_rc_list(dev, true);
+	return 0;
 }
 
 static u32 aml_bt_pcie_le32(const u8 *p)
@@ -488,6 +608,12 @@ static int aml_bt_pcie_probe(struct pci_dev *pdev,
 	dev->open = aml_bt_pcie_open;
 	dev->close = aml_bt_pcie_close;
 	dev->send = aml_bt_pcie_send;
+	dev->read_reg = aml_bt_pcie_read_reg_cb;
+	dev->write_reg = aml_bt_pcie_write_reg_cb;
+	dev->read_mem = aml_bt_pcie_read_mem_cb;
+	dev->write_mem = aml_bt_pcie_write_mem_cb;
+	dev->transport_suspend = aml_bt_pcie_transport_suspend;
+	dev->transport_resume = aml_bt_pcie_transport_resume;
 	strlcpy(dev->fw_name,
 		dev->platform == AML_BT_W2L ?
 		"aml/w2l_bt_15p4_fw_usb.bin" :
@@ -536,6 +662,9 @@ static struct pci_driver aml_bt_pcie_driver = {
 	.id_table = aml_bt_pcie_ids,
 	.probe = aml_bt_pcie_probe,
 	.remove = aml_bt_pcie_remove,
+	.driver = {
+		.pm = &aml_bt_pm_ops,
+	},
 };
 
 module_pci_driver(aml_bt_pcie_driver);

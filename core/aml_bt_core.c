@@ -21,6 +21,10 @@
 #include <linux/gpio/consumer.h>
 #include <linux/firmware.h>
 #include <linux/ctype.h>
+#include <linux/miscdevice.h>
+#include <linux/poll.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <net/bluetooth/bluetooth.h>
@@ -30,6 +34,7 @@
 #include "aml_bt_hci.h"
 #include "aml_bt_pm.h"
 #include "aml_bt_data.h"
+#include "aml_bt_dt.h"
 
 MODULE_DESCRIPTION("Amlogic Bluetooth Driver (Modern Implementation)");
 MODULE_AUTHOR("AML Bluetooth Team");
@@ -107,6 +112,401 @@ static void aml_bt_debugfs_init(struct aml_bt_dev *dev)
 			   &dev->debug_level);
 }
 
+#define AML_BT_HCI_15P4_PKT		0x10
+#define AML_BT_HCI_THREAD_TYPE		0xFA
+#define AML_BT_HCI_ZIGBEE_TYPE		0xF5
+#define AML_BT_AON_A59_REG		0xf000ec
+
+struct aml_bt_coex {
+	struct aml_bt_dev *dev;
+	struct sk_buff_head thread_rxq;
+	struct sk_buff_head zigbee_rxq;
+	struct sk_buff *thread_cur;
+	struct sk_buff *zigbee_cur;
+	u32 thread_off;
+	u32 zigbee_off;
+	struct mutex lock;
+	wait_queue_head_t thread_wq;
+	wait_queue_head_t zigbee_wq;
+	struct miscdevice thread_misc;
+	struct miscdevice zigbee_misc;
+	bool registered;
+};
+
+static struct aml_bt_coex *aml_bt_coex_global;
+
+static int aml_bt_coex_open(struct inode *inode, struct file *file)
+{
+	if (!aml_bt_coex_global)
+		return -ENODEV;
+	file->private_data = aml_bt_coex_global;
+	return nonseekable_open(inode, file);
+}
+
+static bool aml_bt_coex_has_data(struct aml_bt_coex *c, bool thread)
+{
+	struct sk_buff *cur = thread ? c->thread_cur : c->zigbee_cur;
+	struct sk_buff_head *q = thread ? &c->thread_rxq : &c->zigbee_rxq;
+	u32 off = thread ? c->thread_off : c->zigbee_off;
+
+	if (cur && off < cur->len)
+		return true;
+	return !skb_queue_empty(q);
+}
+
+static ssize_t aml_bt_coex_read(struct file *file, char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct aml_bt_coex *c = file->private_data;
+	bool thread;
+	struct sk_buff **cur;
+	u32 *off;
+	struct sk_buff_head *q;
+	wait_queue_head_t *wq;
+	int ret;
+
+	if (!c)
+		return -ENODEV;
+
+	/* The two devices differ only by minor: thread has a lower minor. */
+	thread = file->f_inode && c->thread_misc.this_device &&
+		 file->f_inode->i_rdev == (dev_t)MKDEV(MISC_MAJOR,
+						      c->thread_misc.minor);
+	cur = thread ? &c->thread_cur : &c->zigbee_cur;
+	off = thread ? &c->thread_off : &c->zigbee_off;
+	q = thread ? &c->thread_rxq : &c->zigbee_rxq;
+	wq = thread ? &c->thread_wq : &c->zigbee_wq;
+
+	for (;;) {
+		mutex_lock(&c->lock);
+		if (!*cur || *off >= (*cur)->len) {
+			if (*cur) {
+				kfree_skb(*cur);
+				*cur = NULL;
+				*off = 0;
+			}
+			*cur = skb_dequeue(q);
+			if (*cur)
+				*off = 0;
+		}
+		if (*cur && *off < (*cur)->len) {
+			u32 avail = (*cur)->len - *off;
+			u32 n = min_t(u32, count, avail);
+
+			mutex_unlock(&c->lock);
+			if (copy_to_user(buf, (*cur)->data + *off, n)) {
+				ret = -EFAULT;
+				return ret;
+			}
+			mutex_lock(&c->lock);
+			*off += n;
+			if (*off >= (*cur)->len) {
+				kfree_skb(*cur);
+				*cur = NULL;
+				*off = 0;
+			}
+			mutex_unlock(&c->lock);
+			return n;
+		}
+		mutex_unlock(&c->lock);
+
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		if (signal_pending(current))
+			return -ERESTARTSYS;
+		if (wait_event_interruptible(*wq,
+					     aml_bt_coex_has_data(c, thread)))
+			return -ERESTARTSYS;
+	}
+}
+
+static ssize_t aml_bt_coex_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	struct aml_bt_coex *c = file->private_data;
+	struct sk_buff *skb;
+	u8 type, *payload;
+	int ret;
+
+	if (!c || !c->dev)
+		return -ENODEV;
+	if (!count || count > 2048)
+		return -EINVAL;
+	payload = memdup_user(buf, count);
+	if (IS_ERR(payload))
+		return PTR_ERR(payload);
+
+	type = payload[0];
+	skb = bt_skb_alloc(count - 1, GFP_KERNEL);
+	if (!skb) {
+		kfree(payload);
+		return -ENOMEM;
+	}
+	if (count > 1)
+		skb_put_data(skb, payload + 1, count - 1);
+	kfree(payload);
+	hci_skb_pkt_type(skb) = type;
+
+	if (c->dev->send_15p4)
+		ret = c->dev->send_15p4(c->dev, skb);
+	else if (c->dev->send)
+		ret = c->dev->send(c->dev, skb);
+	else {
+		kfree_skb(skb);
+		ret = -ENODEV;
+	}
+	return ret ? ret : count;
+}
+
+static __poll_t aml_bt_coex_poll(struct file *file, poll_table *wait)
+{
+	struct aml_bt_coex *c = file->private_data;
+	bool thread;
+	__poll_t mask = 0;
+
+	if (!c)
+		return POLLERR;
+	thread = file->f_inode && c->thread_misc.this_device &&
+		 file->f_inode->i_rdev == (dev_t)MKDEV(MISC_MAJOR,
+						      c->thread_misc.minor);
+	poll_wait(file, thread ? &c->thread_wq : &c->zigbee_wq, wait);
+	mutex_lock(&c->lock);
+	if (aml_bt_coex_has_data(c, thread))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	mutex_unlock(&c->lock);
+	mask |= EPOLLOUT | EPOLLWRNORM;
+	return mask;
+}
+
+static const struct file_operations aml_bt_coex_fops = {
+	.owner = THIS_MODULE,
+	.open = aml_bt_coex_open,
+	.read = aml_bt_coex_read,
+	.write = aml_bt_coex_write,
+	.poll = aml_bt_coex_poll,
+	.llseek = no_llseek,
+};
+
+int aml_bt_coex_init(struct aml_bt_dev *dev)
+{
+	struct aml_bt_coex *c;
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+	if (dev->coex)
+		return 0;
+	if (aml_bt_coex_global)
+		return 0;
+
+	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	c->dev = dev;
+	skb_queue_head_init(&c->thread_rxq);
+	skb_queue_head_init(&c->zigbee_rxq);
+	mutex_init(&c->lock);
+	init_waitqueue_head(&c->thread_wq);
+	init_waitqueue_head(&c->zigbee_wq);
+
+	c->thread_misc.minor = MISC_DYNAMIC_MINOR;
+	c->thread_misc.name = "aml_thread";
+	c->thread_misc.fops = &aml_bt_coex_fops;
+	c->thread_misc.mode = 0666;
+	c->thread_misc.parent = dev->dev;
+	c->zigbee_misc.minor = MISC_DYNAMIC_MINOR;
+	c->zigbee_misc.name = "aml_zigbee";
+	c->zigbee_misc.fops = &aml_bt_coex_fops;
+	c->zigbee_misc.mode = 0666;
+	c->zigbee_misc.parent = dev->dev;
+
+	aml_bt_coex_global = c;
+	ret = misc_register(&c->thread_misc);
+	if (ret)
+		goto err;
+	ret = misc_register(&c->zigbee_misc);
+	if (ret)
+		goto err_thread;
+	c->registered = true;
+	dev->coex = c;
+	return 0;
+
+err_thread:
+	misc_deregister(&c->thread_misc);
+err:
+	aml_bt_coex_global = NULL;
+	kfree(c);
+	aml_bt_warn(dev, "failed to register 15.4 coex devices: %d\n", ret);
+	return ret;
+}
+EXPORT_SYMBOL(aml_bt_coex_init);
+
+void aml_bt_coex_cleanup(struct aml_bt_dev *dev)
+{
+	struct aml_bt_coex *c;
+
+	if (!dev || !dev->coex)
+		return;
+	c = dev->coex;
+	if (c->registered) {
+		misc_deregister(&c->zigbee_misc);
+		misc_deregister(&c->thread_misc);
+	}
+	skb_queue_purge(&c->thread_rxq);
+	skb_queue_purge(&c->zigbee_rxq);
+	kfree_skb(c->thread_cur);
+	kfree_skb(c->zigbee_cur);
+	if (aml_bt_coex_global == c)
+		aml_bt_coex_global = NULL;
+	dev->coex = NULL;
+	kfree(c);
+}
+EXPORT_SYMBOL(aml_bt_coex_cleanup);
+
+int aml_bt_coex_rx_15p4(struct aml_bt_dev *dev, const u8 *packet, u32 len)
+{
+	struct aml_bt_coex *c = dev ? dev->coex : NULL;
+	struct sk_buff *skb;
+	bool thread;
+
+	if (!c || !packet || len < 4)
+		return -ENODEV;
+	if (packet[0] == AML_BT_HCI_THREAD_TYPE)
+		thread = true;
+	else if (packet[0] == AML_BT_HCI_ZIGBEE_TYPE)
+		thread = false;
+	else
+		return -EINVAL;
+
+	skb = bt_skb_alloc(len + 1, GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_u8(skb, AML_BT_HCI_15P4_PKT);
+	skb_put_data(skb, packet, len);
+	skb_queue_tail(thread ? &c->thread_rxq : &c->zigbee_rxq, skb);
+	wake_up_interruptible(thread ? &c->thread_wq : &c->zigbee_wq);
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_coex_rx_15p4);
+
+static ssize_t bt_logctrl_show(struct device *d,
+			       struct device_attribute *attr, char *buf)
+{
+	struct aml_bt_dev *dev = dev_get_drvdata(d);
+	u32 val;
+	int ret;
+
+	if (!dev || !dev->read_reg)
+		return -EOPNOTSUPP;
+	ret = dev->read_reg(dev, AML_BT_AON_A59_REG, &val);
+	if (ret)
+		return ret;
+	return scnprintf(buf, PAGE_SIZE, "%d\n", (val & 0x3) ? 1 : 0);
+}
+
+static ssize_t bt_logctrl_store(struct device *d,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct aml_bt_dev *dev = dev_get_drvdata(d);
+	unsigned long val;
+	u32 reg;
+	int ret;
+
+	if (!dev || !dev->read_reg || !dev->write_reg)
+		return -EOPNOTSUPP;
+	if (kstrtoul(buf, 0, &val) || val > 3)
+		return -EINVAL;
+	ret = dev->read_reg(dev, AML_BT_AON_A59_REG, &reg);
+	if (ret)
+		return ret;
+	reg &= ~0x3U;
+	reg |= val & 0x3;
+	ret = dev->write_reg(dev, AML_BT_AON_A59_REG, reg);
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR(bt_logctrl, 0664, bt_logctrl_show, bt_logctrl_store);
+
+
+static ssize_t aml_rclist_show(struct device *d,
+			       struct device_attribute *attr, char *buf)
+{
+	struct aml_bt_dev *dev = dev_get_drvdata(d);
+	int i, len = 0;
+
+	if (!dev)
+		return -ENODEV;
+	for (i = 0; i < min_t(u32, dev->config.rc_count,
+			      ARRAY_SIZE(dev->config.rc_list)); i++) {
+		const u8 *m = dev->config.rc_list[i];
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "%02x:%02x:%02x:%02x:%02x:%02x\n",
+				 m[0], m[1], m[2], m[3], m[4], m[5]);
+	}
+	return len;
+}
+
+static ssize_t aml_rclist_store(struct device *d,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct aml_bt_dev *dev = dev_get_drvdata(d);
+	char *copy, *p, *token;
+	u32 orig_count;
+	int i, ret = 0;
+
+	if (!dev)
+		return -ENODEV;
+	copy = kstrndup(buf, count, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+
+	orig_count = dev->config.rc_count;
+	dev->config.rc_count = 0;
+	memset(dev->config.rc_list, 0, sizeof(dev->config.rc_list));
+
+	p = copy;
+	while ((token = strsep(&p, "\n;,")) != NULL) {
+		unsigned int b[6];
+		u32 idx = dev->config.rc_count;
+
+		if (!*token || idx >= ARRAY_SIZE(dev->config.rc_list))
+			continue;
+		if (sscanf(token, "%x:%x:%x:%x:%x:%x",
+			   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+			continue;
+		for (i = 0; i < 6; i++)
+			dev->config.rc_list[idx][i] = b[i] & 0xff;
+		dev->config.rc_count++;
+	}
+	kfree(copy);
+
+	if (dev->write_mem)
+		ret = aml_bt_sync_rc_list(dev, false);
+	if (ret) {
+		dev->config.rc_count = orig_count;
+		return ret;
+	}
+	aml_bt_info(dev, "RC list updated (%u entries)\n",
+		    dev->config.rc_count);
+	return count;
+}
+
+static DEVICE_ATTR(aml_rclist, 0664, aml_rclist_show, aml_rclist_store);
+
+int aml_bt_sysfs_register(struct aml_bt_dev *dev)
+{
+	if (!dev || !dev->dev)
+		return -EINVAL;
+	device_create_file(dev->dev, &dev_attr_aml_rclist);
+	device_create_file(dev->dev, &dev_attr_bt_logctrl);
+	return 0;
+}
+EXPORT_SYMBOL(aml_bt_sysfs_register);
+
+
 /**
  * aml_bt_alloc_dev - Allocate and initialize a new Bluetooth device
  * @pdev: Platform device (or NULL for USB/SDIO)
@@ -164,7 +564,6 @@ int aml_bt_alloc_dev(struct device *pdev, enum aml_bt_platform platform,
 
     INIT_WORK(&dev->rx_work, NULL);  /* Will be set by transport layer */
     INIT_WORK(&dev->tx_work, NULL);
-    INIT_WORK(&dev->wake_work, NULL);
     INIT_DELAYED_WORK(&dev->fw_load_work, NULL);
 
     /* Debug level default */
@@ -366,12 +765,13 @@ void aml_bt_free_dev(struct aml_bt_dev *dev)
         return;
 
     debugfs_remove_recursive(dev->debugfs_dir);
-    if (dev->wake_irq >= 0)
-        free_irq(dev->wake_irq, dev);
-    if (dev->wakeup_source) {
-        wakeup_source_unregister(dev->wakeup_source);
-        dev->wakeup_source = NULL;
+    if (dev->dev) {
+        device_remove_file(dev->dev, &dev_attr_aml_rclist);
+        device_remove_file(dev->dev, &dev_attr_bt_logctrl);
     }
+    aml_bt_coex_cleanup(dev);
+    aml_bt_cleanup_wakeup_irq(dev);
+    aml_bt_input_cleanup(dev);
     aml_bt_cmd_queue_cleanup(dev);
     aml_bt_pm_cleanup(dev);
     aml_bt_data_cleanup(dev);
@@ -635,12 +1035,24 @@ int aml_bt_register_device(struct aml_bt_dev *dev)
     hdev->set_diag = aml_bt_set_diag;
     hdev->set_bdaddr = aml_bt_set_bdaddr;
 
+    if (dev->read_reg) {
+        ret = aml_bt_input_init(dev);
+        if (ret)
+            aml_bt_warn(dev, "input init failed: %d\n", ret);
+        aml_bt_init_wakeup_irq(dev);
+    }
+
     /* Register with HCI core */
     ret = hci_register_dev(hdev);
     if (ret) {
         aml_bt_err(dev, "Failed to register HCI device: %d\n", ret);
+        aml_bt_input_cleanup(dev);
+        aml_bt_cleanup_wakeup_irq(dev);
         return ret;
     }
+
+    aml_bt_sysfs_register(dev);
+    aml_bt_coex_init(dev);
 
     aml_bt_info(dev, "Registered HCI device: %s\n", hdev->name);
 

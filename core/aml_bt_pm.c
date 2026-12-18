@@ -90,6 +90,7 @@ int aml_bt_enter_sleep(struct aml_bt_dev *dev)
 	struct aml_bt_pm_data *pm;
 	ktime_t now;
 	s64 delta_ms;
+	int ret;
 
 	if (!dev || !dev->pm_data)
 		return -EINVAL;
@@ -117,6 +118,12 @@ int aml_bt_enter_sleep(struct aml_bt_dev *dev)
 
 	if (dev->hdev)
 		hci_suspend_dev(dev->hdev);
+	if (dev->transport_suspend) {
+		ret = dev->transport_suspend(dev);
+		if (ret)
+			aml_bt_warn(dev,
+				    "transport suspend failed: %d\n", ret);
+	}
 
 	aml_bt_info(dev, "Entering sleep mode (active: %llums)\n",
 		    pm->stats.active_time);
@@ -139,6 +146,7 @@ int aml_bt_exit_sleep(struct aml_bt_dev *dev)
 	struct aml_bt_pm_data *pm;
 	ktime_t now;
 	s64 delta_ms;
+	int ret;
 
 	if (!dev || !dev->pm_data)
 		return -EINVAL;
@@ -163,9 +171,6 @@ int aml_bt_exit_sleep(struct aml_bt_dev *dev)
 
 	spin_unlock_irq(&pm->lock);
 
-	if (dev->hdev)
-		hci_resume_dev(dev->hdev);
-
 	aml_bt_info(dev, "Exiting sleep mode (sleep: %llums)\n",
 		    pm->stats.sleep_time);
 	if (dev->clk_core)
@@ -174,6 +179,16 @@ int aml_bt_exit_sleep(struct aml_bt_dev *dev)
 		clk_prepare_enable(dev->clk_peri);
 	if (dev->enable_gpio)
 		gpiod_set_value_cansleep(dev->enable_gpio, 1);
+
+	if (dev->transport_resume) {
+		ret = dev->transport_resume(dev);
+		if (ret)
+			aml_bt_warn(dev,
+				    "transport resume failed: %d\n", ret);
+	}
+	if (dev->hdev)
+		hci_resume_dev(dev->hdev);
+	aml_bt_handle_wake_keys(dev);
 
 	return 0;
 }
@@ -288,8 +303,12 @@ int aml_bt_suspend(struct device *dev)
 	dev_info(dev, "System suspend\n");
 
 	/* Transition to sleep before suspend */
-	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_ACTIVE)
-		aml_bt_enter_sleep(aml_dev);
+	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_ACTIVE) {
+		int ret = aml_bt_enter_sleep(aml_dev);
+
+		if (ret && ret != -EALREADY)
+			return ret;
+	}
 
 	return 0;
 }
@@ -312,8 +331,14 @@ int aml_bt_resume(struct device *dev)
 	dev_info(dev, "System resume\n");
 
 	/* Transition back to active after resume */
-	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_SLEEP)
-		aml_bt_exit_sleep(aml_dev);
+	if (aml_bt_get_power_state(aml_dev) == AML_BT_POWER_SLEEP) {
+		int ret = aml_bt_exit_sleep(aml_dev);
+
+		if (ret && ret != -EALREADY)
+			return ret;
+	} else {
+		aml_bt_handle_wake_keys(aml_dev);
+	}
 
 	return 0;
 }
