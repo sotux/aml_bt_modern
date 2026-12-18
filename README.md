@@ -26,7 +26,7 @@
   - USB：W1U/W2/W2L 复位与初始化顺序按旧驱动（W2/W2L `powersave_clear`，`sw_reset` W2=5→4、W1U/W2L=7→4）；W1U 12 字节头/ADD 偏移；W2 下载后写 48B `ManfData` 到 `0x514970`；15.4 FIFO 仅 W2L 生效；`DRIVER_FW_STATUS INIT_FLAG` 与 8 TX 队列描述符初始化；
   - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
   - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee`、`aml_rclist`/`bt_logctrl`；UART `HCI_15P4_PKT` 分帧分流；
-  - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，可通过 `br_only_addrs` 按远端地址禁用 EDR（ECH-E9 音箱需要 BR-only，QCY 耳机需要 EDR），实测两种设备播放均稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
+  - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，支持 `br_only_addrs` 静态按地址禁用 EDR，以及 `auto_br_only` 自动检测 completion 停顿并原地降级该地址为 BR-only（ECH-E9 音箱自动降级，QCY/Redmi 耳机保持 EDR），实测播放稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
 - **WiFi 栈现状**：`wifi/w1` 已从 `w1-aml` 复制并适配（生成 `aml_sdio.ko`、`vlsicomm.ko`）；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)。
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；

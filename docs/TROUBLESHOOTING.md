@@ -728,3 +728,19 @@ echo "Diagnostic info saved to diagnostic.log"
    - ECH-E9 回连：日志出现 `br_only: fc:58:fa:30:a0:47 uses BR-only (pkt_type=0xff1e)`、`requesting central role ...`、`br_only: restricting ACL handle ...`；`hcitool con` 为 `lm CENTRAL AUTH ENCRYPT`；Kodi 播放 FLAC 60s 无 completion gap、无断连。
    - QCY 同时保留 EDR：`hcitool con` 为 `lm CENTRAL AUTH ENCRYPT`；Kodi 播放 FLAC 60s 无 completion gap、无断连。
    - 结论：单个驱动/镜像即可同时服务两种设备，无需全局切换 `br_only`。
+
+
+### 2026-12-18 自动检测并降级 BR-only
+
+- 目标：不依赖 `/storage/.config/modprobe.d/aml_bt_uart.conf` 静态列表，未知设备默认启用 EDR；当某远端 ACL 链路出现真实 completion 停顿时自动学习该地址并切换为 BR-only。
+- 判定逻辑：
+  - `HCI_EV_CONN_COMPLETE` 建立 handle→`bdaddr` 跟踪项；TX 路径按 ACL handle 统计提交包数与最后 TX 时间；`HCI_EV_NUM_COMP_PKTS` 按 handle 统计完成包数与最后 completion 时间。
+  - delayed work `auto_br_work` 在 outstanding 达到 `auto_br_min_outstanding`（默认 2）时于最后 TX 后 `auto_br_stall_ms`（默认 500ms）检查；Num Comp 路径也会在 completion 回来时检查。
+  - 只有 `tx_pkts > comp_pkts`、outstanding ≥ 下限，且最后 TX 与最后 completion 都超过阈值才判定为真实停顿。这样排除空闲后首次发包产生的“大 gap”（实测 Redmi Buds 出现 `gap 512ms` 但 `last_acl_age=12ms`，未触发降级）。
+  - 判定成功后记录运行期 `learned_br` 地址并调度 `role_work`；`role_work` 对匹配连接发送 `HCI_OP_CHANGE_CONN_PTYPE`（pkt_type `0xff1e`，等待 Command Status 超时 2s），日志 `auto_br: completion stall ... learning BR-only` 与 `br_only: restricting ACL handle ...`。
+  - 后续同地址连接：主动 `HCI_OP_CREATE_CONN` 在 `hdev_send` 直接使用 BR-only pkt_type（日志 `br_only: <addr> uses BR-only`），入连接由 `role_work` 发送 Change Conn Pkt Type；无需再等待停顿。
+- 实测结果：
+  - 干净启动、无静态 `br_only_addrs`：ECH-E9 连接后出现 `auto_br: completion stall 504ms outstanding=8 on ACL handle 0x0039 (fc:58:fa:30:a0:47)`，随后 `br_only: restricting ACL handle 0x0039 (pkt_type=0xff1e)` 成功（2000ms 超时下无报错）；播放 FLAC 25s 无 completion gap、无断连。
+  - 断开重连 ECH-E9：直接打印 `br_only: fc:58:fa:30:a0:47 uses BR-only (pkt_type=0xff1e)`，无 `auto_br` 触发。
+  - QCY Melobuds ANC 与 Redmi Buds 4 Pro 在默认 EDR 下播放 20s+ 均未触发 `auto_br`，保持 EDR。
+- 说明：自动学习仅运行期有效（模块重载/重启清空），如需跨重启保留或避免首次连接的短暂停顿，把地址写入 `br_only_addrs`；`auto_br_only=0` 可关闭自动逻辑，`auto_br_stall_ms=0` 同样禁用阈值判断。

@@ -29,6 +29,7 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/bitops.h>
+#include <linux/spinlock.h>
 #include <linux/etherdevice.h>
 #include <linux/namei.h>
 #include <net/bluetooth/bluetooth.h>
@@ -95,6 +96,30 @@ struct aml_bt_hci_rp_read_afh_map {
 /* Maximum H4 header + payload we buffer (type byte excluded) */
 #define AML_BT_UART_RX_MAX          2048
 #define AML_BT_UART_CMD_MAX         260
+#define AML_BT_ACL_TRACK_MAX        8
+#define AML_BT_LEARNED_BR_MAX       16
+
+struct aml_bt_acl_track {
+    bool valid;
+    u16 handle;
+    bdaddr_t addr;
+    u64 tx_pkts;
+    u64 comp_pkts;
+    unsigned long last_tx_jiffies;
+    unsigned long last_comp_jiffies;
+};
+
+struct aml_bt_learned_br {
+    bool valid;
+    bdaddr_t addr;
+};
+
+struct aml_bt_auto_event {
+    u16 handle;
+    bdaddr_t addr;
+    u64 outstanding;
+    unsigned long gap_ms;
+};
 
 struct aml_bt_uart {
     struct device *dev;
@@ -150,6 +175,12 @@ struct aml_bt_uart {
     struct delayed_work role_work;
     unsigned int role_retries;
     struct workqueue_struct *probe_wq;
+
+    /* Per-ACL completion tracking for automatic BR-only downgrade */
+    spinlock_t track_lock;
+    struct aml_bt_acl_track acl_track[AML_BT_ACL_TRACK_MAX];
+    struct aml_bt_learned_br learned_br[AML_BT_LEARNED_BR_MAX];
+    struct delayed_work auto_br_work;
 };
 
 static struct aml_bt_uart *aml_bt_uart_global;
@@ -210,6 +241,18 @@ static char *br_only_addrs;
 module_param(br_only_addrs, charp, 0644);
 MODULE_PARM_DESC(br_only_addrs, "Comma/space separated remote BD addresses that must use BR-only");
 
+static bool auto_br_only = true;
+module_param(auto_br_only, bool, 0644);
+MODULE_PARM_DESC(auto_br_only, "Automatically downgrade ACL links to BR-only after completion stalls (default: true)");
+
+static unsigned int auto_br_stall_ms = 500;
+module_param(auto_br_stall_ms, uint, 0644);
+MODULE_PARM_DESC(auto_br_stall_ms, "ACL completion stall threshold for auto BR-only downgrade (ms, 0 = disabled, default: 500)");
+
+static unsigned int auto_br_min_outstanding = 2;
+module_param(auto_br_min_outstanding, uint, 0644);
+MODULE_PARM_DESC(auto_br_min_outstanding, "Minimum in-flight ACL packets for auto BR-only stall detection (default: 2)");
+
 static bool force_central = true;
 module_param(force_central, bool, 0644);
 MODULE_PARM_DESC(force_central, "Force local device to be central for ACL links (default: true)");
@@ -237,6 +280,279 @@ static int aml_bt_uart_tty_write(struct aml_bt_uart *u, const u8 *buf, int len)
     u->tx_bytes += len;
 
     return 0;
+}
+
+static bool aml_bt_uart_learned_br_lookup_locked(struct aml_bt_uart *u,
+                                                const bdaddr_t *addr)
+{
+    int i;
+
+    for (i = 0; i < AML_BT_LEARNED_BR_MAX; i++) {
+        if (u->learned_br[i].valid &&
+            !memcmp(u->learned_br[i].addr.b, addr->b, sizeof(addr->b)))
+            return true;
+    }
+
+    return false;
+}
+
+static bool aml_bt_uart_learn_br_locked(struct aml_bt_uart *u,
+                                        const bdaddr_t *addr)
+{
+    int i;
+    int free_slot = -1;
+
+    for (i = 0; i < AML_BT_LEARNED_BR_MAX; i++) {
+        if (u->learned_br[i].valid) {
+            if (!memcmp(u->learned_br[i].addr.b, addr->b, sizeof(addr->b)))
+                return false;
+        } else if (free_slot < 0) {
+            free_slot = i;
+        }
+    }
+
+    if (free_slot < 0)
+        return false;
+
+    u->learned_br[free_slot].valid = true;
+    memcpy(u->learned_br[free_slot].addr.b, addr->b, sizeof(addr->b));
+    return true;
+}
+
+static void aml_bt_uart_clear_acl_tracks(struct aml_bt_uart *u)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    memset(u->acl_track, 0, sizeof(u->acl_track));
+    spin_unlock_irqrestore(&u->track_lock, flags);
+}
+
+static void aml_bt_uart_track_conn_complete(struct aml_bt_uart *u, u16 handle,
+                                            const bdaddr_t *addr)
+{
+    unsigned long flags;
+    int i;
+    int slot = -1;
+    unsigned long now = jiffies;
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    for (i = 0; i < AML_BT_ACL_TRACK_MAX; i++) {
+        if (u->acl_track[i].valid && u->acl_track[i].handle == handle) {
+            slot = i;
+            break;
+        }
+        if (!u->acl_track[i].valid && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        slot = 0;
+    memset(&u->acl_track[slot], 0, sizeof(u->acl_track[slot]));
+    u->acl_track[slot].valid = true;
+    u->acl_track[slot].handle = handle;
+    memcpy(u->acl_track[slot].addr.b, addr->b, sizeof(addr->b));
+    u->acl_track[slot].last_tx_jiffies = now;
+    u->acl_track[slot].last_comp_jiffies = now;
+    spin_unlock_irqrestore(&u->track_lock, flags);
+}
+
+static void aml_bt_uart_track_disconn(struct aml_bt_uart *u, u16 handle)
+{
+    unsigned long flags;
+    int i;
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    for (i = 0; i < AML_BT_ACL_TRACK_MAX; i++) {
+        if (u->acl_track[i].valid && u->acl_track[i].handle == handle) {
+            u->acl_track[i].valid = false;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&u->track_lock, flags);
+}
+
+static bool aml_bt_uart_auto_learn_locked(struct aml_bt_uart *u,
+                                          struct aml_bt_acl_track *e,
+                                          unsigned long now,
+                                          unsigned int min_outstanding,
+                                          unsigned long stall_jiffies,
+                                          struct aml_bt_auto_event *ev)
+{
+    u64 outstanding;
+    unsigned long tx_age;
+    unsigned long comp_age;
+
+    if (!e->valid || e->tx_pkts <= e->comp_pkts ||
+        !min_outstanding || !stall_jiffies)
+        return false;
+
+    outstanding = e->tx_pkts - e->comp_pkts;
+    if (outstanding < min_outstanding)
+        return false;
+
+    if (time_before(now, e->last_tx_jiffies + stall_jiffies) ||
+        time_before(now, e->last_comp_jiffies + stall_jiffies))
+        return false;
+
+    if (aml_bt_uart_learned_br_lookup_locked(u, &e->addr))
+        return false;
+    if (!aml_bt_uart_learn_br_locked(u, &e->addr))
+        return false;
+
+    if (ev) {
+        ev->handle = e->handle;
+        memcpy(ev->addr.b, e->addr.b, sizeof(ev->addr.b));
+        ev->outstanding = outstanding;
+        tx_age = jiffies_to_msecs(now - e->last_tx_jiffies);
+        comp_age = jiffies_to_msecs(now - e->last_comp_jiffies);
+        ev->gap_ms = max(tx_age, comp_age);
+    }
+
+    return true;
+}
+
+static void aml_bt_uart_auto_br_work(struct work_struct *work)
+{
+    struct aml_bt_uart *u = container_of(to_delayed_work(work),
+                                         struct aml_bt_uart,
+                                         auto_br_work);
+    struct aml_bt_auto_event events[AML_BT_ACL_TRACK_MAX];
+    unsigned int min_outstanding;
+    unsigned long stall_jiffies;
+    unsigned long next_rearm = 0;
+    unsigned long flags;
+    unsigned long now = jiffies;
+    unsigned int event_count = 0;
+    unsigned int i;
+
+    if (!READ_ONCE(auto_br_only) || !READ_ONCE(auto_br_stall_ms) ||
+        !READ_ONCE(u->probe_wq))
+        return;
+
+    min_outstanding = READ_ONCE(auto_br_min_outstanding);
+    if (!min_outstanding)
+        min_outstanding = 1;
+    stall_jiffies = msecs_to_jiffies(READ_ONCE(auto_br_stall_ms));
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    for (i = 0; i < AML_BT_ACL_TRACK_MAX; i++) {
+        struct aml_bt_acl_track *e = &u->acl_track[i];
+        u64 outstanding;
+        unsigned long deadline;
+
+        if (!e->valid || e->tx_pkts <= e->comp_pkts)
+            continue;
+        if (aml_bt_uart_learned_br_lookup_locked(u, &e->addr))
+            continue;
+        outstanding = e->tx_pkts - e->comp_pkts;
+        if (outstanding < min_outstanding)
+            continue;
+
+        if (aml_bt_uart_auto_learn_locked(u, e, now, min_outstanding,
+                                          stall_jiffies,
+                                          event_count < ARRAY_SIZE(events) ?
+                                          &events[event_count] : NULL)) {
+            if (event_count < ARRAY_SIZE(events))
+                event_count++;
+            continue;
+        }
+
+        deadline = max(e->last_tx_jiffies, e->last_comp_jiffies) +
+                   stall_jiffies;
+        if (time_before(now, deadline) &&
+            (!next_rearm || time_before(deadline, next_rearm)))
+            next_rearm = deadline;
+    }
+    spin_unlock_irqrestore(&u->track_lock, flags);
+
+    for (i = 0; i < event_count; i++) {
+        aml_bt_warn(u->bt,
+                    "auto_br: completion stall %lums outstanding=%llu on ACL handle 0x%04x (%pMR); learning BR-only (runtime; add to br_only_addrs to persist)\n",
+                    events[i].gap_ms, events[i].outstanding,
+                    events[i].handle, &events[i].addr);
+    }
+    if (event_count)
+        mod_delayed_work(u->probe_wq, &u->role_work, 0);
+
+    if (next_rearm && READ_ONCE(u->probe_wq)) {
+        unsigned long delay = time_after(next_rearm, jiffies) ?
+                              next_rearm - jiffies : 1;
+
+        if (!delay)
+            delay = 1;
+        mod_delayed_work(u->probe_wq, &u->auto_br_work, delay);
+    }
+}
+
+static void aml_bt_uart_track_tx(struct aml_bt_uart *u, u16 handle)
+{
+    unsigned long flags;
+    unsigned int min_outstanding;
+    bool arm = false;
+    int i;
+
+    if (!READ_ONCE(auto_br_only) || !READ_ONCE(auto_br_stall_ms))
+        return;
+
+    min_outstanding = READ_ONCE(auto_br_min_outstanding);
+    if (!min_outstanding)
+        min_outstanding = 1;
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    for (i = 0; i < AML_BT_ACL_TRACK_MAX; i++) {
+        struct aml_bt_acl_track *e = &u->acl_track[i];
+
+        if (e->valid && e->handle == handle) {
+            e->tx_pkts++;
+            e->last_tx_jiffies = jiffies;
+            if (e->tx_pkts > e->comp_pkts &&
+                e->tx_pkts - e->comp_pkts >= min_outstanding)
+                arm = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&u->track_lock, flags);
+
+    if (arm && READ_ONCE(u->probe_wq))
+        mod_delayed_work(u->probe_wq, &u->auto_br_work,
+                         msecs_to_jiffies(READ_ONCE(auto_br_stall_ms)));
+}
+
+static bool aml_bt_uart_track_comp(struct aml_bt_uart *u, u16 handle,
+                                   u32 pkts, unsigned long now,
+                                   struct aml_bt_auto_event *ev)
+{
+    unsigned long flags;
+    unsigned int min_outstanding;
+    unsigned long stall_jiffies;
+    bool learned = false;
+    int i;
+
+    min_outstanding = READ_ONCE(auto_br_min_outstanding);
+    if (!min_outstanding)
+        min_outstanding = 1;
+    stall_jiffies = msecs_to_jiffies(READ_ONCE(auto_br_stall_ms));
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    for (i = 0; i < AML_BT_ACL_TRACK_MAX; i++) {
+        struct aml_bt_acl_track *e = &u->acl_track[i];
+
+        if (!e->valid || e->handle != handle)
+            continue;
+
+        if (READ_ONCE(auto_br_only) && stall_jiffies)
+            learned = aml_bt_uart_auto_learn_locked(u, e, now,
+                                                     min_outstanding,
+                                                     stall_jiffies, ev);
+        if (pkts) {
+            e->comp_pkts += pkts;
+            e->last_comp_jiffies = now;
+        }
+        break;
+    }
+    spin_unlock_irqrestore(&u->track_lock, flags);
+
+    return learned;
 }
 
 static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
@@ -289,7 +605,29 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
     if (!u->hdev)
         return;
 
-    if ((force_central || READ_ONCE(br_only) || READ_ONCE(br_only_addrs)) &&
+    if (u->rx_type == HCI_EVENT_PKT) {
+        if (u->rx_buf[0] == HCI_EV_CONN_COMPLETE &&
+            u->rx_need >= 2 + sizeof(struct hci_ev_conn_complete) &&
+            u->rx_buf[1] == sizeof(struct hci_ev_conn_complete)) {
+            const struct hci_ev_conn_complete *ev =
+                (const void *)(u->rx_buf + 2);
+
+            if (!ev->status && ev->link_type == ACL_LINK)
+                aml_bt_uart_track_conn_complete(u,
+                                                le16_to_cpu(ev->handle) & 0x0fff,
+                                                &ev->bdaddr);
+        } else if (u->rx_buf[0] == HCI_EV_DISCONN_COMPLETE &&
+                   u->rx_need >= 2 + sizeof(struct hci_ev_disconn_complete) &&
+                   u->rx_buf[1] == sizeof(struct hci_ev_disconn_complete)) {
+            const struct hci_ev_disconn_complete *ev =
+                (const void *)(u->rx_buf + 2);
+
+            aml_bt_uart_track_disconn(u, le16_to_cpu(ev->handle) & 0x0fff);
+        }
+    }
+
+    if ((force_central || READ_ONCE(br_only) || READ_ONCE(br_only_addrs) ||
+         READ_ONCE(auto_br_only)) &&
         READ_ONCE(u->probe_wq) && u->rx_type == HCI_EVENT_PKT) {
         if (u->rx_buf[0] == HCI_EV_CONN_COMPLETE &&
             u->rx_need >= 2 + sizeof(struct hci_ev_conn_complete) &&
@@ -358,15 +696,27 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
         u64 outstanding = u->tx_acl_done > u->comp_pkts ?
                           u->tx_acl_done - u->comp_pkts : 0;
         u8 num_handles = u->rx_buf[2];
+        struct aml_bt_auto_event auto_events[4];
+        unsigned int auto_event_count = 0;
         u32 pkts = 0;
         unsigned int i;
 
         for (i = 0; i < num_handles; i++) {
             unsigned int off = 3 + i * 4;
+            u16 handle;
+            u32 handle_pkts;
 
             if (off + 4 > u->rx_need)
                 break;
-            pkts += u->rx_buf[off + 2] | (u->rx_buf[off + 3] << 8);
+            handle = get_unaligned_le16(&u->rx_buf[off]) & 0x0fff;
+            handle_pkts = get_unaligned_le16(&u->rx_buf[off + 2]);
+            pkts += handle_pkts;
+            if (aml_bt_uart_track_comp(u, handle, handle_pkts, now,
+                                       auto_event_count < ARRAY_SIZE(auto_events) ?
+                                       &auto_events[auto_event_count] : NULL)) {
+                if (auto_event_count < ARRAY_SIZE(auto_events))
+                    auto_event_count++;
+            }
         }
 
         if (u->last_comp_jiffies &&
@@ -396,6 +746,15 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
 
         u->comp_pkts += pkts;
         u->last_comp_jiffies = now;
+
+        for (i = 0; i < auto_event_count; i++) {
+            aml_bt_warn(u->bt,
+                        "auto_br: completion stall %lums outstanding=%llu on ACL handle 0x%04x (%pMR); learning BR-only (runtime; add to br_only_addrs to persist)\n",
+                        auto_events[i].gap_ms, auto_events[i].outstanding,
+                        auto_events[i].handle, &auto_events[i].addr);
+        }
+        if (auto_event_count && READ_ONCE(u->probe_wq))
+            mod_delayed_work(u->probe_wq, &u->role_work, 0);
     }
 
     skb = bt_skb_alloc(u->rx_need, GFP_ATOMIC);
@@ -1024,7 +1383,7 @@ static bool aml_bt_uart_mac_token_match(const char *s, size_t len,
     return true;
 }
 
-static bool aml_bt_uart_addr_br_only(const bdaddr_t *addr)
+static bool aml_bt_uart_static_addr_br_only(const bdaddr_t *addr)
 {
     const char *list = READ_ONCE(br_only_addrs);
     const char *p;
@@ -1049,6 +1408,23 @@ static bool aml_bt_uart_addr_br_only(const bdaddr_t *addr)
     return false;
 }
 
+static bool aml_bt_uart_addr_br_only(struct aml_bt_uart *u,
+                                     const bdaddr_t *addr)
+{
+    unsigned long flags;
+    bool found;
+
+    if (aml_bt_uart_static_addr_br_only(addr))
+        return true;
+    if (!u)
+        return false;
+
+    spin_lock_irqsave(&u->track_lock, flags);
+    found = aml_bt_uart_learned_br_lookup_locked(u, addr);
+    spin_unlock_irqrestore(&u->track_lock, flags);
+    return found;
+}
+
 static void aml_bt_uart_fixup_create_conn(struct aml_bt_uart *u,
                                           struct hci_dev *hdev,
                                           struct sk_buff *skb)
@@ -1056,8 +1432,7 @@ static void aml_bt_uart_fixup_create_conn(struct aml_bt_uart *u,
     struct hci_cp_create_conn *cp;
     u16 pkt_type;
 
-    if (!READ_ONCE(br_only_addrs) ||
-        hci_skb_pkt_type(skb) != HCI_COMMAND_PKT ||
+    if (hci_skb_pkt_type(skb) != HCI_COMMAND_PKT ||
         skb->len < HCI_COMMAND_HDR_SIZE + sizeof(*cp))
         return;
 
@@ -1065,7 +1440,7 @@ static void aml_bt_uart_fixup_create_conn(struct aml_bt_uart *u,
         return;
 
     cp = (struct hci_cp_create_conn *)(skb->data + HCI_COMMAND_HDR_SIZE);
-    if (!aml_bt_uart_addr_br_only(&cp->bdaddr))
+    if (!aml_bt_uart_addr_br_only(u, &cp->bdaddr))
         return;
 
     pkt_type = (hdev->pkt_type | AML_BT_EDR_DISABLE_MASK) & ACL_PTYPE_MASK;
@@ -1082,10 +1457,10 @@ static void aml_bt_uart_role_work(struct work_struct *work)
     struct hci_conn *conn;
     u16 ptype_handles[4];
     unsigned int ptype_count = 0;
-    int i;
+    unsigned int i;
 
     if ((!force_central && !READ_ONCE(br_only) &&
-         !READ_ONCE(br_only_addrs)) ||
+         !READ_ONCE(br_only_addrs) && !READ_ONCE(auto_br_only)) ||
         !hdev || !test_bit(HCI_UP, &hdev->flags))
         return;
 
@@ -1097,7 +1472,7 @@ static void aml_bt_uart_role_work(struct work_struct *work)
             continue;
 
         conn_br_only = READ_ONCE(br_only) ||
-                       aml_bt_uart_addr_br_only(&conn->dst);
+                       aml_bt_uart_addr_br_only(u, &conn->dst);
         if (conn_br_only && ptype_count < ARRAY_SIZE(ptype_handles))
             ptype_handles[ptype_count++] = conn->handle;
 
@@ -1128,7 +1503,7 @@ static void aml_bt_uart_role_work(struct work_struct *work)
                     ptype_handles[i], le16_to_cpu(cp.pkt_type));
         skb = aml_bt_uart_cmd_sync_ev(hdev, HCI_OP_CHANGE_CONN_PTYPE,
                                       &cp, sizeof(cp), HCI_EV_CMD_STATUS,
-                                      200);
+                                      2000);
         if (IS_ERR(skb))
             aml_bt_warn(u->bt,
                         "br_only: Change Conn Pkt Type failed for handle 0x%04x: %ld\n",
@@ -1141,6 +1516,9 @@ static void aml_bt_uart_role_work(struct work_struct *work)
 static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
 {
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
+
+    if (u)
+        aml_bt_uart_clear_acl_tracks(u);
 
     if (br_only) {
         hdev->pkt_type |= AML_BT_EDR_DISABLE_MASK;
@@ -1193,6 +1571,7 @@ static int aml_bt_uart_hdev_close(struct hci_dev *hdev)
          * (stop/unregister) cancel and destroy it after close returns.
          */
         WRITE_ONCE(u->probe_enabled, false);
+        aml_bt_uart_clear_acl_tracks(u);
         aml_bt_uart_tx_reset(u);
     }
 
@@ -1218,9 +1597,12 @@ static int aml_bt_uart_queue_skb(struct aml_bt_uart *u, struct sk_buff *skb)
 {
     u8 pkt_type = hci_skb_pkt_type(skb);
 
-    if (pkt_type == HCI_ACLDATA_PKT && skb->len >= 2)
-        WRITE_ONCE(u->last_acl_handle,
-                   get_unaligned_le16(skb->data) & 0x0fff);
+    if (pkt_type == HCI_ACLDATA_PKT && skb->len >= 2) {
+        u16 handle = get_unaligned_le16(skb->data) & 0x0fff;
+
+        WRITE_ONCE(u->last_acl_handle, handle);
+        aml_bt_uart_track_tx(u, handle);
+    }
     skb_push(skb, 1);
     skb->data[0] = pkt_type;
 
@@ -2010,11 +2392,13 @@ int aml_bt_uart_start(struct aml_bt_dev *dev)
         aml_bt_info(u->bt, "UART RF override: antenna=%u bt_sink=%u\n",
                     u->antenna, u->bt_sink);
     init_completion(&u->evt_complete);
+    spin_lock_init(&u->track_lock);
     skb_queue_head_init(&u->tx_queue);
     INIT_WORK(&u->tx_work, aml_bt_uart_tx_work);
     INIT_DELAYED_WORK(&u->gap_probe_work, aml_bt_uart_gap_probe_work);
     INIT_DELAYED_WORK(&u->keepalive_work, aml_bt_uart_keepalive_work);
     INIT_DELAYED_WORK(&u->role_work, aml_bt_uart_role_work);
+    INIT_DELAYED_WORK(&u->auto_br_work, aml_bt_uart_auto_br_work);
     u->probe_wq = alloc_ordered_workqueue("aml_bt_uart_probe", 0);
     if (!u->probe_wq) {
         kfree(u);
@@ -2049,6 +2433,7 @@ err:
     cancel_delayed_work_sync(&u->gap_probe_work);
     cancel_delayed_work_sync(&u->keepalive_work);
     cancel_delayed_work_sync(&u->role_work);
+    cancel_delayed_work_sync(&u->auto_br_work);
     destroy_workqueue(u->probe_wq);
     WRITE_ONCE(u->probe_wq, NULL);
     kfree(u);
@@ -2076,6 +2461,7 @@ void aml_bt_uart_stop(void)
         cancel_delayed_work_sync(&u->gap_probe_work);
         cancel_delayed_work_sync(&u->keepalive_work);
         cancel_delayed_work_sync(&u->role_work);
+        cancel_delayed_work_sync(&u->auto_br_work);
         if (u->probe_wq) {
             destroy_workqueue(u->probe_wq);
             WRITE_ONCE(u->probe_wq, NULL);
@@ -2086,6 +2472,7 @@ void aml_bt_uart_stop(void)
         cancel_delayed_work_sync(&u->gap_probe_work);
         cancel_delayed_work_sync(&u->keepalive_work);
         cancel_delayed_work_sync(&u->role_work);
+        cancel_delayed_work_sync(&u->auto_br_work);
         destroy_workqueue(u->probe_wq);
         WRITE_ONCE(u->probe_wq, NULL);
     }
