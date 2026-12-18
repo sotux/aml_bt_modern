@@ -60,6 +60,8 @@
 | 文档 | 说明 | 更新日期 |
 |------|------|---------|
 | **[W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md)** | W1 蓝牙固件 `w1_bt_fw_uart.bin` 逆向分析：镜像布局、启动流程、HCI 分发、UART/ACL 通路与 A2DP 停顿线索 | 2026-12-18 |
+| **[W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md)** | W1 WiFi 驱动现状详细分析（模块结构、初始化、固件/HAL、TX/RX、MLME、安全、PM、技术债），作为重构基线 | 2026-12-18 |
+| **[W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md)** | W1 WiFi mac80211 重构方案、能力审计、接口映射与分阶段实施计划 | 2026-12-18 |
 
 ### 项目进度文档
 
@@ -150,7 +152,11 @@ API.md (查看接口)
 
 ## 🔄 文档更新历史
 
-### 2026-12-17 (最新)
+### 2026-12-18 (最新)
+- ✅ 新增 W1 WiFi 驱动现状详细分析与 mac80211 重构方案文档
+- ✅ 更新 W1 WiFi 现状与重构准备材料
+
+### 2026-12-17
 - ✅ 分析旧驱动 `aml_bt/`、`w1-aml/`、`w2-aml/`，新增 8 个 `LEGACY_*` 参考文档
 - ✅ 按旧驱动源码修正 `ARCHITECTURE.md`、`IMPLEMENTATION.md`、`API.md`、`TROUBLESHOOTING.md`、`TESTING.md`、`README.md`
 - ✅ 修正：传输层协议（USB CBW/SDIO func/UART TCI/PCIe）、共享 SRAM 与 ring 偏移指针、PMU/AON 寄存器、固件裸头格式、模块文件清单、PM 与恢复流程
@@ -188,7 +194,7 @@ API.md (查看接口)
 
 ---
 
-**文档最后更新**: 2026-12-17
+**文档最后更新**: 2026-12-18
 
 **项目状态**: 🟡 驱动框架完成，正按旧驱动硬件细节对齐调试
 

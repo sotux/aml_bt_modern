@@ -20,6 +20,10 @@
 - 构建产物：
   - `aml_sdio.ko`
   - `vlsicomm.ko`
+
+W1 WiFi 现有实现细节与 mac80211 重构准备见：
+- [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md)
+- [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md)
 - CoreELEC `package.mk` 的 `make_target()` 目前只编译 `wifi/w1/vmac`；
   `modules-load.d` 加载 `aml_sdio`、`vlsicomm`（以及 `wifi_dummy`）。
 

@@ -1,0 +1,256 @@
+# W1 WiFi mac80211 重构方案
+
+> 记录日期：2026-12-18  
+> 目标：在保留 W1 SDIO/HAL/固件下载/电源与 BT 协作能力的前提下，重新实现一个基于 Linux mac80211 的 W1 WiFi host 驱动。  
+> 当前状态：方案与调研阶段；尚未开始 mac80211 版本实现。现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线。
+
+---
+
+## 1. 可行性结论
+
+可行，但需要明确这不是“把现有 W1 驱动的几个 cfg80211 回调替换掉”，而是：
+
+> **保留 W1 SDIO、HAL、固件下载、RF 校准、PMU/BT 协作等底层能力，替换 W1 自研的 host MAC/MLME/速率控制/cfg80211/接口管理，让 mac80211 承担 Linux 侧 802.11 协议栈和接口管理。**
+
+主要依据：
+
+- 现有 W1 驱动已经有 `cfg80211_ops`（[wifi_cfg80211.c](../wifi/w1/vmac/wifi_cfg80211.c)），但内部自带 `wifi_mac_*`、`rc80211_minstrel*`、聚合调度、加解密、P2P、省电和接口管理；
+- W1 的 SDIO/HAL 已经能收发携带 802.11 帧的 TX/RX descriptor；
+- W1 固件和 RF 配置已有明确的下载、校准和寄存器访问路径；
+- 但 W1 的 firmware 命令协议、TX descriptor、STA/CAM key 表、A-MPDU 机制是私有格式，需要做映射和实机验证。
+
+建议先做 **STA + scan + connect + ping** 的最小 PoC，再逐步扩展 AP/P2P/省电/聚合；不要一开始就删除现有 `vmac` 驱动。
+
+---
+
+## 2. 目标架构
+
+在 `wifi/w1/` 下新旧两套并存：
+
+```text
+wifi/w1/
+├── vmac/                 # 当前可工作的 legacy vmac 驱动（保留）
+└── mac80211/
+    ├── w1_sdio.c         # SDIO 总线、固件、电源、EFUSE、BT 共享
+    ├── w1_hal.c          # HAL 命令、寄存器、RF/校准
+    ├── w1_tx.c           # ieee80211_ops.tx -> W1 TX descriptor
+    ├── w1_rx.c           # SDIO RX -> ieee80211_rx_irqsafe
+    ├── w1_mac80211.c     # ieee80211_alloc_hw/register_hw、ieee80211_ops
+    ├── w1_keys.c         # set_key / CAM / 加密能力
+    ├── w1_scan.c         # SW scan 或固件 scan 适配
+    └── w1_coex.c         # W1 WiFi/BT 共享 SDIO 与 PM 协作
+```
+
+模块可以先拆为：
+
+- `aml_w1_sdio.ko`：SDIO/HAL/固件/电源/EFUSE/BT 共享层
+- `aml_w1_mac80211.ko`：mac80211 core
+
+约束：
+
+- 两个模块通过明确的 ops 结构交互，不继续新增 `EXPORT_SYMBOL` 全局状态变量；
+- 跨模块导出统一 `EXPORT_SYMBOL_GPL`；
+- 同一张 SDIO 卡仍需由共享 SDIO 层统一管理 func1/2/5/7、power、clock、suspend/resume；
+- 旧 `vmac` 和新 mac80211 不能同时绑定同一个 W1 SDIO 设备，通过编译/模块配置选择。
+
+---
+
+## 3. 能力审计（Go/No-Go 前提）
+
+在写 mac80211 驱动前，先确认 W1 固件/HAL 的边界：
+
+1. W1 固件接收的是完整 802.11 帧还是 W1 私有 MAC 帧？
+2. 固件是否自己执行扫描，还是只需 host 切信道并发送 Probe Request？
+3. 固件是否要求 host 注册每个 STA 的 AID/MAC/加密标志？
+4. TX descriptor 是否支持：
+   - legacy/HT/VHT rate、retry、RTS/CTS、NoAck
+   - 硬件 CAM 加密或软件加密
+   - A-MPDU/Block Ack
+5. RX descriptor 能否提供：
+   - 原始 802.11 帧
+   - RSSI、rate、bandwidth、channel
+   - 加密/解密状态、FCS/ICV/MIC 状态
+6. mac80211 生成的标准 Auth/Assoc/Probe/Deauth/Action 帧能否被 W1 HAL 接受？
+7. `phy_register_sta_id`、`phy_set_cam_mode`、`phy_clr_key`、`phy_set_rx_filter` 等如何映射到 `sta_add/sta_state/set_key/configure_filter`？
+
+建议在 `wifi/w1/mac80211/` 同时维护一份 `CAPABILITY_MATRIX.md`，经实测确认后再决定哪些 mac80211 特性可以声明。
+
+---
+
+## 4. mac80211 接口映射草案
+
+### 4.1 `ieee80211_ops` 最小集合
+
+Linux 5.15 的 `struct ieee80211_ops` 中，PoC 优先实现：
+
+- 生命周期：`start` / `stop`
+- 接口：`add_interface` / `change_interface` / `remove_interface`
+- 配置：`config` / `bss_info_changed`
+- 数据面：`tx`（或 TXQ 模型下的 `wake_tx_queue` + `ieee80211_tx_dequeue`）
+- 过滤：`configure_filter`
+- 管理帧：`mgmt_tx` / `mgmt_tx_cancel_wait`
+- STA：`sta_add` / `sta_remove` / `sta_state`
+- 密钥：`set_key`
+- 参数：`set_rts_threshold` / `set_frag_threshold`
+- 队列：`conf_tx`
+- 冲刷：`flush`
+- 扫描：先实现 mac80211 SW scan（`sw_scan_start` / `sw_scan_complete`）；若固件扫描更合适再改为 `hw_scan`
+- P2P 阶段：`remain_on_channel` / `cancel_remain_on_channel`
+- AP 阶段：`start_ap` / `stop_ap` / `set_beacon` / `change_beacon`
+
+### 4.2 现有 W1 组件去留
+
+| 现有组件 | 处理建议 |
+|---|---|
+| `w1_sdio/w1_sdio.c` | 复用 SDIO 访问、EFUSE、PMU、BT 共享；整理成共享总线层 |
+| `wifi_hal.c` | 保留 HAL/TX/RX 基础机制，重构对外 API |
+| `wifi_hal_cmd.c` | 保留固件命令与 RF/校准；按 mac80211 需要裁剪 |
+| `wifi_hal_txdesc.c` | 保留 TX descriptor 构造，去掉与旧 MLME 强耦合部分 |
+| `wifi_drv_reg_ops.c` | 保留寄存器访问，纳入 HAL |
+| `wifi_cfg80211.c` | 删除/替换，由 mac80211 接管 cfg80211 |
+| `wifi_mac_*.c` | 大部分替换：MLME/STA/扫描/速率/加密/P2P/省电 |
+| `rc80211_minstrel*` | 由 mac80211 速率控制替换 |
+| `crypto/` | 若走 mac80211 软件加密可移除；若走 W1 CAM 需重写 key 映射 |
+| `wifi_drv_xmit.c` | 保留 TX descriptor 组装思想，删除私有聚合/重传调度 |
+| `wifi_pt_*`、`wifi_iwpriv_cmd.c` | 从生产路径解耦，改为 debugfs/testmode/可选模块 |
+| `wifi_android.c` | 与 Android 相关部分清理或配置隔离 |
+
+### 4.3 数据路径
+
+#### TX
+
+```text
+wpa_supplicant/网络栈
+  -> mac80211
+     -> w1_ops.tx(hw, control, skb)
+        -> 解析 ieee80211_tx_info（rate/retry/加密/ack）
+        -> 构造 W1 TX descriptor
+        -> w1 HAL / SDIO 发送
+        -> TX status -> ieee80211_tx_status_irqsafe()
+```
+
+注意：
+
+- mac80211 交给驱动的是 802.11 帧和 `ieee80211_tx_info`，不能再走旧 `wifi_mac_encap()`/`wifi_mac_build_txinfo()` 的私有 MLME 前置逻辑；
+- 如果使用 mac80211 TXQ，需实现 `wake_tx_queue()` 并调用 `ieee80211_tx_dequeue()`；
+- 发送完成必须正确回报 ACK/失败状态，否则 mac80211 队列和 BA 会卡住。
+
+#### RX
+
+```text
+SDIO RX -> W1 RX descriptor
+  -> 解析 802.11 帧与 radio status
+  -> 填充 ieee80211_rx_status（频段/信道/RSSI/速率/加密等）
+  -> ieee80211_rx_irqsafe(hw, skb)
+```
+
+注意：
+
+- 不要先经过旧的 `wifi_mac_input_all()`、`wifi_mac_rx_complete()` 再做一次协议栈处理；
+- 需要保留 W1 RX 中的 FCS/ICV/MIC、replay counter、A-MSDU/A-MPDU 信息并正确转换；
+- 管理帧需由 mac80211 处理，不能再由 W1 私有 MLME 抢处理。
+
+#### 密钥与 STA
+
+- 如果 W1 CAM/HW 要求 host 下 key 和 STA ID：
+  - `sta_add/sta_state` 映射到 `phy_register_sta_id` / `phy_unregister_sta_id`；
+  - `set_key` 映射到 W1 CAM key 写入/清除命令；
+  - 注意 mac80211 的 key 生命周期与旧 `wifi_mac_encrypt.c` 不同，需要重新设计。
+- 如果 W1 硬件允许直接发送已由 mac80211 软件加密的帧：
+  - 优先验证软件加密路径；
+  - 需确认 RX 解密、replay 检查、TKIP MIC 是否由硬件或 mac80211 完成。
+
+#### 扫描与连接
+
+- 第一版优先使用 mac80211 软件 MLME/SW scan：
+  - wpa_supplicant 发起 connect；
+  - mac80211 生成 Auth/Assoc 帧；
+  - 驱动负责发送与 TX 状态反馈；
+  - `sw_scan_start`/`sw_scan_complete` 中适配 W1 信道切换和必要的 `phy_scan_cmd`。
+- 如果 W1 固件必须自己完成扫描/连接状态机，则需要在 HAL 中实现 `hw_scan` 或评估是否使用 fullmac offload；不能同时让旧 `wifi_mac_connect()` 运行。
+
+---
+
+## 5. 分阶段实施
+
+### 阶段 A：最小 STA PoC
+
+目标：验证 mac80211 与 W1 固件/HAL 的帧格式是否兼容。
+
+- 新 driver `aml_w1_mac80211` 仅支持 STA + monitor；
+- 2.4G/5G 基础信道；
+- 使用 mac80211 SW scan、SW MLME；
+- 实现 `tx`/`rx`/`mgmt_tx`/`config`/`bss_info_changed`/`sta_add/remove`；
+- 不实现 AP/P2P/省电/聚合/硬件加密；
+- 旧 `vmac` 模块保留，通过编译选项选择。
+
+验收：
+
+- `ieee80211_register_hw()` 成功；
+- `iw dev` 出现 `wlan0`；
+- `iw dev wlan0 scan` 能看到 AP；
+- `wpa_supplicant` 能认证/关联；
+- ping 通；
+- 卸载模块无崩溃；
+- 不影响 W1 BT 启动。
+
+### 阶段 B：安全与 TX/RX 完整化
+
+- 完成 `set_key` + `sta_state` 与 W1 CAM 的映射，或确认 mac80211 SW crypto 路径；
+- 实现 TX status/ACK 反馈；
+- 完成 WMM `conf_tx`、RTS/CTS、short preamble、rate/retry 映射；
+- 验证 2.4G/5G、HT20/HT40 速率。
+
+### 阶段 C：扫描、P2P、AP 与并发
+
+- 决定 SW scan 或 firmware `hw_scan`；
+- 实现 AP：`start_ap`/`stop_ap`/`set_beacon`/`change_beacon`/`bss_info_changed`；
+- 实现 P2P：`remain_on_channel`/`cancel_remain_on_channel`/`mgmt_tx`；
+- 用 `ieee80211_iface_combination` 描述 STA/AP/P2P 并发能力；
+- 映射 W1 station/AID 生命周期到 mac80211 的 `sta_state`。
+
+### 阶段 D：聚合、省电、BT 共存与 PM
+
+- 将 W1 A-MPDU/BA 能力映射到 mac80211，删除旧私有聚合调度；
+- 将 W1 powersave/UAPSD/WOW 映射到 mac80211 PS 流程；
+- 保留 W1 WiFi/BT 共享 SDIO、PMU host request、EFUSE、shutdown/suspend/resume 时序；
+- 将现有 `w1_host_wake_w1_req`、`w1_aml_wifi_sdio_power_lock`、`w1_set_wifi_bt_sdio_driver_bit` 等收敛为明确的 GPL ops 接口。
+
+### 阶段 E：清理旧栈
+
+达到功能 parity 后再删除：
+
+- `wifi_mac_*.c`
+- 旧 `wifi_cfg80211.c`
+- `rc80211_minstrel*`
+- 旧 `wifi_drv_xmit.c` 中的 MLME/聚合/重传调度
+- 旧 `vmac1` 命名 hack（除非用户态仍有兼容需求）
+- Android/旧内核兼容分支和未使用的调试入口
+
+---
+
+## 6. 主要风险与注意事项
+
+1. **不能同时运行两套 MLME**：mac80211 接管后必须完全停用旧 `wifi_mac_scan/connect/assoc`。
+2. **TX 帧格式**：W1 固件可能对 TX descriptor 和帧头有私有要求，必须先做 TX/RX PoC。
+3. **RX 状态**：需要正确填充 `ieee80211_rx_status`，否则速率控制、扫描和漫游错误。
+4. **扫描模型**：W1 的 `phy_scan_cmd` 与 mac80211 SW scan 的配合需要实测，不能假设完全透明。
+5. **加密**：需要确认 CAM 是必须参与还是可以绕过；`set_key` 要正确处理 group/unicast、TKIP/CCMP、replay counter。
+6. **BT 共享 SDIO**：W1 BT 依赖 WiFi PMU 握手和 SDIO 访问；重构不能破坏 BT 的启动、唤醒和 suspend/resume。
+7. **接口命名**：mac80211 管理 P2P Device 接口，旧 `vmac1=p2p-dev-wlan0` 的驱动内 hack 应移除。
+8. **无 W2 需求时不要引入 W2 逻辑**：本次目标仅 W1，避免重新引入未验证的 W2 分支。
+9. **硬件验证**：所有阶段都必须在 W1 实机上回归，编译通过不等于协议兼容。
+
+---
+
+## 7. 最小 Go/No-Go 判定
+
+如果满足以下条件，继续 mac80211 重构：
+
+- mac80211 能注册 `wiphy` 和 netdev；
+- 能通过 W1 HAL 发送标准 Probe Request 并接收 Probe Response；
+- mac80211 生成的标准 Auth/Assoc 帧和加密帧可被固件接受；
+- RX 帧能正确送进 mac80211 并完成关联；
+- BT 共存路径在加载/卸载/休眠后仍正常。
+
+如果上述条件中任一项被固件私有格式阻断，应先评估改造成本，必要时退回“现代 API + 保留自研 MAC 栈”的方案，而不是强行使用 mac80211。
