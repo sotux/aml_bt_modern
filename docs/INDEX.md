@@ -62,6 +62,7 @@
 | **[W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md)** | W1 蓝牙固件 `w1_bt_fw_uart.bin` 逆向分析：镜像布局、启动流程、HCI 分发、UART/ACL 通路与 A2DP 停顿线索 | 2026-12-18 |
 | **[W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md)** | W1 WiFi 驱动现状详细分析（模块结构、初始化、固件/HAL、TX/RX、MLME、安全、PM、技术债），作为重构基线 | 2026-12-18 |
 | **[W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md)** | W1 WiFi mac80211 重构方案、能力审计、接口映射与分阶段实施计划 | 2026-12-18 |
+| **[CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)** | W1 WiFi mac80211 Stage-A 已实现/未实现能力矩阵与独立构建命令 | 2026-12-18 |
 
 ### 项目进度文档
 
@@ -155,6 +156,7 @@ API.md (查看接口)
 ### 2026-12-18 (最新)
 - ✅ 新增 W1 WiFi 驱动现状详细分析与 mac80211 重构方案文档
 - ✅ 更新 W1 WiFi 现状与重构准备材料
+- ✅ 实现 W1 WiFi mac80211 Stage-A 骨架（`wifi/w1/mac80211`），交叉编译通过，尚未实机验证
 
 ### 2026-12-17
 - ✅ 分析旧驱动 `aml_bt/`、`w1-aml/`、`w2-aml/`，新增 8 个 `LEGACY_*` 参考文档

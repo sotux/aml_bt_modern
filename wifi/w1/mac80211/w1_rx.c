@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Amlogic W1 WiFi mac80211 driver - RX path
+ *
+ * The W1 firmware writes 802.11 frames into a shared SRAM ring.  The SDIO
+ * func6 read copies that ring into a host FIFO; this file converts each
+ * W1 RX descriptor into ieee80211_rx_status and injects the frame into
+ * mac80211.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/skbuff.h>
+#include <linux/ieee80211.h>
+
+#include "w1_internal.h"
+#include "wifi_hal_com.h"
+#include "wifi_hif.h"
+
+#define W1_RX_TMP_LEN	(RX_PRIV_HDR_LEN + 8)
+
+static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
+			      const HW_RxDescripter_bit *rxd)
+{
+	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+	u8 channel = rxd->RxChannel ? rxd->RxChannel : w1->channel;
+	u8 band;
+	u8 rate = rxd->RxRate;
+
+	memset(status, 0, sizeof(*status));
+
+	if (channel > 14)
+		band = NL80211_BAND_5GHZ;
+	else if (channel)
+		band = NL80211_BAND_2GHZ;
+	else
+		band = w1->band ? w1->band : NL80211_BAND_2GHZ;
+
+	status->band = band;
+	status->freq = ieee80211_channel_to_frequency(channel, band);
+	if (rxd->RxRSSI_ant0) {
+		status->signal = (s8)rxd->RxRSSI_ant0;
+	} else {
+		status->signal = -95;
+		status->flag |= RX_FLAG_NO_SIGNAL_VAL;
+	}
+	status->mactime = rxd->RxTime;
+	status->flag |= RX_FLAG_MACTIME_START;
+
+	if (IS_HT_RATE(rate)) {
+		status->encoding = RX_ENC_HT;
+		status->rate_idx = GET_HT_MCS(rate);
+		status->bw = rxd->Channel_BW == CHAN_BW_40M ?
+			RATE_INFO_BW_40 : RATE_INFO_BW_20;
+		if (rxd->RxShortGI)
+			status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+	} else if (IS_VHT_RATE(rate)) {
+		status->encoding = RX_ENC_VHT;
+		status->rate_idx = GET_VHT_MCS(rate);
+		status->nss = 1;
+		if (rxd->Channel_BW == CHAN_BW_80M)
+			status->bw = RATE_INFO_BW_80;
+		else if (rxd->Channel_BW == CHAN_BW_40M)
+			status->bw = RATE_INFO_BW_40;
+		else
+			status->bw = RATE_INFO_BW_20;
+		if (rxd->RxShortGI)
+			status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+	} else {
+		status->encoding = RX_ENC_LEGACY;
+		if (band == NL80211_BAND_5GHZ)
+			status->rate_idx = rate >= WIFI_11G_6M ?
+				min_t(u8, rate - WIFI_11G_6M, 7) : 0;
+		else
+			status->rate_idx = min_t(u8, rate, 11);
+		if (rxd->RxPreambleType == PREAMBLE_SHORT)
+			status->enc_flags |= RX_ENC_FLAG_SHORTPRE;
+	}
+}
+
+static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
+			  const HW_RxDescripter_bit *rxd)
+{
+	if (rxd->mic_err || rxd->keymiss_err || rxd->icv_err) {
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	if (rxd->RxLength < 10) {
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	w1_rx_fill_status(w1, skb, rxd);
+	ieee80211_rx_irqsafe(w1->hw, skb);
+}
+
+static void w1_rx_copy_frame(struct sk_buff *skb, const u8 *ring,
+			     u32 fdh, u32 data_offset, u32 len, u32 ring_size)
+{
+	u32 pos = fdh + data_offset;
+	u32 first;
+
+	if (pos >= ring_size)
+		pos -= ring_size;
+	first = min_t(u32, len, ring_size - pos);
+	skb_put_data(skb, ring + pos, first);
+	if (first < len)
+		skb_put_data(skb, ring, len - first);
+}
+
+void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
+{
+	struct hw_interface *hif = w1->hif;
+	struct rx_share_fifo_ctrl *fifo = &hif->rx_fifo;
+	u32 rxmax = hif->hw_config.rxpagenum * PAGE_LEN;
+	u32 rx_fw_bytes = fw_ptr * 4;
+	u32 rx_total_len;
+	u32 remain;
+	u32 fdh, fdt;
+
+	if (!w1->rx_buf || !rxmax)
+		return;
+
+	if (w1->rx_host_offset == rx_fw_bytes)
+		return;
+
+	rx_total_len = CIRCLE_Subtract2(rx_fw_bytes, w1->rx_host_offset,
+					rxmax);
+	if (!rx_total_len)
+		return;
+
+	remain = rx_total_len;
+	while (remain) {
+		u32 host_remain = fifo->FDN - fifo->FDT;
+		u32 read_len = min(remain, host_remain);
+
+		if (read_len > READ_LEN_PER_ONCE)
+			read_len = READ_LEN_PER_ONCE;
+
+		hif->hif_ops.hi_rcv_frame((unsigned char *)fifo->FDB + fifo->FDT,
+					  (unsigned char *)(SYS_TYPE)w1->rx_host_offset,
+					  read_len);
+
+		fifo->FDT = CIRCLE_Addition2(fifo->FDT, read_len, fifo->FDN);
+		w1->rx_host_offset = CIRCLE_Addition2(w1->rx_host_offset,
+						      read_len, rxmax);
+		remain -= read_len;
+	}
+
+	fdh = fifo->FDH;
+	fdt = fifo->FDT;
+
+	while (fdh != fdt) {
+		HW_RxDescripter_bit rxd;
+		u8 tmp[W1_RX_TMP_LEN];
+		const u8 *hdr_ptr;
+		u32 host_remain = fifo->FDN - fdh;
+		u32 total_len = CIRCLE_Subtract2(fdt, fdh, fifo->FDN);
+		u32 frame_len, aligned_len;
+		struct sk_buff *skb;
+
+		if (RX_PRIV_HDR_LEN > total_len)
+			break;
+
+		if (host_remain >= RX_PRIV_HDR_LEN) {
+			hdr_ptr = (const u8 *)fifo->FDB + fdh;
+		} else {
+			memcpy(tmp, (u8 *)fifo->FDB + fdh, host_remain);
+			memcpy(tmp + host_remain, fifo->FDB,
+			       RX_PRIV_HDR_LEN - host_remain);
+			hdr_ptr = tmp;
+		}
+		memcpy(&rxd, hdr_ptr, sizeof(rxd));
+
+		frame_len = RX_PRIV_HDR_LEN + rxd.RxLength;
+		aligned_len = ALIGN(frame_len, 4);
+
+		if (rxd.RxLength == 0 || aligned_len > total_len) {
+			fdh = fdt;
+			break;
+		}
+
+		if (!rxd.upload2host_flag) {
+			fdh = CIRCLE_Addition2(fdh, aligned_len, fifo->FDN);
+			continue;
+		}
+
+		skb = dev_alloc_skb(rxd.RxLength);
+		if (!skb) {
+			fdh = CIRCLE_Addition2(fdh, aligned_len, fifo->FDN);
+			continue;
+		}
+		w1_rx_copy_frame(skb, fifo->FDB, fdh, RX_PRIV_HDR_LEN,
+				 rxd.RxLength, fifo->FDN);
+
+		fdh = CIRCLE_Addition2(fdh, aligned_len, fifo->FDN);
+		w1_rx_deliver(w1, skb, &rxd);
+	}
+
+	fifo->FDH = fdh;
+}
+
+void w1_rx_flush(struct w1_dev *w1)
+{
+	if (w1->hif)
+		w1->hif->rx_fifo.FDH = w1->hif->rx_fifo.FDT;
+	w1->rx_host_offset = 0;
+}

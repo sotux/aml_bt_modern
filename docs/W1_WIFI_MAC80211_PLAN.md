@@ -1,8 +1,9 @@
 # W1 WiFi mac80211 重构方案
 
 > 记录日期：2026-12-18  
+> 更新日期：2026-12-18  
 > 目标：在保留 W1 SDIO/HAL/固件下载/电源与 BT 协作能力的前提下，重新实现一个基于 Linux mac80211 的 W1 WiFi host 驱动。  
-> 当前状态：方案与调研阶段；尚未开始 mac80211 版本实现。现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线。
+> 当前状态：**阶段 A 最小骨架已实现并交叉编译成功（`wifi/w1/mac80211/aml_w1_mac80211.ko`），尚未 W1 实机验证。** 现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线，CoreELEC 默认构建暂不切换。
 
 ---
 
@@ -226,6 +227,28 @@ SDIO RX -> W1 RX descriptor
 - 旧 `wifi_drv_xmit.c` 中的 MLME/聚合/重传调度
 - 旧 `vmac1` 命名 hack（除非用户态仍有兼容需求）
 - Android/旧内核兼容分支和未使用的调试入口
+
+---
+
+## 5.1 当前实现状态（阶段 A 骨架）
+
+已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建初版驱动，详细能力矩阵见
+[wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+
+已实现：
+
+- 复用 `aml_sdio.ko` 共享 W1 SDIO ops，维护 `w1_host_wake_w1_req` 唤醒回调；
+- W1 PMU 上电/校准顺序、内嵌 `fwICCM`/`fwDCCM` 固件下载、CPU 启动；
+- host/HAL 初始化、命令 FIFO、EFUSE MAC 地址、RF 校准文件解析与命令发送；
+- GPIO threaded IRQ、RX SRAM ring 读取、TX descriptor 构建与 SDIO func4 发送；
+- mac80211 2.4G/5G 信道、legacy 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
+- `w1_txdesc.c` 过渡复用 legacy `wifi_hal_txdesc.c`。
+
+尚未实现/未验证：
+
+- HT/VHT capability、A-MPDU、AP/P2P、`mgmt_tx`/remain-on-channel、硬件 CAM 加密、省电与 suspend/resume；
+- GUI/`iw` 扫描、连接、ping、卸载回归、BT 共存等实机验收均未执行；
+- 不能与 legacy `vlsicomm.ko` 同时加载。
 
 ---
 

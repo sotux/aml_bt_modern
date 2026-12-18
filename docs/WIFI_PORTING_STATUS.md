@@ -24,6 +24,8 @@
 W1 WiFi 现有实现细节与 mac80211 重构准备见：
 - [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md)
 - [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md)
+- 新的 mac80211 Phase-A 骨架位于 [wifi/w1/mac80211](../wifi/w1/mac80211)（`aml_w1_mac80211.ko`），已交叉编译通过，但尚未实机验证，且暂不纳入 CoreELEC 默认构建；
+  能力矩阵见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
 - CoreELEC `package.mk` 的 `make_target()` 目前只编译 `wifi/w1/vmac`；
   `modules-load.d` 加载 `aml_sdio`、`vlsicomm`（以及 `wifi_dummy`）。
 

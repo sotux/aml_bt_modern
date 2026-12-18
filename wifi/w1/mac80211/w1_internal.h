@@ -1,0 +1,116 @@
+/* SPDX-License-Identifier: GPL-2.0+ */
+/*
+ * Amlogic W1 WiFi mac80211 driver - internal definitions
+ */
+
+#ifndef __W1_MAC80211_INTERNAL_H__
+#define __W1_MAC80211_INTERNAL_H__
+
+#include <linux/types.h>
+#include <linux/skbuff.h>
+#include <linux/workqueue.h>
+#include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/etherdevice.h>
+#include <net/mac80211.h>
+
+#define W1_TX_SLOTS			128
+#define W1_RX_FIFO_SIZE			(4 * 224 * 512)
+#define W1_RX_FIFO_EXTRA		(2 * 512)
+#define W1_TX_DESC_OFFSET_ALIGN		8
+
+struct hw_interface;
+
+struct w1_tx_slot {
+	struct sk_buff *skb;
+	unsigned long cookie;
+	bool used;
+};
+
+struct w1_dev {
+	struct ieee80211_hw *hw;
+	struct device *dev;
+	struct hw_interface *hif;
+
+	struct mutex io_lock;
+	spinlock_t tx_slot_lock;
+	struct sk_buff_head tx_queue;
+	struct delayed_work tx_work;
+
+	struct w1_tx_slot tx_slots[W1_TX_SLOTS];
+	unsigned long tx_cookie;
+
+	void *rx_buf;
+	u32 rx_buf_size;
+	bool rx_buf_prealloc;
+
+	u32 rx_host_offset;
+	u32 tx_page_offset;
+	u16 tx_page_free;
+	u8 tx_done_counter;
+	u16 tx_page_done_counter;
+	u8 fw_event_counter;
+	u8 fw_ps_status;
+
+	unsigned int irq;
+	bool irq_registered;
+	bool hw_ready;
+	bool device_started;
+	bool scan_in_progress;
+
+	struct ieee80211_vif *vif;
+	u8 channel;
+	u8 channel_bw;
+	u8 band;
+	u8 bssid[ETH_ALEN];
+	bool associated;
+	u8 sta_id;
+	u8 mac_addr[ETH_ALEN];
+	u8 tx_seq[8];
+	void *tx_status_buf;
+};
+
+extern struct w1_dev *w1_global;
+
+int w1_hw_probe(struct w1_dev *w1, struct device *dev);
+void w1_hw_remove(struct w1_dev *w1);
+int w1_hw_start(struct w1_dev *w1);
+void w1_hw_stop(struct w1_dev *w1);
+
+int w1_send_cmd(struct w1_dev *w1, void *cmd, size_t len);
+int w1_send_cmd_sync(struct w1_dev *w1, void *cmd, size_t len);
+
+void w1_get_mac_addr(struct w1_dev *w1, u8 *addr);
+
+int w1_set_channel(struct w1_dev *w1, struct ieee80211_channel *chan,
+		   enum nl80211_chan_width width, u8 vid);
+int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr);
+int w1_set_bssid(struct w1_dev *w1, const u8 *bssid);
+int w1_register_sta(struct w1_dev *w1, u8 vid, u8 sta_id,
+		    const u8 *mac, bool encrypt);
+int w1_unregister_sta(struct w1_dev *w1, u8 vid, u8 sta_id);
+int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode);
+int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable);
+void w1_set_preamble(struct w1_dev *w1, bool short_preamble);
+void w1_set_slot_time(struct w1_dev *w1, u32 slot_us);
+void w1_set_retry_limits(struct w1_dev *w1, u32 lretry, u32 sretry);
+void w1_set_ac_param(struct w1_dev *w1, u8 vid, u8 ac, u8 aifsn,
+		     u8 cwmin, u8 cwmax, u16 txop);
+void w1_rf_restore_channel(struct w1_dev *w1, u16 channel, u8 bw);
+void w1_rf_init(struct w1_dev *w1);
+
+int w1_tx_init(struct w1_dev *w1);
+void w1_tx_deinit(struct w1_dev *w1);
+void w1_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
+	   struct sk_buff *skb);
+void w1_tx_complete_irq(struct w1_dev *w1);
+
+void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr);
+void w1_rx_flush(struct w1_dev *w1);
+
+int w1_irq_setup(struct w1_dev *w1);
+void w1_irq_teardown(struct w1_dev *w1);
+
+unsigned char w1_wake_fw_req(void);
+
+#endif /* __W1_MAC80211_INTERNAL_H__ */

@@ -1,0 +1,889 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Amlogic W1 WiFi mac80211 driver - SDIO bus, PMU, firmware download and IRQ
+ *
+ * The W1 SDIO core (aml_sdio.ko) owns the shared SDIO functions used by
+ * both WiFi and BT.  This file only consumes the exported W1 HIF ops and
+ * keeps the WiFi-specific PMU/firmware/IRQ state.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/delay.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/interrupt.h>
+#include <linux/mmc/sdio.h>
+#include <linux/mmc/sdio_func.h>
+#include <linux/mmc/host.h>
+
+#include "w1_internal.h"
+#include "wifi_hal_com.h"
+#include "wifi_hif.h"
+#include "wifi_hal_txdesc.h"
+#include "patch_fi_cmd.h"
+#include "wifi_aon_addr.h"
+#include "fucode_em4.h"
+
+extern unsigned char w1_w1_sdio_driver_insmoded;
+extern unsigned char w1_w1_sdio_after_porbe;
+extern unsigned char w1_wifi_in_insmod;
+extern unsigned char w1_wifi_irq_enable;
+extern unsigned char w1_wifi_hal_probe_done;
+extern unsigned char w1_wifi_sdio_access;
+extern unsigned char (*w1_host_wake_w1_req)(void);
+extern int (*w1_host_suspend_req)(struct device *device);
+extern int (*w1_host_resume_req)(struct device *device);
+extern void w1_set_wifi_bt_sdio_driver_bit(bool is_register, int shift);
+extern int w1_aml_w1_sdio_init(void);
+extern int wifi_irq_num(void);
+extern void *w1_aml_mem_prealloc(int section, unsigned long size);
+
+struct w1_dev *w1_global;
+
+static enum irqreturn w1_irq_primary(int irq, void *data)
+{
+	struct w1_dev *w1 = data;
+
+	if (!w1 || !READ_ONCE(w1->irq_registered) ||
+	    !READ_ONCE(w1->device_started))
+		return IRQ_NONE;
+
+	return IRQ_WAKE_THREAD;
+}
+
+static void w1_fw_event_process(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	struct fw_event_to_driver *event;
+	unsigned int addr;
+
+	addr = hif->hw_config.fweventaddress;
+	if (!addr)
+		return;
+
+	event = kzalloc(sizeof(*event), GFP_KERNEL);
+	if (!event)
+		return;
+
+	hif->hif_ops.hi_read_sram((unsigned char *)event,
+				  (unsigned char *)(SYS_TYPE)addr,
+				  sizeof(*event));
+
+	while (w1->fw_event_counter != event->event_counter) {
+		struct fw_event_no_data *normal;
+		u8 counter = w1->fw_event_counter;
+
+		normal = &event->event_data[counter % WIFI_MAX_FW_EVENT].normal_event;
+		if (normal->basic_info.event == TBTT_EVENT) {
+			/* Beacons are delivered through the normal RX path. */
+		}
+
+		hif->hif_ops.hi_write_sram(&counter,
+					   (unsigned char *)(SYS_TYPE)(addr + 32),
+					   sizeof(counter));
+		w1->fw_event_counter++;
+	}
+
+	kfree(event);
+}
+
+static irqreturn_t w1_irq_thread(int irq, void *data)
+{
+	struct w1_dev *w1 = data;
+	struct hw_interface *hif = w1->hif;
+	unsigned int status;
+
+	if (!READ_ONCE(w1->device_started))
+		return IRQ_HANDLED;
+
+	status = hif->hif_ops.hi_read_word(RG_WIFI_IF_HOST_IRQ_ST);
+	if (!status)
+		goto clear;
+
+	if (status & RX_OK)
+		w1_rx_irq(w1, (status & FW_RX_PTR_MASK) >> FW_RX_PTR_OFFSET);
+
+	if (status & TX_OK)
+		w1_tx_complete_irq(w1);
+
+	if (status & FW_EVENT)
+		w1_fw_event_process(w1);
+
+	if (status & (TX_ERROR_IRQ | RX_ERROR_IRQ))
+		pr_warn_ratelimited("aml_w1: irq error status=0x%08x\n", status);
+
+clear:
+	/* RG_WIFI_IF_HOST_IRQ_ST is read-clear; BIT(31) re-enables host IRQ. */
+	hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_CLR, SDIO_FW2HOST_EN);
+	return IRQ_HANDLED;
+}
+
+static unsigned char w1_pmu_status(struct w1_dev *w1)
+{
+	return w1->hif->hif_ops.hi_bottom_read8(SDIO_FUNC1,
+						RG_SDIO_PMU_STATUS);
+}
+
+static void w1_pmu_power_on(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	unsigned char host_req_status;
+	unsigned char wifi_pmu_status;
+	unsigned int retry = 0;
+	RG_BG_A16_FIELD_T reg_bg16;
+	RG_BG_A12_FIELD_T reg_bg12;
+
+	wifi_pmu_status = w1_pmu_status(w1);
+	pr_debug("aml_w1: PMU status before power on: 0x%x\n",
+		 wifi_pmu_status);
+
+	host_req_status = 0;
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, RG_SDIO_PMU_HOST_REQ,
+				      host_req_status);
+	msleep(10);
+
+	/* open bg ldo */
+	reg_bg12.data = hif->hif_ops.hi_read_word(RG_BG_A12);
+	reg_bg12.b.RG_WF_BG_EN = 1;
+	hif->hif_ops.hi_write_word(RG_BG_A12, reg_bg12.data);
+
+	/* switch rf dig to rf ldo */
+	reg_bg16.data = hif->hif_ops.hi_read_word(RG_BG_A16);
+	reg_bg16.b.RG_WF_DVDD_LDO_EN = 1;
+	hif->hif_ops.hi_write_word(RG_BG_A16, reg_bg16.data);
+	msleep(20);
+
+	/* switch off rf dig from dvdd09_ao */
+	reg_bg16.data = hif->hif_ops.hi_read_word(RG_BG_A16);
+	reg_bg16.b.RG_WF_SLEEP_ENB = 1;
+	hif->hif_ops.hi_write_word(RG_BG_A16, reg_bg16.data);
+	msleep(2);
+
+	hif->hif_ops.hi_write_word(RG_PMU_A12, 0x2a2c);
+	hif->hif_ops.hi_write_word(RG_PMU_A14, 0x1);
+	hif->hif_ops.hi_write_word(RG_PMU_A17, 0x700);
+	hif->hif_ops.hi_write_word(RG_PMU_A20, 0x0);
+	hif->hif_ops.hi_write_word(RG_PMU_A18, 0x1700);
+	hif->hif_ops.hi_write_word(RG_PMU_A22, 0x704);
+	hif->hif_ops.hi_write_word(RG_PMU_A24, 0x0);
+
+	host_req_status = (PMU_PWR_OFF << 1) | BIT(0);
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, RG_SDIO_PMU_HOST_REQ,
+				      host_req_status);
+	host_req_status = 0;
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, RG_SDIO_PMU_HOST_REQ,
+				      host_req_status);
+	msleep(20);
+
+	wifi_pmu_status = w1_pmu_status(w1);
+	while ((wifi_pmu_status & 0xF) != PMU_ACT_MODE) {
+		if ((wifi_pmu_status & 0xF) == 0xF) {
+			pr_err("aml_w1: PMU not responding (0x%x)\n",
+			       wifi_pmu_status);
+			return;
+		}
+		if (retry++ >= 100) {
+			pr_err("aml_w1: PMU did not reach ACT mode (0x%x)\n",
+			       wifi_pmu_status);
+			return;
+		}
+		msleep(10);
+		wifi_pmu_status = w1_pmu_status(w1);
+	}
+
+	pr_debug("aml_w1: PMU powered on (0x%x)\n", wifi_pmu_status);
+}
+
+static void w1_sdio_calibration(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	unsigned int i, j, k, l;
+	int ret;
+
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c0, 0);
+	for (i = 0; i < 32; i += 4) {
+		hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c2, i);
+		for (j = 0; j < 32; j += 4) {
+			hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c3, j);
+			for (k = 0; k < 32; k += 4) {
+				hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c4, k);
+				for (l = 0; l < 32; l += 4) {
+					hif->hif_ops.hi_bottom_write8(SDIO_FUNC1,
+								      0x2c5, l);
+					ret = hif->hif_ops.hi_write_reg32(
+						RG_SCFG_SRAM_FUNC, l);
+					if (!ret)
+						return;
+					hif->hif_ops.hi_bottom_write8(
+						SDIO_FUNC0, SDIO_CCCR_IOABORT, 0x1);
+				}
+			}
+		}
+	}
+
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c2, 0);
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c3, 0);
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c4, 0);
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c5, 0);
+}
+
+static void w1_aon_write(struct w1_dev *w1, unsigned int addr,
+			 unsigned int data)
+{
+	w1->hif->hif_ops.bt_hi_write_word(addr, data);
+}
+
+static unsigned int w1_aon_read(struct w1_dev *w1, unsigned int addr)
+{
+	return w1->hif->hif_ops.bt_hi_read_word(addr);
+}
+
+static void w1_bbpll_init(struct w1_dev *w1)
+{
+	RG_DPLL_A0_FIELD_T a0 = { .data = 0x00000c01 };
+	RG_DPLL_A1_FIELD_T a1 = { .data = 0x00000090 };
+	RG_DPLL_A2_FIELD_T a2 = { .data = 0x40095000 };
+	RG_DPLL_A3_FIELD_T a3 = { .data = 0x02fe78fd };
+	RG_DPLL_A4_FIELD_T a4 = { .data = 0x00050851 };
+	RG_DPLL_A5_FIELD_T a5 = { .data = 0x00000138 };
+	RG_DPLL_A6_FIELD_T a6 = { .data = 0x00000000 };
+
+	w1_aon_write(w1, RG_DPLL_A0, a0.data);
+	w1_aon_write(w1, RG_DPLL_A1, a1.data);
+	w1_aon_write(w1, RG_DPLL_A2, a2.data);
+	w1_aon_write(w1, RG_DPLL_A3, a3.data);
+	w1_aon_write(w1, RG_DPLL_A4, a4.data);
+	w1_aon_write(w1, RG_DPLL_A5, a5.data);
+	w1_aon_write(w1, RG_DPLL_A6, a6.data);
+}
+
+static void w1_bbpll_start(struct w1_dev *w1)
+{
+	RG_DPLL_A2_FIELD_T a2;
+	RG_DPLL_A3_FIELD_T a3;
+	RG_DPLL_A4_FIELD_T a4;
+	RG_DPLL_A5_FIELD_T a5;
+
+	a4.data = w1_aon_read(w1, RG_DPLL_A4);
+	a4.b.rg_wifi_bb_bt_dac_clk_div = 0x1;
+	a4.b.rg_wifi_bb_bt_adc_div = 0x5;
+	w1_aon_write(w1, RG_DPLL_A4, a4.data);
+	udelay(50);
+	a4.b.rg_wifi_bb_bt_dac_clk_div = 0x3;
+	w1_aon_write(w1, RG_DPLL_A4, a4.data);
+	udelay(10);
+
+	a3.data = w1_aon_read(w1, RG_DPLL_A3);
+	a3.b.rg_wifi_bb_pll_bias_en = 1;
+	w1_aon_write(w1, RG_DPLL_A3, a3.data);
+	udelay(50);
+	a3.b.rg_wifi_bb_pll_rst = 0;
+	w1_aon_write(w1, RG_DPLL_A3, a3.data);
+	udelay(80);
+
+	a2.data = w1_aon_read(w1, RG_DPLL_A2);
+	a2.b.rg_wifi_bb_pll_reve |= BIT(6);
+	a2.b.rg_wifi_bb_pll_reve |= BIT(4);
+	w1_aon_write(w1, RG_DPLL_A2, a2.data);
+	udelay(10);
+
+	a5.data = w1_aon_read(w1, RG_DPLL_A5);
+	if (a5.b.ro_wifi_bb_pll_done != 1)
+		pr_warn("aml_w1: BB PLL did not lock\n");
+}
+
+static void w1_cpu_clk_switch(struct w1_dev *w1, unsigned int clk_cfg)
+{
+	w1->hif->hif_ops.hi_write_word(RG_INTF_CPU_CLK, clk_cfg);
+}
+
+static void w1_cfg_firmware(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+
+	hif->hw_config.txpagenum = DEFAULT_TXPAGENUM;
+	hif->hw_config.rxpagenum = DEFAULT_RXPAGENUM;
+	hif->hw_config.bcn_page_num = DEFAULT_BCN_NUM;
+	hif->hw_config.flags = 0;
+
+	hif->hif_ops.hi_write_sram((unsigned char *)&hif->hw_config,
+				   (unsigned char *)(SYS_TYPE)HW_CONFIG_ADDR,
+				   sizeof(HW_CONFIG));
+}
+
+static void w1_change_sram_concurrent_mode(struct w1_dev *w1)
+{
+#ifdef SRAM_CONCURRENT
+	unsigned int reg = w1->hif->hif_ops.hi_read_word(RG_INTF_RTC_CLK_CTRL);
+
+#if (SRAM_16KMODE == 0)
+	reg &= ~BIT(31);
+#else
+	reg |= BIT(31);
+#endif
+	w1->hif->hif_ops.hi_write_word(RG_INTF_RTC_CLK_CTRL, reg);
+#endif
+}
+
+static int w1_download_firmware(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	unsigned char *buffer_iccm = fwICCM;
+	unsigned char *buffer_dccm = fwDCCM;
+	RG_PMU_A22_FIELD_T pmu_a22;
+	RG_DPLL_A5_FIELD_T dpll_a5;
+	unsigned int regdata;
+	unsigned int to_sdio = ~0U;
+	int len, offset, offset_base = 0;
+
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_REG_BASE);
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_ICCM_AHB_BASE);
+	hif->hif_ops.hi_write_reg32(RG_SCFG_REG_FUNC, MAC_REG_BASE);
+	hif->hif_ops.hi_write_reg32(RG_SCFG_EEPROM_FUNC, MAC_REG_BASE);
+	hif->hif_ops.hi_write_word(RG_WIFI_RST_CTRL, to_sdio);
+
+	dpll_a5.data = w1_aon_read(w1, RG_DPLL_A5);
+	if (dpll_a5.b.ro_wifi_bb_pll_done != 1) {
+		w1_bbpll_init(w1);
+		w1_bbpll_start(w1);
+	} else {
+		pr_debug("aml_w1: BB PLL already locked\n");
+	}
+
+	/* SRAM concurrent mode is required for W1 MAC/test-bus sharing. */
+	w1_change_sram_concurrent_mode(w1);
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_ICCM_AHB_BASE);
+	len = ALIGN(ICCM_RAM_LEN, 4);
+	offset = ICCM_ROM_LEN;
+
+	do {
+		unsigned int databyte = min_t(int, len, SRAM_MAX_LEN);
+
+		if ((offset + databyte) >= MAX_OFFSET) {
+			offset_base += offset;
+			hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC,
+						    MAC_ICCM_AHB_BASE + offset_base);
+			offset = 0;
+		}
+		hif->hif_ops.hi_write_sram(buffer_iccm + offset + offset_base,
+					   (unsigned char *)(SYS_TYPE)offset,
+					   databyte);
+		offset += databyte;
+		len -= databyte;
+	} while (len > 0);
+
+	len = DCCM_LEN;
+	offset = 0;
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_DCCM_AHB_BASE);
+	do {
+		unsigned int databyte = min_t(int, len, SRAM_MAX_LEN);
+
+		hif->hif_ops.hi_write_sram(buffer_dccm + offset,
+					   (unsigned char *)(SYS_TYPE)offset,
+					   databyte);
+		offset += databyte;
+		len -= databyte;
+	} while (len > 0);
+
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_REG_BASE);
+	memset(buffer_dccm, 0, SRAM_LEN);
+	hif->hif_ops.hi_write_sram(buffer_dccm,
+				   (unsigned char *)(SYS_TYPE)MAC_SRAM_BASE,
+				   SRAM_LEN);
+
+	w1_cfg_firmware(w1);
+
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_REG_BASE);
+	regdata = hif->hif_ops.hi_read_reg32(RG_SCFG_REG_FUNC);
+	pr_debug("aml_w1: RG_SCFG_REG_FUNC=0x%x\n", regdata);
+
+	w1_cpu_clk_switch(w1, 0x4f770033);
+	/* MAC clock 160 MHz */
+	hif->hif_ops.hi_write_word(RG_INTF_MAC_CLK, 0x00030001);
+
+	hif->hif_ops.hi_write_word(CMD_DOWN_FIFO_FDH_ADDR, 0);
+	hif->hif_ops.hi_write_word(CMD_DOWN_FIFO_FDT_ADDR, 0);
+	hif->hif_ops.hi_write_word(RG_WIFI_IF_RXPAGE_BUF_RDPTR, 0);
+	hif->hif_ops.hi_write_word(RG_WIFI_IF_MAC_TXTABLE_RD_ID, 0);
+
+	/* start RISC-V CPU */
+	regdata = hif->hif_ops.hi_read_word(RG_WIFI_CPU_CTRL);
+	regdata |= 0x10000;
+	hif->hif_ops.hi_write_word(RG_WIFI_CPU_CTRL, regdata);
+
+	pmu_a22.data = hif->hif_ops.bt_hi_read_word(RG_PMU_A22);
+	pmu_a22.b.rg_dev_reset_sw = 0;
+	hif->hif_ops.bt_hi_write_word(RG_PMU_A22, pmu_a22.data);
+
+	pr_debug("aml_w1: firmware downloaded\n");
+	return 0;
+}
+
+static unsigned int w1_get_device_id(struct w1_dev *w1)
+{
+	return w1->hif->hif_ops.hi_read_word(PRODUCT_AMLOGIC_ADDR);
+}
+
+static unsigned int w1_get_vendor_id(struct w1_dev *w1)
+{
+	return w1->hif->hif_ops.hi_read_word(VENDOR_AMLOGIC_ADDR);
+}
+
+static int w1_wait_device_id(struct w1_dev *w1)
+{
+	int delay_ms = 0;
+	unsigned int id = 0;
+
+	while (id != PRODUCT_AMLOGIC && delay_ms < HI_FI_SYNC_DELAY_MS) {
+		id = w1_get_device_id(w1);
+		msleep(HI_FI_SYNC_DELAY_MS_STEP);
+		delay_ms += HI_FI_SYNC_DELAY_MS_STEP;
+	}
+	if (id != PRODUCT_AMLOGIC) {
+		pr_err("aml_w1: unexpected device id 0x%x\n", id);
+		return -ENODEV;
+	}
+	return 0;
+}
+
+static void w1_host_init(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	struct _FIFO_SHARE_CTRL *fifo = &hif->CmdDownFifo;
+	Irq_Time irq_time = {
+		.MaxTimerOut = 200,
+		.MinInterval = 1,
+	};
+	unsigned int reg_tmp;
+	int rfmode = HOST_VERSION;
+
+	fifo->FDH = 0;
+	fifo->FDT = 0;
+	fifo->FDN = hif->hif_ops.hi_read_word(CMD_DOWN_FIFO_FDN_ADDR);
+	fifo->FDB = hif->hif_ops.hi_read_word(CMD_DOWN_FIFO_FDB_ADDR);
+	fifo->FCB = CMD_DOWN_FIFO_CTRL_ADDR;
+	fifo->FDL = APP_CMD_PERFIFO_LEN;
+
+	memset(&hif->HiStatus, 0, sizeof(hif->HiStatus));
+
+	hif->hif_ops.hi_write_sram((unsigned char *)&rfmode,
+				   (unsigned char *)(SYS_TYPE)HOST_VERSION_ADDR,
+				   sizeof(rfmode));
+	hif->hif_ops.hi_write_sram((unsigned char *)&irq_time,
+				   (unsigned char *)(SYS_TYPE)FW_IRQ_TIME_ADDR,
+				   sizeof(irq_time));
+
+	{
+		int delay_ms = 0;
+		unsigned int vid = 0;
+
+		while (vid != VENDOR_AMLOGIC &&
+		       delay_ms < HI_FI_SYNC_DELAY_MS) {
+			vid = w1_get_vendor_id(w1);
+			msleep(HI_FI_SYNC_DELAY_MS_STEP);
+			delay_ms += HI_FI_SYNC_DELAY_MS_STEP;
+		}
+	}
+
+	hif->hif_ops.hi_read_sram((unsigned char *)&hif->hw_config,
+				  (unsigned char *)(SYS_TYPE)HW_CONFIG_ADDR,
+				  sizeof(HW_CONFIG));
+
+	w1->tx_page_free = hif->hw_config.txpagenum;
+	w1->tx_page_offset = 0;
+	w1->tx_done_counter = 0;
+	w1->tx_page_done_counter = 0;
+	w1->rx_host_offset = 0;
+	w1->fw_event_counter = 0;
+	w1->fw_ps_status = HAL_FW_IN_ACTIVE;
+
+	/* set Rx SRAM buffer start address for func6 */
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC6,
+				    hif->hw_config.rxframeaddress);
+
+	reg_tmp = hif->hif_ops.hi_read_word(RG_SDIO_IF_MISC_CTRL);
+	reg_tmp |= BIT(8);
+#if (SDIO_UPDATE_HOST_WRPTR == 0)
+	reg_tmp |= BIT(9);
+#endif
+#if RTL_WRAPPER_AROUND_ADDR
+	reg_tmp |= BIT(16);
+#endif
+	reg_tmp |= BIT(23) | BIT(24);
+	hif->hif_ops.hi_write_word(RG_SDIO_IF_MISC_CTRL, reg_tmp);
+
+	reg_tmp = hif->hif_ops.hi_read_word(RG_SDIO_IF_MISC_CTRL2);
+#if SDIO_UPDATE_HOST_RDPTR
+	reg_tmp |= BIT(6);
+#endif
+	hif->hif_ops.hi_write_word(RG_SDIO_IF_MISC_CTRL2, reg_tmp);
+}
+
+static void w1_fifo_circle_add_one(unsigned int *idx, unsigned int size)
+{
+	*idx += 1;
+	if (*idx >= size)
+		*idx = 0;
+}
+
+static bool w1_down_fifo_full(struct _FIFO_SHARE_CTRL *fifo)
+{
+	unsigned int fdh = fifo->FDH;
+
+	w1_fifo_circle_add_one(&fdh, fifo->FDN);
+	return fdh == fifo->FDT;
+}
+
+int w1_send_cmd(struct w1_dev *w1, void *cmd, size_t len)
+{
+	struct hw_interface *hif = w1->hif;
+	struct _FIFO_SHARE_CTRL *fifo = &hif->CmdDownFifo;
+	unsigned int loop = 0;
+
+	if (!w1_wifi_sdio_access)
+		return -EIO;
+	if (!fifo->FDN || len > fifo->FDL)
+		return -EINVAL;
+
+	mutex_lock(&w1->io_lock);
+	for (;;) {
+		fifo->FDT = hif->hif_ops.hi_read_word(fifo->FCB + 12);
+		if (!w1_down_fifo_full(fifo)) {
+			unsigned int addr = fifo->FDB + fifo->FDH * fifo->FDL;
+
+			hif->hif_ops.hi_write_sram(cmd,
+						   (unsigned char *)(SYS_TYPE)addr,
+						   len);
+			w1_fifo_circle_add_one(&fifo->FDH, fifo->FDN);
+			hif->hif_ops.hi_write_sram((unsigned char *)&fifo->FDH,
+						   (unsigned char *)(SYS_TYPE)(fifo->FCB + 8),
+						   sizeof(fifo->FDH));
+			break;
+		}
+		if (loop++ > 10000) {
+			mutex_unlock(&w1->io_lock);
+			return -ETIMEDOUT;
+		}
+		usleep_range(20, 40);
+	}
+	mutex_unlock(&w1->io_lock);
+	return 0;
+}
+
+int w1_send_cmd_sync(struct w1_dev *w1, void *cmd, size_t len)
+{
+	struct hw_interface *hif = w1->hif;
+	struct _FIFO_SHARE_CTRL *fifo = &hif->CmdDownFifo;
+	u8 cmd_id = ((u8 *)cmd)[0];
+	unsigned int loop = 0;
+	int ret;
+
+	ret = w1_send_cmd(w1, cmd, len);
+	if (ret)
+		return ret;
+
+	mutex_lock(&w1->io_lock);
+	for (;;) {
+		fifo->FDT = hif->hif_ops.hi_read_word(fifo->FCB + 12);
+		if (fifo->FDH == fifo->FDT) {
+			if (fifo->FDT == 0)
+				fifo->FDT = fifo->FDN;
+			fifo->FDT--;
+			hif->hif_ops.hi_read_sram(cmd,
+						  (unsigned char *)(SYS_TYPE)(fifo->FDB + fifo->FDT * fifo->FDL),
+						  len);
+			w1_fifo_circle_add_one(&fifo->FDT, fifo->FDN);
+			mutex_unlock(&w1->io_lock);
+			return ((u8 *)cmd)[0] == cmd_id ? 0 : -EIO;
+		}
+		if (loop++ > 10000) {
+			mutex_unlock(&w1->io_lock);
+			return -ETIMEDOUT;
+		}
+		usleep_range(20, 40);
+	}
+}
+
+static void w1_fill_rx_fifo(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+
+	if (!w1->rx_buf) {
+		w1->rx_buf = w1_aml_mem_prealloc(11,
+						 W1_RX_FIFO_SIZE + W1_RX_FIFO_EXTRA);
+		w1->rx_buf_size = W1_RX_FIFO_SIZE + W1_RX_FIFO_EXTRA;
+		if (w1->rx_buf) {
+			w1->rx_buf_prealloc = true;
+		} else {
+			w1->rx_buf = kvmalloc(w1->rx_buf_size, GFP_KERNEL);
+			w1->rx_buf_prealloc = false;
+		}
+	}
+	if (!w1->rx_buf)
+		return;
+
+	hif->rx_fifo.FDB = w1->rx_buf;
+	hif->rx_fifo.FDN = W1_RX_FIFO_SIZE;
+	hif->rx_fifo.FDH = 0;
+	hif->rx_fifo.FDT = 0;
+}
+
+int w1_irq_setup(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	unsigned int reg;
+	int irq;
+	int ret;
+
+	irq = wifi_irq_num();
+	if (irq <= 0) {
+		pr_err("aml_w1: invalid wifi irq %d\n", irq);
+		return -ENODEV;
+	}
+
+	ret = request_threaded_irq(irq, w1_irq_primary, w1_irq_thread,
+				   IRQF_TRIGGER_LOW | IRQF_SHARED | IRQF_ONESHOT,
+				   "aml_w1_wifi", w1);
+	if (ret) {
+		pr_err("aml_w1: request_threaded_irq(%d) failed: %d\n", irq, ret);
+		return ret;
+	}
+
+	w1->irq = irq;
+	w1->irq_registered = true;
+
+	/* Route interrupt to GPIO line (same as legacy aml_sdio_irq_path()). */
+	reg = hif->hif_ops.hi_read8_func0(SDIO_CCCR_IEN);
+	hif->hif_ops.hi_write8_func0(SDIO_CCCR_IEN, reg & ~0x3);
+	hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_CLR, SDIO_FW2HOST_EN);
+
+	w1_wifi_irq_enable = 1;
+	return 0;
+}
+
+void w1_irq_teardown(struct w1_dev *w1)
+{
+	if (!w1->irq_registered)
+		return;
+
+	w1_wifi_irq_enable = 0;
+	free_irq(w1->irq, w1);
+	w1->irq_registered = false;
+}
+
+int w1_hw_probe(struct w1_dev *w1, struct device *dev)
+{
+	struct hw_interface *hif;
+	int ret;
+	int i;
+
+	w1->dev = dev;
+	w1_global = w1;
+
+	if (!w1_w1_sdio_driver_insmoded) {
+		w1_aml_w1_sdio_init();
+		msleep(200);
+	}
+	for (i = 0; i < 30; i++) {
+		if (w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC1] &&
+		    w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC2] &&
+		    w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC7])
+			break;
+		msleep(100);
+	}
+	if (i >= 30)
+		return -ENODEV;
+
+	if (!w1->dev)
+		w1->dev = &w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC1]->dev;
+
+	hif = kzalloc(sizeof(*hif), GFP_KERNEL);
+	if (!hif)
+		return -ENOMEM;
+	memcpy(&hif->hif_ops, &w1_g_w1_hif_ops, sizeof(hif->hif_ops));
+	w1->hif = hif;
+
+	mutex_init(&w1->io_lock);
+	spin_lock_init(&w1->tx_slot_lock);
+
+	w1_wifi_in_insmod = 1;
+	w1_wifi_hal_probe_done = 0;
+	w1_set_wifi_bt_sdio_driver_bit(AML_W1_WIFI_POWER_ON,
+				       WIFI_POWER_CHANGE_SHIFT);
+
+	w1_sdio_calibration(w1);
+	w1_pmu_power_on(w1);
+
+	ret = w1_download_firmware(w1);
+	if (ret)
+		goto err_release;
+
+	if (w1_wait_device_id(w1)) {
+		ret = -ENODEV;
+		goto err_release;
+	}
+
+	w1_host_init(w1);
+	w1_fill_rx_fifo(w1);
+	if (!w1->rx_buf) {
+		ret = -ENOMEM;
+		goto err_release;
+	}
+
+	hal_tx_desc_init();
+
+	ret = w1_tx_init(w1);
+	if (ret)
+		goto err_release;
+
+	/* RF calibration / firmware configuration commands are sent after
+	 * host init and before the first data frame. */
+	w1_rf_init(w1);
+
+	/* Wake callback used by aml_sdio.ko for every shared SDIO access. */
+	w1_host_wake_w1_req = w1_wake_fw_req;
+	w1_wifi_hal_probe_done = 1;
+	w1_wifi_in_insmod = 0;
+
+	pr_info("aml_w1: W1 WiFi hardware ready (fw ver 0x%x)\n",
+		hif->hif_ops.hi_read_word(FIRMWARE_VERSION_ADDR));
+	return 0;
+
+err_release:
+	w1_set_wifi_bt_sdio_driver_bit(AML_W1_WIFI_POWER_OFF,
+				       WIFI_POWER_CHANGE_SHIFT);
+	w1_wifi_in_insmod = 0;
+err_free:
+	kfree(hif);
+	w1->hif = NULL;
+	if (w1_global == w1)
+		w1_global = NULL;
+	return ret;
+}
+
+void w1_hw_remove(struct w1_dev *w1)
+{
+	if (w1_global == w1)
+		w1_global = NULL;
+	w1->device_started = false;
+	w1_irq_teardown(w1);
+	w1_tx_deinit(w1);
+	w1_rx_flush(w1);
+
+	if (w1->rx_buf && !w1->rx_buf_prealloc)
+		kvfree(w1->rx_buf);
+	w1->rx_buf = NULL;
+
+	if (w1_host_wake_w1_req == w1_wake_fw_req)
+		w1_host_wake_w1_req = NULL;
+
+	w1_wifi_hal_probe_done = 0;
+	w1_set_wifi_bt_sdio_driver_bit(AML_W1_WIFI_POWER_OFF,
+				       WIFI_POWER_CHANGE_SHIFT);
+
+	kfree(w1->hif);
+	w1->hif = NULL;
+}
+
+int w1_hw_start(struct w1_dev *w1)
+{
+	unsigned int status;
+	int ret;
+
+	/* Clear stale interrupt state before enabling RX/TX. */
+	status = w1->hif->hif_ops.hi_read_word(RG_WIFI_IF_HOST_IRQ_ST);
+	if (status)
+		w1->hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_CLR,
+					       SDIO_FW2HOST_EN);
+
+	w1->hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_CLR, SDIO_FW2HOST_EN);
+	w1->device_started = true;
+
+	ret = w1_irq_setup(w1);
+	if (ret) {
+		w1->device_started = false;
+		return ret;
+	}
+	return 0;
+}
+
+void w1_hw_stop(struct w1_dev *w1)
+{
+	w1->device_started = false;
+	w1_irq_teardown(w1);
+}
+
+unsigned char w1_wake_fw_req(void)
+{
+	struct w1_dev *w1 = w1_global;
+	struct hw_interface *hif;
+	unsigned int loop = 0;
+	int wake_flag = 0;
+
+	if (!w1 || !w1->hif)
+		return 1;
+	hif = w1->hif;
+
+	if (w1->fw_ps_status == HAL_FW_IN_ACTIVE)
+		return 1;
+
+	while (loop++ < 1000) {
+		unsigned char fw_st;
+		unsigned char host_req;
+		unsigned char fw_ps;
+		unsigned char fw_sleep;
+		unsigned char host_sleep;
+
+		fw_st = hif->hif_ops.hi_bottom_read8(SDIO_FUNC1,
+						     RG_SDIO_PMU_STATUS);
+		host_req = hif->hif_ops.hi_bottom_read8(SDIO_FUNC1,
+							RG_SDIO_PMU_HOST_REQ);
+		fw_ps = fw_st & 0xF;
+		fw_sleep = (fw_st & FW_SLEEP) ? 1 : 0;
+		host_sleep = (host_req & HOST_SLEEP_REQ) ? 1 : 0;
+
+		if (fw_ps != PMU_ACT_MODE) {
+			if (wake_flag == 0) {
+				wake_flag = 1;
+				udelay(10);
+				continue;
+			}
+			if (fw_ps == PMU_SLEEP_MODE && wake_flag == 1) {
+				unsigned char tmp;
+
+				wake_flag = 2;
+				tmp = hif->hif_ops.hi_bottom_read8(
+					SDIO_FUNC1, RG_SDIO_PMU_WAKE);
+				hif->hif_ops.hi_bottom_write8(
+					SDIO_FUNC1, RG_SDIO_PMU_WAKE, tmp & ~BIT(0));
+				hif->hif_ops.hi_bottom_write8(
+					SDIO_FUNC1, RG_SDIO_PMU_WAKE, BIT(0));
+				udelay(20);
+			}
+		}
+
+		if (host_sleep) {
+			host_req &= ~HOST_SLEEP_REQ;
+			hif->hif_ops.hi_bottom_write8(
+				SDIO_FUNC1, RG_SDIO_PMU_HOST_REQ, host_req);
+		}
+
+		if (fw_ps == PMU_ACT_MODE && !fw_sleep && !host_sleep) {
+			if (wake_flag == 2) {
+				unsigned char tmp;
+
+				tmp = hif->hif_ops.hi_bottom_read8(
+					SDIO_FUNC1, RG_SDIO_PMU_WAKE);
+				hif->hif_ops.hi_bottom_write8(
+					SDIO_FUNC1, RG_SDIO_PMU_WAKE, tmp & ~BIT(0));
+			}
+			w1->fw_ps_status = HAL_FW_IN_ACTIVE;
+			return 1;
+		}
+		udelay(200);
+	}
+
+	pr_debug("aml_w1: firmware wake timeout\n");
+	return 0;
+}
