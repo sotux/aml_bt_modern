@@ -31,7 +31,7 @@
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
   - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
-  - USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline` 默认关闭需实测；URB pool 未用于数据面；W2L 15.4 记录对齐待验证；
+  - USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline` 默认关闭需实测；W2L 15.4 记录对齐待验证；
   - SDIO/PCIe 与未移植的 W2/W2L WiFi 驱动之间的 PM/电源协调（`w2_g_wifi_pm`/`g_wifi_pm` 弱符号缺失时跳过并告警）；
   - SCO TX 按旧驱动状态仍未实现。
 

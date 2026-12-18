@@ -17,7 +17,7 @@
   - USB ring 偏移语义、W1U 固件头/ADD、W1U/W2/W2L `powersave_clear`/复位/初始化顺序、W2 48B `ManfData` 写 `0x514970`、W2L 15.4 仅限 W2L、INIT_FLAG/TX 队列初始化；
   - PCIe 重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 映射按旧表，不再虚构 W2L/PCIe ring/固件下载。
 - 核心/共存能力已具备：`read_reg/write_reg/read_mem/write_mem` 与传输层 PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee`、`aml_rclist`/`bt_logctrl` sysfs；UART `HCI_15P4_PKT` 分帧分流。
-- 仍需实机验证：W1U/W2/W2L USB/SDIO/UART、W2 PCIe、W2 CBW `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline`、URB 异步数据面、W2L 15.4 记录对齐及各平台实际 suspend/resume。
+- 仍需实机验证：W1U/W2/W2L USB/SDIO/UART、W2 PCIe、W2 CBW `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline`、W2L 15.4 记录对齐及各平台实际 suspend/resume。
 - 真实硬件细节以 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)、[LEGACY_FIRMWARE_LOADING.md](./LEGACY_FIRMWARE_LOADING.md) 和各传输文档为准。
 
 ---
@@ -164,7 +164,7 @@ transport probe (usb/sdio/uart/pcie)
   - `ManfData` 与 `APCF_config_manf_data` 配置解析分离；W2 下载后共享内存布局按旧 `RC list 0x514940 / ManfData 0x514970 / MAC 0x5149a0`；
   - `DRIVER_FW_STATUS INIT_FLAG` 与 8 TX 队列描述符初始化；W2L 15.4 TX FIFO `0x703000`，且 15.4 RX/TX 分支严格限制为 W2L。
 - 已补齐：`cbw_inline` 可选 CBW reserved 内联数据（W2/ep2，<401 字节，`resv[479]/[480]=0xff`）默认关闭；`meta+20` 动态轮询；USB suspend/resume/reset_resume 接入核心 PM；W1U 维护 `AON_A52 bit26`，W2 弱引用 `w2_g_wifi_pm.bus_suspend_cnt`，W2L USB 不依赖 `w2_g_wifi_pm`。
-- 仍需实机验证：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 与 `cbw_inline`；URB pool 仍未用于数据面（仍为轮询）。
+- 仍需实机验证：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 与 `cbw_inline`；数据面固定为 CBW/SRAM 轮询。
 
 ### 3.2 SDIO（`transport/sdio/aml_bt_sdio.c`）
 

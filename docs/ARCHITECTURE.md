@@ -332,7 +332,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 
 仍需实机验证 / 保留差异：
 1. **硬件验证状态**：目前只有 W1 SDIO+UART 经过实机验证；W1U/W2/W2L 的 UART/USB/SDIO、W2 PCIe 均只完成源码对照与编译验证，未实机验证。
-2. USB：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 属于 WiFi 公共驱动与固件之间的 CBW 携带协议，当前 BT 传输未强制启用（`cbw_inline` 默认关闭，可在实测确认后打开）；URB pool 仍未用于实际数据面。
+2. USB：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 属于 WiFi 公共驱动与固件之间的 CBW 携带协议，当前 BT 传输未强制启用（`cbw_inline` 默认关闭，可在实测确认后打开）；USB 数据面固定为 CBW/SRAM 轮询（已移除未使用的 URB pool 死代码）。
 3. SDIO/USB/PCIe 的 W2 WiFi 挂起握手弱引用 `w2_g_wifi_pm`；W2L SDIO 使用 `g_wifi_pm`；若对应 WiFi 驱动未加载则跳过握手并告警。
 4. W2L 15.4 USB FIFO 帧格式/环形指针偏移按旧 `w2l_usb_bt.c` 实现，仍需 W2L 硬件验证。
 5. RF 参数仍以 `aml_bt.conf` 的 `BtAntenna`/`BtSink` 为准；旧 `#if 0` 的 `aml_bt_rf.txt`/`a2dp_mode_cfg.txt` 解析未启用。

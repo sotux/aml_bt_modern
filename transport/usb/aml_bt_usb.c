@@ -54,16 +54,6 @@
 #define AML_BT_W2L_15P4_TX_BASE 0x703000
 #define AML_BT_W2L_15P4_SIZE    0x800
 
-/* URB pool management */
-#define AML_BT_USB_RX_URB_CNT   4
-#define AML_BT_USB_TX_URB_CNT   4
-
-struct urb_pool {
-    struct urb *urbs[AML_BT_USB_RX_URB_CNT];
-    int count;
-    spinlock_t lock;
-};
-
 /* Device private data for USB */
 struct aml_bt_usb_data {
     struct usb_device *udev;
@@ -93,31 +83,13 @@ struct aml_bt_usb_data {
     u8 *rx15_buf;
     bool suspended;
     
-    /* URB pools for RX and TX */
-    struct urb_pool rx_pool;
-    struct urb_pool tx_pool;
-    
-    /* RX buffer and state */
-    u8 *rx_buffer;
-    int rx_size;
     u8 *poll_meta;
     u8 *poll_data;
-    u16 rx_expected_len;
-    u8 rx_pkt_type;
     
-    /* Flow control */
-    atomic_t rx_active_urbs;
-    atomic_t tx_active_urbs;
-    
-    /* TX queue for flow control */
     struct sk_buff_head tx_queue;
     struct work_struct tx_work;
     
-    /* Statistics */
     u32 rx_errors;
-    u32 tx_errors;
-    u32 urb_reuse_count;
-    u32 flow_control_events;
 };
 
 static const struct usb_device_id aml_bt_usb_table[] = {
@@ -219,8 +191,6 @@ MODULE_PARM_DESC(cbw_inline, "Use CBW reserved inline data for short W2 SRAM wri
 
 /* Forward declarations */
 static void aml_bt_usb_tx_work(struct work_struct *work);
-static struct urb *urb_pool_get(struct urb_pool *pool);
-static void urb_pool_put(struct urb_pool *pool, struct urb *urb);
 
 static void aml_bt_usb_build_cbw(struct aml_bt_usb_cbw *cbw,
                                  u8 direction, u32 data_len,
@@ -1206,186 +1176,6 @@ resched:
 }
 
 /**
- * urb_pool_init - Initialize URB pool
- * @pool: URB pool to initialize
- * @count: Number of URBs to pre-allocate
- */
-static int urb_pool_init(struct urb_pool *pool, int count)
-{
-    int i;
-    
-    pool->count = count;
-    spin_lock_init(&pool->lock);
-    
-    for (i = 0; i < count; i++) {
-        pool->urbs[i] = usb_alloc_urb(0, GFP_KERNEL);
-        if (!pool->urbs[i]) {
-            pr_err("Failed to allocate URB %d\n", i);
-            goto err_alloc;
-        }
-    }
-    
-    return 0;
-
-err_alloc:
-    for (--i; i >= 0; i--) {
-        usb_free_urb(pool->urbs[i]);
-        pool->urbs[i] = NULL;
-    }
-    return -ENOMEM;
-}
-
-/**
- * urb_pool_free - Free URB pool
- * @pool: URB pool to free
- */
-static void urb_pool_free(struct urb_pool *pool)
-{
-    int i;
-    
-    for (i = 0; i < pool->count; i++) {
-        if (pool->urbs[i]) {
-            usb_kill_urb(pool->urbs[i]);
-            usb_free_urb(pool->urbs[i]);
-            pool->urbs[i] = NULL;
-        }
-    }
-    pool->count = 0;
-}
-
-/**
- * urb_pool_get - Get a URB from pool
- * @pool: URB pool
- *
- * Returns available URB from pool, allocates new one if pool exhausted.
- * This reduces allocation overhead in hot path.
- */
-static struct urb *urb_pool_get(struct urb_pool *pool)
-{
-    struct urb *urb;
-    unsigned long flags;
-    int i;
-    
-    spin_lock_irqsave(&pool->lock, flags);
-    
-    for (i = 0; i < pool->count; i++) {
-        if (pool->urbs[i] && atomic_read(&pool->urbs[i]->use_count) == 0) {
-            urb = pool->urbs[i];
-            spin_unlock_irqrestore(&pool->lock, flags);
-            return urb;
-        }
-    }
-    
-    spin_unlock_irqrestore(&pool->lock, flags);
-    
-    /* Allocate new URB if pool exhausted (fallback) */
-    urb = usb_alloc_urb(0, GFP_ATOMIC);
-    return urb;
-}
-
-/**
- * urb_pool_put - Return URB to pool
- * @pool: URB pool
- * @urb: URB to return
- */
-static void urb_pool_put(struct urb_pool *pool, struct urb *urb)
-{
-    unsigned long flags;
-    int i;
-    
-    if (!urb)
-        return;
-    
-    spin_lock_irqsave(&pool->lock, flags);
-    
-    /* Try to return to pool */
-    for (i = 0; i < pool->count; i++) {
-        if (!pool->urbs[i]) {
-            pool->urbs[i] = urb;
-            spin_unlock_irqrestore(&pool->lock, flags);
-            return;
-        }
-    }
-    
-    spin_unlock_irqrestore(&pool->lock, flags);
-    
-    /* Pool full, free the URB */
-    usb_free_urb(urb);
-}
-
-/**
- * aml_bt_usb_rx_complete - USB RX URB completion callback
- * @urb: Completed URB
- */
-static void aml_bt_usb_rx_complete(struct urb *urb)
-{
-    struct aml_bt_dev *dev = urb->context;
-    struct aml_bt_usb_data *usb_data = dev->priv;
-    int ret;
-
-    if (urb->status) {
-        if (urb->status != -ENOENT && urb->status != -ESHUTDOWN)
-            aml_bt_err(dev, "RX URB failed: %d\n", urb->status);
-        usb_data->rx_errors++;
-        goto resubmit;
-    }
-
-    aml_bt_dbg(dev, "RX URB complete: %d bytes\n", urb->actual_length);
-
-    /* Process received data */
-    if (urb->actual_length > 0) {
-        struct sk_buff *skb;
-
-        skb = bt_skb_alloc(urb->actual_length, GFP_ATOMIC);
-        if (!skb) {
-            usb_data->rx_errors++;
-            goto resubmit;
-        }
-
-        skb_put_data(skb, usb_data->rx_buffer, urb->actual_length);
-        skb->dev = (void *)dev->hdev;
-
-        hci_recv_frame(dev->hdev, skb);
-    }
-
-resubmit:
-    /* Resubmit URB for continuous operation */
-    ret = usb_submit_urb(urb, GFP_ATOMIC);
-    if (ret && ret != -EPERM) {
-        aml_bt_warn(dev, "Failed to resubmit RX URB: %d\n", ret);
-        usb_data->rx_errors++;
-    }
-}
-
-/**
- * aml_bt_usb_tx_complete - USB TX URB completion callback
- * @urb: Completed URB
- */
-static void aml_bt_usb_tx_complete(struct urb *urb)
-{
-    struct aml_bt_dev *dev = urb->context;
-    struct aml_bt_usb_data *usb_data = dev->priv;
-
-    if (urb->status) {
-        if (urb->status != -ENOENT && urb->status != -ESHUTDOWN)
-            aml_bt_err(dev, "TX URB failed: %d\n", urb->status);
-        usb_data->tx_errors++;
-    } else {
-        aml_bt_dbg(dev, "TX URB complete: %d bytes sent\n", urb->actual_length);
-    }
-
-    /* Decrement active TX URB counter for flow control */
-    atomic_dec(&usb_data->tx_active_urbs);
-
-    /* Return URB to pool */
-    urb_pool_put(&usb_data->tx_pool, urb);
-
-    /* Process queued packets if available */
-    if (!skb_queue_empty(&usb_data->tx_queue))
-        queue_work(system_wq, &usb_data->tx_work);
-}
-
-/**
  * aml_bt_usb_tx_work - TX work queue handler with flow control
  * @work: Work queue item
  */
@@ -1793,10 +1583,6 @@ static int aml_bt_usb_probe(struct usb_interface *intf,
         return -ENOMEM;
     }
 
-    /* Initialize flow control */
-    atomic_set(&usb_data->rx_active_urbs, 0);
-    atomic_set(&usb_data->tx_active_urbs, 0);
-
     dev->priv = usb_data;
     dev->transport = AML_BT_USB;
     dev->open = aml_bt_usb_open;
@@ -1817,14 +1603,12 @@ static int aml_bt_usb_probe(struct usb_interface *intf,
     ret = aml_bt_register_device(dev);
     if (ret) {
         aml_bt_err(dev, "Failed to register device: %d\n", ret);
-        urb_pool_free(&usb_data->tx_pool);
-        urb_pool_free(&usb_data->rx_pool);
         usb_put_dev(udev);
         aml_bt_free_dev(dev);
         return ret;
     }
 
-    aml_bt_info(dev, "USB device registered with URB pool support\n");
+    aml_bt_info(dev, "USB device registered\n");
 
     return 0;
 }

@@ -972,26 +972,6 @@ int aml_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 EXPORT_SYMBOL(aml_bt_send);
 
 /**
- * aml_bt_recv_frame - Process received HCI packet
- * @dev: AML BT device
- * @skb: Socket buffer with received data
- *
- * Called by transport layer when data arrives from device
- */
-static int aml_bt_recv_frame(struct aml_bt_dev *dev, struct sk_buff *skb)
-{
-    struct hci_dev *hdev = dev->hdev;
-
-    if (!hdev || !test_bit(AML_BT_FLAG_RUNNING, &dev->flags)) {
-        kfree_skb(skb);
-        return -ENODEV;
-    }
-
-    /* Pass to HCI core for further processing */
-    return hci_recv_frame(hdev, skb);
-}
-
-/**
  * aml_bt_register_device - Register device with HCI core
  * @dev: AML BT device to register
  *

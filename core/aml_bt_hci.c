@@ -315,10 +315,6 @@ static void aml_bt_cmd_timeout_handler(struct timer_list *t)
 {
 	struct aml_bt_cmd_queue *q = from_timer(q, t, timeout_timer);
 	struct aml_bt_cmd_entry *entry, *tmp;
-	struct aml_bt_dev *dev;
-
-	/* Get device from queue (would need back pointer in real impl) */
-	/* For now, just handle timeouts */
 
 	spin_lock_irq(&q->lock);
 

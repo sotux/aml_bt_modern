@@ -99,7 +99,7 @@
 ## 3. 当前剩余验证项
 
 1. W1U/W2/W2L USB/SDIO/UART、W2 PCIe 均无实机验证。
-2. USB：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 与 `cbw_inline` 默认关闭，需实测确认；URB pool 仍未用于数据面。
+2. USB：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 与 `cbw_inline` 默认关闭，需实测确认；数据面固定为 CBW/SRAM 轮询。
 3. W2L 15.4 USB FIFO 记录对齐/流控需硬件验证。
 4. W2/W2L SDIO/PCIe 与对应 WiFi 公共驱动的 PM/电源协调。
 5. `platform/aml_bt_w*.c` 残留未执行的 HW 加速/DMA/cache 死代码，可在后续清理。
