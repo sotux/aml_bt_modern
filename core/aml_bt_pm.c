@@ -12,11 +12,18 @@
 #include <linux/timer.h>
 #include <linux/clk.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
+#include <linux/input-event-codes.h>
 
 #include "aml_bt.h"
 #include "aml_bt_pm.h"
 
 #define pr_fmt(fmt) "aml_bt_pm: " fmt
+
+#define AML_BT_AON_A17_REG		0xf00044
+#define AML_BT_AON_A17_POWER_KEY	BIT(5)
+#define AML_BT_AON_A17_NETFLIX_KEY	BIT(6)
+#define AML_BT_KEY_NETFLIX		468
 
 /* Power management data */
 struct aml_bt_pm_data {
@@ -255,6 +262,45 @@ enum aml_bt_power_state aml_bt_get_power_state(struct aml_bt_dev *dev)
 	return state;
 }
 EXPORT_SYMBOL_GPL(aml_bt_get_power_state);
+
+static void aml_bt_report_key(struct aml_bt_dev *dev, unsigned int keycode,
+			      const char *name)
+{
+	if (!dev->input_dev || !dev->input_registered)
+		return;
+
+	input_report_key(dev->input_dev, keycode, 1);
+	input_sync(dev->input_dev);
+	input_report_key(dev->input_dev, keycode, 0);
+	input_sync(dev->input_dev);
+	aml_bt_info(dev, "wake key: %s\n", name);
+}
+
+int aml_bt_handle_wake_keys(struct aml_bt_dev *dev)
+{
+	u32 key;
+	int ret;
+
+	if (!dev || !dev->read_reg || !dev->write_reg)
+		return 0;
+
+	ret = dev->read_reg(dev, AML_BT_AON_A17_REG, &key);
+	if (ret)
+		return ret;
+
+	if (key & AML_BT_AON_A17_POWER_KEY) {
+		key &= ~AML_BT_AON_A17_POWER_KEY;
+		dev->write_reg(dev, AML_BT_AON_A17_REG, key);
+		aml_bt_report_key(dev, KEY_POWER, "power");
+	} else if (key & AML_BT_AON_A17_NETFLIX_KEY) {
+		key &= ~AML_BT_AON_A17_NETFLIX_KEY;
+		dev->write_reg(dev, AML_BT_AON_A17_REG, key);
+		aml_bt_report_key(dev, AML_BT_KEY_NETFLIX, "netflix");
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(aml_bt_handle_wake_keys);
 
 /**
  * aml_bt_wakeup_irq - Handle wakeup interrupt
