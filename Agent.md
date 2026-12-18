@@ -37,7 +37,7 @@
 4. **W2L 15.4 数据面仅存在于 USB**：`HCI_15P4_PKT(0x10)` 的独立 RX/TX FIFO 只对 W2L USB 生效；W2 不应误走 15.4 路径。
 5. **固件格式为真实裸头**：W1/W2/W2L 8 字节头；W1U 12 字节头含 ADD 区；W2L ROM 384K。固件名必须按平台选择，不要恢复虚构 magic/segment 格式。
 6. **PMU/AON 只能通过传输层访问**：`platform/aml_bt_w*.c` 仅保存平台识别信息，现代 probe 中 `dev->base = NULL`，残留的 MMIO/DMA/cache 代码不会执行。不要重新引入虚构的 SoC MMIO 寄存器模型。
-7. **PM 符号按平台区分**：W2 使用弱引用 `w2_g_wifi_pm.bus_suspend_cnt`；W2L SDIO 旧代码使用 `g_wifi_pm.drv_suspend_cnt`；W2L USB 不依赖 `w2_g_wifi_pm`。
+7. **PM 符号按平台区分**：W2 使用 `w2_g_wifi_pm.bus_suspend_cnt`；W2L SDIO 旧代码使用 `g_wifi_pm.drv_suspend_cnt`；W2L USB 不依赖 `w2_g_wifi_pm`。不要直接引用未定义/弱数据符号（clang 会生成 GOT 重定位，arm64 5.15 模块加载器不支持）；统一用 `symbol_get()`/`symbol_put()` 运行时查找，符号缺失时跳过并告警。
 8. **RC list 地址**：W1U SDIO `0xa163c0`，W1U USB `0x93bba0`，W2/W2L `0x514940`。
 9. **配置字段分离**：`ManfData` 解析到独立 `manf_data[48]`（W2 USB 下载后写 `0x514970`），`APCF_config_manf_data` 使用独立缓冲区。UART `0xFC22` wakeup 参数按旧 `hciattach` 语义处理，不要混用这两个配置。
 

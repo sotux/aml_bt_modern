@@ -704,3 +704,27 @@ echo "Diagnostic info saved to diagnostic.log"
 
 **最后更新**: 2026-12-17
 
+
+
+### 2026-12-18 更新：模块加载回归修复与按设备 EDR 策略（ECH-E9 / QCY Melobuds ANC）
+
+> 设备镜像 `CoreELEC-Amlogic-no.aarch64-22.0-Piers_devel_20261218200353`、kernel `5.15.196`，`aml_bt_modern` 基线 `25275ff`。
+
+1. **模块加载失败 `unsupported RELA relocation: 312`**：
+   - 现象：干净镜像启动后 `modprobe aml_bt_sdio` 失败，dmesg 报 `module aml_bt_sdio: unsupported RELA relocation: 312`，BT/WiFi 均不可用。
+   - 根因：`transport/sdio/aml_bt_sdio.c`、`transport/usb/aml_bt_usb.c`、`transport/pci/aml_bt_pcie.c` 直接引用弱数据符号 `w2_g_wifi_pm`/`g_wifi_pm`，clang 生成 `R_AARCH64_ADR_GOT_PAGE` / `R_AARCH64_LD64_GOT_LO12_NC`（GOT 重定位）；当前 5.15 arm64 模块加载器未实现 GOT relocation（type 311/312）。
+   - 修复：三处改为 `symbol_get(w2_g_wifi_pm)` / `symbol_get(g_wifi_pm)` 运行时查找，获取计数后查询结束 `symbol_put()`；不再产生弱数据符号直接引用。修复后 `aml_bt_sdio` 正常加载，W1 BT（eFuse MAC `40:9C:A7:EF:EB:C7`）与 WiFi（`p2p-dev-wlan0`，可 ping 网关）均正常。
+2. **不同设备对 EDR 需求相反**：
+   - ECH-E9 音箱 `FC:58:FA:30:A0:47`：EDR 开启时出现 500~1300ms 级 HCI completion 停顿并最终断开；禁用 EDR（BR-only）+ `acl_pace_ms=10` + CENTRAL 时稳定在 bitpool 53 / 337.5 kbps，无 completion gap。
+   - QCY Melobuds ANC 耳机 `1C:52:16:78:C1:D6`：BR-only 下吞吐仅约 88 kbps、bitpool 降到 2~17 并出现严重 completion 停顿；启用 EDR 后 bitpool 稳定升至 52，约 337 kbps，无 completion gap。
+   - 仅禁用 3Mbps EDR、保留 2Mbps：音箱仍停顿；仅允许 1-slot EDR：音箱短时稳定但耳机吞吐仅约 285 kbps 且 bitpool 周期下降；禁用 2Mbps 保留 3Mbps：音箱短时稳定但耳机仍低吞吐。因此需要按远端地址决定是否禁用 EDR。
+3. **按地址 BR-only 实现（`aml_bt_uart` 模块参数 `br_only_addrs`）**：
+   - `br_only` 默认改为 `false`（全局 EDR 正常）；`br_only_addrs` 为空或逗号/空格分隔的 MAC 列表，仅对列表内设备禁用 EDR。
+   - 主动连接：`hdev_send` 拦截 `HCI_OP_CREATE_CONN`，改写命令中的 `pkt_type = (hdev->pkt_type | 0x3306) & ACL_PTYPE_MASK`（0x3306 为 2-DH*/3-DH* 反掩码位；内核 `hdev->pkt_type` 默认只有 BR 位，EDR 反掩码位为 0 表示允许），warn/info 日志 `br_only: <addr> uses BR-only (pkt_type=0xff1e)`。
+   - 被动/回连：角色切换 work 在 Connection Complete / Encryption Change 后对有匹配地址的 ACL 连接发送 `HCI_OP_CHANGE_CONN_PTYPE`（handle + 同一 pkt_type），日志 `br_only: restricting ACL handle ... (pkt_type=0xff1e)`。`br_only_addrs` 与 `force_central` 相互独立，两者任一启用都会安排该 work。
+   - 设备配置：`/storage/.config/modprobe.d/aml_bt_uart.conf` 写入 `options aml_bt_uart br_only_addrs=FC:58:FA:30:A0:47`。
+4. **实测验证**：
+   - 重启加载新驱动：`/sys/module/aml_bt_uart/parameters/br_only=N`，`br_only_addrs=FC:58:FA:30:A0:47`。
+   - ECH-E9 回连：日志出现 `br_only: fc:58:fa:30:a0:47 uses BR-only (pkt_type=0xff1e)`、`requesting central role ...`、`br_only: restricting ACL handle ...`；`hcitool con` 为 `lm CENTRAL AUTH ENCRYPT`；Kodi 播放 FLAC 60s 无 completion gap、无断连。
+   - QCY 同时保留 EDR：`hcitool con` 为 `lm CENTRAL AUTH ENCRYPT`；Kodi 播放 FLAC 60s 无 completion gap、无断连。
+   - 结论：单个驱动/镜像即可同时服务两种设备，无需全局切换 `br_only`。

@@ -199,9 +199,16 @@ static int bt_sink_override = -1;
 module_param(bt_sink_override, int, 0644);
 MODULE_PARM_DESC(bt_sink_override, "Override BtSink (0/1, -1 = use firmware config)");
 
-static bool br_only = true;
+#define AML_BT_EDR_DISABLE_MASK (HCI_2DH1 | HCI_3DH1 | HCI_2DH3 | \
+                                 HCI_3DH3 | HCI_2DH5 | HCI_3DH5)
+
+static bool br_only;
 module_param(br_only, bool, 0644);
-MODULE_PARM_DESC(br_only, "Disable EDR packet types (BR-only link, default: true)");
+MODULE_PARM_DESC(br_only, "Disable EDR packet types for all devices (default: false)");
+
+static char *br_only_addrs;
+module_param(br_only_addrs, charp, 0644);
+MODULE_PARM_DESC(br_only_addrs, "Comma/space separated remote BD addresses that must use BR-only");
 
 static bool force_central = true;
 module_param(force_central, bool, 0644);
@@ -282,8 +289,8 @@ static void aml_bt_uart_rx_complete(struct aml_bt_uart *u)
     if (!u->hdev)
         return;
 
-    if (force_central && READ_ONCE(u->probe_wq) &&
-        u->rx_type == HCI_EVENT_PKT) {
+    if ((force_central || READ_ONCE(br_only) || READ_ONCE(br_only_addrs)) &&
+        READ_ONCE(u->probe_wq) && u->rx_type == HCI_EVENT_PKT) {
         if (u->rx_buf[0] == HCI_EV_CONN_COMPLETE &&
             u->rx_need >= 2 + sizeof(struct hci_ev_conn_complete) &&
             u->rx_buf[1] == sizeof(struct hci_ev_conn_complete)) {
@@ -507,6 +514,27 @@ static struct sk_buff *aml_bt_uart_cmd_sync(struct hci_dev *hdev, u16 opcode,
 
     skb = __hci_cmd_sync(hdev, opcode, plen, param,
                           msecs_to_jiffies(timeout_ms));
+    mutex_unlock(&hdev->req_lock);
+    return skb;
+}
+
+static struct sk_buff *aml_bt_uart_cmd_sync_ev(struct hci_dev *hdev, u16 opcode,
+                                               const void *param, u8 plen,
+                                               u8 event, unsigned int timeout_ms)
+{
+    struct sk_buff *skb;
+
+    if (!test_bit(HCI_UP, &hdev->flags))
+        return ERR_PTR(-ENETDOWN);
+
+    mutex_lock(&hdev->req_lock);
+    if (!test_bit(HCI_UP, &hdev->flags)) {
+        mutex_unlock(&hdev->req_lock);
+        return ERR_PTR(-ENETDOWN);
+    }
+
+    skb = __hci_cmd_sync_ev(hdev, opcode, plen, param, event,
+                             msecs_to_jiffies(timeout_ms));
     mutex_unlock(&hdev->req_lock);
     return skb;
 }
@@ -957,23 +985,125 @@ static void aml_bt_uart_keepalive_work(struct work_struct *work)
                            msecs_to_jiffies(READ_ONCE(keepalive_ms)));
 }
 
+static int aml_bt_uart_hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static bool aml_bt_uart_mac_token_match(const char *s, size_t len,
+                                        const bdaddr_t *addr)
+{
+    u8 mac[6];
+    int i;
+
+    if (len != 17)
+        return false;
+
+    for (i = 0; i < 6; i++) {
+        int hi = aml_bt_uart_hexval(s[i * 3]);
+        int lo = aml_bt_uart_hexval(s[i * 3 + 1]);
+
+        if (hi < 0 || lo < 0)
+            return false;
+        if (i < 5 && s[i * 3 + 2] != ':' && s[i * 3 + 2] != '-')
+            return false;
+        mac[i] = (hi << 4) | lo;
+    }
+
+    for (i = 0; i < 6; i++) {
+        if (addr->b[i] != mac[5 - i])
+            return false;
+    }
+
+    return true;
+}
+
+static bool aml_bt_uart_addr_br_only(const bdaddr_t *addr)
+{
+    const char *list = READ_ONCE(br_only_addrs);
+    const char *p;
+
+    if (!list || !*list)
+        return false;
+
+    p = list;
+    while (*p) {
+        const char *start;
+
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n')
+            p++;
+        start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\n')
+            p++;
+        if (p > start &&
+            aml_bt_uart_mac_token_match(start, p - start, addr))
+            return true;
+    }
+
+    return false;
+}
+
+static void aml_bt_uart_fixup_create_conn(struct aml_bt_uart *u,
+                                          struct hci_dev *hdev,
+                                          struct sk_buff *skb)
+{
+    struct hci_cp_create_conn *cp;
+    u16 pkt_type;
+
+    if (!READ_ONCE(br_only_addrs) ||
+        hci_skb_pkt_type(skb) != HCI_COMMAND_PKT ||
+        skb->len < HCI_COMMAND_HDR_SIZE + sizeof(*cp))
+        return;
+
+    if (get_unaligned_le16(skb->data) != HCI_OP_CREATE_CONN)
+        return;
+
+    cp = (struct hci_cp_create_conn *)(skb->data + HCI_COMMAND_HDR_SIZE);
+    if (!aml_bt_uart_addr_br_only(&cp->bdaddr))
+        return;
+
+    pkt_type = (hdev->pkt_type | AML_BT_EDR_DISABLE_MASK) & ACL_PTYPE_MASK;
+    cp->pkt_type = cpu_to_le16(pkt_type);
+    aml_bt_info(u->bt, "br_only: %pMR uses BR-only (pkt_type=0x%04x)\n",
+                &cp->bdaddr, pkt_type);
+}
+
 static void aml_bt_uart_role_work(struct work_struct *work)
 {
     struct aml_bt_uart *u = container_of(to_delayed_work(work),
                                          struct aml_bt_uart, role_work);
     struct hci_dev *hdev = READ_ONCE(u->hdev);
     struct hci_conn *conn;
+    u16 ptype_handles[4];
+    unsigned int ptype_count = 0;
+    int i;
 
-    if (!force_central || !hdev || !test_bit(HCI_UP, &hdev->flags))
-        return;
-
-    if (READ_ONCE(u->role_retries) >= 10)
+    if ((!force_central && !READ_ONCE(br_only) &&
+         !READ_ONCE(br_only_addrs)) ||
+        !hdev || !test_bit(HCI_UP, &hdev->flags))
         return;
 
     hci_dev_lock(hdev);
     list_for_each_entry(conn, &hdev->conn_hash.list, list) {
-        if (conn->type != ACL_LINK || conn->role != HCI_ROLE_SLAVE ||
-            !conn->handle || test_bit(HCI_CONN_RSWITCH_PEND, &conn->flags))
+        bool conn_br_only;
+
+        if (conn->type != ACL_LINK || !conn->handle)
+            continue;
+
+        conn_br_only = READ_ONCE(br_only) ||
+                       aml_bt_uart_addr_br_only(&conn->dst);
+        if (conn_br_only && ptype_count < ARRAY_SIZE(ptype_handles))
+            ptype_handles[ptype_count++] = conn->handle;
+
+        if (!force_central || conn->role != HCI_ROLE_SLAVE ||
+            test_bit(HCI_CONN_RSWITCH_PEND, &conn->flags) ||
+            READ_ONCE(u->role_retries) >= 10)
             continue;
 
         WRITE_ONCE(u->role_retries, READ_ONCE(u->role_retries) + 1);
@@ -983,6 +1113,29 @@ static void aml_bt_uart_role_work(struct work_struct *work)
         hci_conn_switch_role(conn, HCI_ROLE_MASTER);
     }
     hci_dev_unlock(hdev);
+
+    for (i = 0; i < ptype_count; i++) {
+        struct hci_cp_change_conn_ptype cp = {
+            .handle = cpu_to_le16(ptype_handles[i]),
+            .pkt_type = cpu_to_le16((hdev->pkt_type |
+                                     AML_BT_EDR_DISABLE_MASK) &
+                                    ACL_PTYPE_MASK),
+        };
+        struct sk_buff *skb;
+
+        aml_bt_info(u->bt,
+                    "br_only: restricting ACL handle 0x%04x (pkt_type=0x%04x)\n",
+                    ptype_handles[i], le16_to_cpu(cp.pkt_type));
+        skb = aml_bt_uart_cmd_sync_ev(hdev, HCI_OP_CHANGE_CONN_PTYPE,
+                                      &cp, sizeof(cp), HCI_EV_CMD_STATUS,
+                                      200);
+        if (IS_ERR(skb))
+            aml_bt_warn(u->bt,
+                        "br_only: Change Conn Pkt Type failed for handle 0x%04x: %ld\n",
+                        ptype_handles[i], PTR_ERR(skb));
+        else
+            kfree_skb(skb);
+    }
 }
 
 static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
@@ -990,8 +1143,7 @@ static int aml_bt_uart_hdev_open(struct hci_dev *hdev)
     struct aml_bt_uart *u = hci_get_drvdata(hdev);
 
     if (br_only) {
-        hdev->pkt_type |= HCI_2DH1 | HCI_3DH1 | HCI_2DH3 |
-                          HCI_3DH3 | HCI_2DH5 | HCI_3DH5;
+        hdev->pkt_type |= AML_BT_EDR_DISABLE_MASK;
         if (u)
             aml_bt_info(u->bt,
                         "br_only: EDR disabled (pkt_type=0x%04x)\n",
@@ -1085,6 +1237,8 @@ static int aml_bt_uart_hdev_send(struct hci_dev *hdev, struct sk_buff *skb)
         kfree_skb(skb);
         return -ENODEV;
     }
+
+    aml_bt_uart_fixup_create_conn(u, hdev, skb);
     return aml_bt_uart_queue_skb(u, skb);
 }
 

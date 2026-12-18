@@ -531,14 +531,28 @@ struct aml_bt_wifi_pm_w2l {
 extern struct aml_bt_wifi_pm_legacy w2_g_wifi_pm __attribute__((weak));
 extern struct aml_bt_wifi_pm_w2l g_wifi_pm __attribute__((weak));
 
+/*
+ * Access legacy WiFi PM counters through symbol_get() rather than a direct
+ * weak-symbol reference.  Clang emits ADR_GOT_PAGE/LD64_GOT_LO12_NC
+ * relocations for undefined weak data symbols, which the 5.15 arm64 module
+ * loader does not support (unsupported RELA relocation: 312).
+ */
 static struct aml_bt_wifi_pm_legacy *
-aml_bt_sdio_wifi_pm(struct aml_bt_dev *dev)
+aml_bt_sdio_wifi_pm_get(struct aml_bt_dev *dev)
 {
     if (dev->platform == AML_BT_W2L)
-        return (struct aml_bt_wifi_pm_legacy *)&g_wifi_pm;
+        return (struct aml_bt_wifi_pm_legacy *)symbol_get(g_wifi_pm);
     if (dev->platform == AML_BT_W2)
-        return &w2_g_wifi_pm;
+        return symbol_get(w2_g_wifi_pm);
     return NULL;
+}
+
+static void aml_bt_sdio_wifi_pm_put(struct aml_bt_dev *dev)
+{
+    if (dev->platform == AML_BT_W2L)
+        symbol_put(g_wifi_pm);
+    else if (dev->platform == AML_BT_W2)
+        symbol_put(w2_g_wifi_pm);
 }
 
 static bool aml_bt_sdio_fw_in_sleep(struct aml_bt_sdio_data *data)
@@ -589,11 +603,16 @@ static int aml_bt_sdio_transport_suspend(struct aml_bt_dev *dev)
         return aml_bt_sdio_aon_update(dev, 0xf000d0, BIT(26), 0);
     }
 
-    pm = aml_bt_sdio_wifi_pm(dev);
-    if (pm && atomic_read(&pm->bus_suspend_cnt) != 0) {
-        aml_bt_warn(dev, "SDIO suspend skipped: WiFi bus_suspend_cnt=%d\n",
-                    atomic_read(&pm->bus_suspend_cnt));
-        return 0;
+    pm = aml_bt_sdio_wifi_pm_get(dev);
+    if (pm) {
+        int cnt = atomic_read(&pm->bus_suspend_cnt);
+
+        aml_bt_sdio_wifi_pm_put(dev);
+        if (cnt != 0) {
+            aml_bt_warn(dev, "SDIO suspend skipped: WiFi bus_suspend_cnt=%d\n",
+                        cnt);
+            return 0;
+        }
     }
 
     aml_bt_sync_rc_list(dev, false);
@@ -626,14 +645,16 @@ static int aml_bt_sdio_transport_resume(struct aml_bt_dev *dev)
     if (dev->platform == AML_BT_W1U)
         return aml_bt_sdio_aon_update(dev, 0xf000d0, 0, BIT(26));
 
-    pm = aml_bt_sdio_wifi_pm(dev);
+    pm = aml_bt_sdio_wifi_pm_get(dev);
     if (pm) {
         atomic_t *cnt = dev->platform == AML_BT_W2L ?
                         &pm->drv_suspend_cnt : &pm->bus_suspend_cnt;
+        int val = atomic_read(cnt);
 
-        if (atomic_read(cnt) != 0) {
+        aml_bt_sdio_wifi_pm_put(dev);
+        if (val != 0) {
             aml_bt_warn(dev, "SDIO resume skipped: WiFi suspend count=%d\n",
-                        atomic_read(cnt));
+                        val);
             return 0;
         }
     }

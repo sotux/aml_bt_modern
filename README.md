@@ -22,17 +22,17 @@
   - 固件解析为真实裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），固件名按平台完整选择；
   - 传输架构：**只有 USB 使用内核 HCI + CBW/SRAM rings**；W1/W1U/W2/W2L SDIO 与 W2 PCIe 只做电源/AON/RC list/GPIO/PM 侧带，HCI 与固件下载走 UART；已移除虚构的 SDIO/PCIe HCI ring 与固件下载路径；
   - UART：修复 `tty_set_ldisc()` 清零 `receive_room` 与 H4 `rx_need` 过早完成导致的 TCI 超时；TCI 顺序为 `update_baudrate → uart_prepare → download_fw`；W1U SDIO ADD patch 通过 `uart_prepare` 回调按旧 `/dev/stpbt` 顺序执行；`0xFC22` wakeup 参数严格按旧 `hciattach`（W1 不发、W1U `Manfcnt`/`W1UManfData`、W2/W2L 默认 APCF）；BDADDR 与流控顺序完整；
-  - SDIO：W1 上电/下电；W1U/W2/W2L 延迟工作项启动 UART HCI；功能号（W1/W1U func5、W2/W2L func7）、SRAM func2/`0x8040`、MISC_CTRL func 路由、W1U ADD 顺序、W1U SDIO RC list `0xa163c0`、PM 弱符号（W2 `w2_g_wifi_pm`、W2L `g_wifi_pm`）均已修正；
+  - SDIO：W1 上电/下电；W1U/W2/W2L 延迟工作项启动 UART HCI；功能号（W1/W1U func5、W2/W2L func7）、SRAM func2/`0x8040`、MISC_CTRL func 路由、W1U ADD 顺序、W1U SDIO RC list `0xa163c0`、PM 符号（W2 `w2_g_wifi_pm`、W2L `g_wifi_pm` 通过 `symbol_get()` 运行时查找）均已修正；
   - USB：W1U/W2/W2L 复位与初始化顺序按旧驱动（W2/W2L `powersave_clear`，`sw_reset` W2=5→4、W1U/W2L=7→4）；W1U 12 字节头/ADD 偏移；W2 下载后写 48B `ManfData` 到 `0x514970`；15.4 FIFO 仅 W2L 生效；`DRIVER_FW_STATUS INIT_FLAG` 与 8 TX 队列描述符初始化；
   - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
   - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee`、`aml_rclist`/`bt_logctrl`；UART `HCI_15P4_PKT` 分帧分流；
-  - W1 A2DP：默认 BR-only + `acl_pace_ms=10`，并强制/自动恢复 CENTRAL 链路角色；实测配合关闭 WiFi 扫描时连续 120s 播放稳定，保留 WiFi 与 Kodi 88.2k 播放路径仍在继续定位（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
+  - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，可通过 `br_only_addrs` 按远端地址禁用 EDR（ECH-E9 音箱需要 BR-only，QCY 耳机需要 EDR），实测两种设备播放均稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
 - **WiFi 栈现状**：`wifi/w1` 已从 `w1-aml` 复制并适配（生成 `aml_sdio.ko`、`vlsicomm.ko`）；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)。
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
   - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
   - USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline` 默认关闭需实测；W2L 15.4 记录对齐待验证；
-  - SDIO/PCIe 与未移植的 W2/W2L WiFi 驱动之间的 PM/电源协调（`w2_g_wifi_pm`/`g_wifi_pm` 弱符号缺失时跳过并告警）；
+  - SDIO/PCIe 与未移植的 W2/W2L WiFi 驱动之间的 PM/电源协调（`w2_g_wifi_pm`/`g_wifi_pm` 通过 `symbol_get()` 运行时查找，缺失时跳过并告警）；
   - SCO TX 按旧驱动状态仍未实现。
 
 ---

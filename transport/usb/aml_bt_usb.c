@@ -451,14 +451,21 @@ static int aml_bt_usb_transport_suspend(struct aml_bt_dev *dev)
     }
 
     if (dev->platform == AML_BT_W2) {
-        pm = &w2_g_wifi_pm;
-        if (pm && atomic_read(&pm->bus_suspend_cnt) != 0) {
+        int cnt;
+
+        pm = symbol_get(w2_g_wifi_pm);
+        if (!pm)
+            goto skip_pm;
+        cnt = atomic_read(&pm->bus_suspend_cnt);
+        symbol_put(w2_g_wifi_pm);
+        if (cnt != 0) {
             aml_bt_warn(dev,
                         "USB suspend skipped: WiFi bus_suspend_cnt=%d\n",
-                        atomic_read(&pm->bus_suspend_cnt));
+                        cnt);
             return 0;
         }
     }
+skip_pm:
     aml_bt_sync_rc_list(dev, false);
     ret = aml_bt_usb_read_word(usb_data, 0xf00060, &reg);
     if (ret)
@@ -486,13 +493,14 @@ static int aml_bt_usb_transport_resume(struct aml_bt_dev *dev)
     }
 
     if (dev->platform == AML_BT_W2) {
-        pm = &w2_g_wifi_pm;
+        pm = symbol_get(w2_g_wifi_pm);
         if (pm) {
             for (i = 0; i < 100; i++) {
                 if (atomic_read(&pm->bus_suspend_cnt) == 0)
                     break;
                 usleep_range(10000, 10000);
             }
+            symbol_put(w2_g_wifi_pm);
             if (i == 100) {
                 aml_bt_warn(dev, "USB resume: WiFi still suspended\n");
                 return 0;

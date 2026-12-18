@@ -183,11 +183,17 @@ static int aml_bt_pcie_transport_suspend(struct aml_bt_dev *dev)
 
 	if (!data)
 		return -ENODEV;
-	pm = &w2_g_wifi_pm;
-	if (pm && atomic_read(&pm->bus_suspend_cnt) != 0) {
-		aml_bt_warn(dev, "PCIe suspend skipped: WiFi bus_suspend_cnt=%d\n",
-			    atomic_read(&pm->bus_suspend_cnt));
-		return 0;
+	pm = symbol_get(w2_g_wifi_pm);
+	if (pm) {
+		int cnt = atomic_read(&pm->bus_suspend_cnt);
+
+		symbol_put(w2_g_wifi_pm);
+		if (cnt != 0) {
+			aml_bt_warn(dev,
+				    "PCIe suspend skipped: WiFi bus_suspend_cnt=%d\n",
+				    cnt);
+			return 0;
+		}
 	}
 	aml_bt_sync_rc_list(dev, false);
 	return aml_bt_pcie_aon_update(dev, 0xf00060, BIT(26), BIT(25));
@@ -201,11 +207,17 @@ static int aml_bt_pcie_transport_resume(struct aml_bt_dev *dev)
 
 	if (!data)
 		return -ENODEV;
-	pm = &w2_g_wifi_pm;
-	if (pm && atomic_read(&pm->bus_suspend_cnt) != 0) {
-		aml_bt_warn(dev, "PCIe resume skipped: WiFi bus_suspend_cnt=%d\n",
-			    atomic_read(&pm->bus_suspend_cnt));
-		return 0;
+	pm = symbol_get(w2_g_wifi_pm);
+	if (pm) {
+		int cnt = atomic_read(&pm->bus_suspend_cnt);
+
+		symbol_put(w2_g_wifi_pm);
+		if (cnt != 0) {
+			aml_bt_warn(dev,
+				    "PCIe resume skipped: WiFi bus_suspend_cnt=%d\n",
+				    cnt);
+			return 0;
+		}
 	}
 
 	ret = aml_bt_pcie_aon_update(dev, 0xf00060, BIT(25), 0);
