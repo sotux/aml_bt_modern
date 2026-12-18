@@ -4,35 +4,36 @@
 
 面向 Linux 5.15+ 内核的 Amlogic 蓝牙驱动重构项目，目标是用现代内核驱动模型（platform/usb/sdio/pci driver、标准 HCI core、dev_pm_ops、设备树）替代旧版 `aml_bt` 驱动，同时保持与现有 Amlogic 固件、`aml_bt.conf` 配置和硬件协议的兼容。
 
-> 重要：本文档已按旧驱动源码（`aml_bt/`、`w1-aml/`、`w2-aml/`）核对并修正（2026-12-17）。硬件寄存器、FIFO 布局、固件格式和上电时序请以 `docs/LEGACY_*.md` 为准。
+> 重要：本文档已按旧驱动源码（`aml_bt/`、`w1-aml/`、`w2-aml/`）核对并修正（2026-12-18 第四轮）。**目前只有 W1（SDIO+UART）经过实机验证，其余平台仅完成源码审计与编译验证。**硬件寄存器、FIFO 布局、固件格式和上电时序请以 `docs/LEGACY_*.md` 为准。
 
 ### 支持的平台与传输
 
 | 芯片 | 传输 | 说明 |
 |------|------|------|
-| W1 | SDIO + UART | SDIO func1/5 负责 BT PMU 上电/补丁/低功耗；HCI 走 `ttyS1`（H4，115200→4M） |
-| W1U | USB / SDIO(+UART) / UART | USB 使用 CBW + 共享 SRAM rings；SDIO 仅下载 15KB ADD patch，HCI 走 UART |
-| W2 | USB / SDIO / PCIe / UART | USB/SDIO 使用共享 SRAM rings；PCIe 经 BAR 访问 AON/CPU 域 |
-| W2L | USB / SDIO / PCIe / UART | 在 W2 基础上支持 15.4 专用 FIFO（`0x702000/0x703000`）；384K ROM |
+| W1 | SDIO + UART | SDIO func1/5 负责 BT PMU 上下电/低功耗；HCI 走 `ttyS1`（H4，115200→4M）；已实机验证 |
+| W1U | USB / SDIO(+UART) / UART | USB 使用 CBW + 共享 SRAM rings；SDIO 只负责 ADD patch（经 UART `uart_prepare` 回调触发），HCI 走 UART |
+| W2 | USB / SDIO(+UART) / PCIe(+UART) / UART | USB 使用 CBW + 共享 SRAM rings；SDIO/PCIe 只做侧带，HCI 走 UART |
+| W2L | USB / SDIO(+UART) / UART | 在 W2 基础上 USB 支持 15.4 专用 FIFO（`0x702000/0x703000`）；SDIO 只做侧带，HCI 走 UART；384K ROM |
 
 ### 当前状态
 
 - 代码结构：core / transport / platform / firmware / tools / docs 已建立，`Kbuild` 将各源文件编译为独立模块（总源码约 10k 行 C/H）。
 - 已完成的关键对齐：
-  - 固件解析改为真实裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），`firmware/aml_bt_firmware.*` 与 USB/SDIO/UART/PCIe 均已按真实格式校验/解析；
-  - UART：修复 `tty_set_ldisc()` 将 `receive_room` 清零以及 H4 状态机 `rx_need` 过早完成导致 TCI 命令收不到应答（`0xfef2` 超时）的根因；按平台选择 UART/W1U/W2/W2L 固件并解析头；补齐 `0xFC22` wakeup/ManfData 参数、流控切换顺序、BDADDR 配置；
-  - SDIO：W1 分支移植 PMU 上电与下电（`config_bt_pmu_reg`）；W1U 改为 SDIO 仅下载 ADD patch、HCI 走 UART；W2/W2L 按旧驱动补齐 `REG_DF_A194`/`REG_FW_MODE`/`REG_PMU_POWER_CFG`/`RG_AON_A53`/`RG_AON_A59` 的读改写与回读校验，并处理 AON 低功耗标志；
-  - USB：ring 指针统一为环内偏移；修正 W1U 12 字节头/ADD 偏移；补齐复位保持、RAM PD、下载后寄存器配置、回读校验、`DRIVER_FW_STATUS INIT_FLAG` 与 8 个 TX 队列描述符初始化；修正 W2L 15.4 TX FIFO 地址；
-  - PCIe：补齐复位/下载后配置、共享 FIFO 初始化与 RX ring 偏移处理；修复 `PMU_POWER_CFG` 被写 0 的问题；
-  - W1 A2DP：默认改为 BR-only + `acl_pace_ms=10`，并强制/自动恢复 CENTRAL 链路角色（含加密后重试 role switch）；实测配合关闭 WiFi 扫描时连续 120s 播放稳定，保留 WiFi 与 Kodi 88.2k 播放路径仍在继续定位（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) 的 2026-12-17 最新定位）。
+  - 固件解析为真实裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），固件名按平台完整选择；
+  - 传输架构：**只有 USB 使用内核 HCI + CBW/SRAM rings**；W1/W1U/W2/W2L SDIO 与 W2 PCIe 只做电源/AON/RC list/GPIO/PM 侧带，HCI 与固件下载走 UART；已移除虚构的 SDIO/PCIe HCI ring 与固件下载路径；
+  - UART：修复 `tty_set_ldisc()` 清零 `receive_room` 与 H4 `rx_need` 过早完成导致的 TCI 超时；TCI 顺序为 `update_baudrate → uart_prepare → download_fw`；W1U SDIO ADD patch 通过 `uart_prepare` 回调按旧 `/dev/stpbt` 顺序执行；`0xFC22` wakeup 参数严格按旧 `hciattach`（W1 不发、W1U `Manfcnt`/`W1UManfData`、W2/W2L 默认 APCF）；BDADDR 与流控顺序完整；
+  - SDIO：W1 上电/下电；W1U/W2/W2L 延迟工作项启动 UART HCI；功能号（W1/W1U func5、W2/W2L func7）、SRAM func2/`0x8040`、MISC_CTRL func 路由、W1U ADD 顺序、W1U SDIO RC list `0xa163c0`、PM 弱符号（W2 `w2_g_wifi_pm`、W2L `g_wifi_pm`）均已修正；
+  - USB：W1U/W2/W2L 复位与初始化顺序按旧驱动（W2/W2L `powersave_clear`，`sw_reset` W2=5→4、W1U/W2L=7→4）；W1U 12 字节头/ADD 偏移；W2 下载后写 48B `ManfData` 到 `0x514970`；15.4 FIFO 仅 W2L 生效；`DRIVER_FW_STATUS INIT_FLAG` 与 8 TX 队列描述符初始化；
+  - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
+  - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee`、`aml_rclist`/`bt_logctrl`；UART `HCI_15P4_PKT` 分帧分流；
+  - W1 A2DP：默认 BR-only + `acl_pace_ms=10`，并强制/自动恢复 CENTRAL 链路角色；实测配合关闭 WiFi 扫描时连续 120s 播放稳定，保留 WiFi 与 Kodi 88.2k 播放路径仍在继续定位（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
 - **WiFi 栈现状**：`wifi/w1` 已从 `w1-aml` 复制并适配（生成 `aml_sdio.ko`、`vlsicomm.ko`）；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)。
-- **仍存在的缺口**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
-  - `platform/aml_bt_w*.c` 的通用 MMIO 寄存器模型仍只适用于旧 SoC 集成式 BT；combo 芯片真实 PMU/AON 只能通过传输层访问；
-  - SDIO/USB 的系统 suspend/resume 与 WiFi 驱动 `bus_suspend_cnt`/`drv_suspend_cnt` 握手、GPIO 唤醒按键（`RG_AON_A17` bit5/6）与 input 上报尚未实现；
-  - UART 缺少 15.4/coex 分流与 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl`（已实现 W1 eFuse BT MAC 读取与 `/etc/bluetooth/aml/bt_addr` / CoreELEC `/storage/.config/bt_addr` 持久化回退）；
-  - USB 缺少 W2 `BT_INTR_TRANS_FLAG`/`rxrd` 确认、CBW 内联数据细节；W2L 15.4 RX 未实现；
-  - USB/SDIO/PCIe 数据面为 20ms 轮询共享 rings（非硬件数据中断）；`core/aml_bt_pm.c` 仍未直接操作真实 PMU/AON；
-  - PCIe BAR 地址映射与旧 WiFi 公共驱动的协同仍需在实机验证。
+- **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
+  - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
+  - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
+  - USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline` 默认关闭需实测；URB pool 未用于数据面；W2L 15.4 记录对齐待验证；
+  - SDIO/PCIe 与未移植的 W2/W2L WiFi 驱动之间的 PM/电源协调（`w2_g_wifi_pm`/`g_wifi_pm` 弱符号缺失时跳过并告警）；
+  - SCO TX 按旧驱动状态仍未实现。
 
 ---
 
@@ -69,7 +70,7 @@ sudo modprobe aml_bt_usb      # 或 aml_bt_sdio / aml_bt_uart / aml_bt_pcie
 hciconfig -a
 ```
 
-说明：现代驱动不再依赖 `/dev/aml_btusb`、`/dev/stpbt` 字符设备和 `aml_hciattach` 用户态工具；W1 SDIO 在探测后的延迟工作项中执行 PMU 上电并启动 UART HCI（`ttyS1`）。请勿同时让旧 `hciattach`/`btattach` 占用 `ttyS1`。
+说明：现代驱动不再依赖 `/dev/aml_btusb`、`/dev/stpbt` 字符设备和 `aml_hciattach` 用户态工具；W1/W1U/W2/W2L SDIO 与 W2 PCIe 在探测后的延迟工作项中执行各自上电/侧带初始化并启动 UART HCI（`ttyS1`）；USB 由 HCI open 触发固件下载与 rings 初始化。请勿同时让旧 `hciattach`/`btattach` 占用 `ttyS1`。
 
 ---
 
@@ -158,6 +159,10 @@ hcitool scan
 
 ## 变更日志
 
+### 2026-12-18 第四轮旧驱动核对
+- 核对 W1U/W2/W2L SDIO/USB/UART 与 W2 PCIe：纠正 SDIO/PCIe HCI 架构、功能号/访问路由、USB 顺序与寄存器语义、UART wakeup 参数、PM 弱符号、W1U SDIO RC list 与 ADD patch 顺序
+- 更新 `README.md`、`docs/ARCHITECTURE.md`、`docs/IMPLEMENTATION.md`、`docs/LEGACY_MODERN_MAPPING.md`
+
 ### 2026-12-17 WiFi 现状记录
 - 新增 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)，记录 W1 WiFi 移植现状与 W2 WiFi 未移植/暂不移植的决策。
 
@@ -179,6 +184,6 @@ hcitool scan
 
 ---
 
-**最后更新**: 2026-12-17
+**最后更新**: 2026-12-18
 
-**项目状态**: 🟡 驱动框架已建立，正按旧驱动硬件细节进行对齐与调试
+**项目状态**: 🟡 W1 已实机验证；其余平台已按旧驱动源码静态核对并通过编译，待硬件验证

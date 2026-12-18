@@ -439,8 +439,10 @@ int aml_bt_sync_rc_list(struct aml_bt_dev *dev, bool clear)
 	if (!dev || !dev->write_mem || dev->platform == AML_BT_W1)
 		return 0;
 
-	addr = dev->platform == AML_BT_W1U ? 0x93bba0 :
-					     AML_BT_RC_LIST_ADDR;
+	if (dev->platform == AML_BT_W1U)
+		addr = dev->transport == AML_BT_SDIO ? 0xa163c0 : 0x93bba0;
+	else
+		addr = AML_BT_RC_LIST_ADDR;
 	memset(list, 0, sizeof(list));
 	if (!clear) {
 		count = min_t(u32, dev->config.rc_count, AML_BT_RC_LIST_MAX);

@@ -26,6 +26,8 @@ const char *aml_bt_get_firmware_name(enum aml_bt_platform_type type)
 	switch (type) {
 	case AML_BT_PLATFORM_W1:
 		return "aml/w1_bt_fw_uart.bin";
+	case AML_BT_PLATFORM_W1U:
+		return "aml/w1u_bt_fw_uart.bin";
 	case AML_BT_PLATFORM_W2:
 		return "aml/w2_bt_fw_uart.bin";
 	case AML_BT_PLATFORM_W2L:

@@ -30,7 +30,8 @@ static const char *platform_names[] = {
     "unknown",
     "W1",
     "W2",
-    "W2L"
+    "W2L",
+    "W1U"
 };
 
 /**
@@ -71,6 +72,8 @@ int aml_bt_platform_detect_type(struct platform_device *pdev)
     if (of_property_read_string(np, "aml,platform", &platform_str) == 0) {
         if (strcmp(platform_str, "w1") == 0)
             return AML_BT_PLATFORM_W1;
+        if (strcmp(platform_str, "w1u") == 0)
+            return AML_BT_PLATFORM_W1U;
         if (strcmp(platform_str, "w2") == 0)
             return AML_BT_PLATFORM_W2;
         if (strcmp(platform_str, "w2l") == 0)

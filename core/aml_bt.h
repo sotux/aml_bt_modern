@@ -57,11 +57,13 @@ struct aml_bt_config {
     u32 manf_cnt;
     u32 w1u_manf_rows;
     u32 apcf_manf_len;
+    u32 manf_data_len;
     u8 mac[6];
     u8 rc_list[8][6];
     u32 rc_count;
     u32 coex_state;
     u8 apcf_manf_data[256];
+    u8 manf_data[48];
     u8 w1u_manf_data[16][16];
 };
 
@@ -181,6 +183,7 @@ struct aml_bt_dev {
     int (*transport_suspend)(struct aml_bt_dev *dev);
     int (*transport_resume)(struct aml_bt_dev *dev);
     int (*send_15p4)(struct aml_bt_dev *dev, struct sk_buff *skb);
+    int (*uart_prepare)(struct aml_bt_dev *dev);
 };
 
 /* Transport callbacks */

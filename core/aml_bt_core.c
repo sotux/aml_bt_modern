@@ -618,7 +618,7 @@ static u32 aml_bt_parse_manf(const char *text, u8 *out, u32 max)
         }
         if (!isxdigit(text[0]) || !isxdigit(text[1]))
             break;
-        if (text[0] && text[1]) {
+        {
             int v = aml_bt_hex_byte(text);
             if (v < 0)
                 break;
@@ -682,9 +682,9 @@ static void aml_bt_parse_config_line(struct aml_bt_dev *dev, char *line)
             aml_bt_parse_manf(value, dev->config.apcf_manf_data,
                               sizeof(dev->config.apcf_manf_data));
     else if (!strcmp(line, "ManfData"))
-        dev->config.apcf_manf_len =
-            aml_bt_parse_manf(value, dev->config.apcf_manf_data,
-                              sizeof(dev->config.apcf_manf_data));
+        dev->config.manf_data_len =
+            aml_bt_parse_manf(value, dev->config.manf_data,
+                              sizeof(dev->config.manf_data));
     else if (!strcmp(line, "W1UManfData")) {
         u32 row = 0;
         char *text = value;

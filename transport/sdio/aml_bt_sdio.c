@@ -89,6 +89,7 @@
 #define AML_BT_REG_PMU_A15          0xf0303c
 #define AML_BT_REG_PMU_A16          0xf03040
 
+#define AML_BT_W1_RG_AON_A15        0xf0003c
 #define AML_BT_W1_ICCM_ROM_SIZE     (256 * 1024)
 #define AML_BT_W1_DCCM_SIZE         (64 * 1024)
 #define AML_BT_W1_ICCM_BASE         0x00300000
@@ -112,6 +113,7 @@ struct aml_bt_sdio_data {
     bool firmware_started;
     bool ring_debug_logged;
     bool hci_via_uart;
+    bool misc_ctrl_func2;
     u32 bt_base_reg;
     u32 sram_base_reg;
     u32 misc_ctrl_reg;
@@ -295,7 +297,7 @@ static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
      * register 0x8150 and PMU host-req byte 0x231 live on function 1.
      */
     struct sdio_func *reg_func =
-        (data->hci_via_uart && data->sram_func) ?
+        (data->misc_ctrl_func2 && data->sram_func) ?
         data->sram_func : data->map_func;
     u32 misc;
     int ret;
@@ -432,6 +434,50 @@ static int aml_bt_sdio_write_reg_cb(struct aml_bt_dev *dev, u32 addr,
     return aml_bt_sdio_write_word(data, addr, val);
 }
 
+static int aml_bt_sdio_mem_read(struct aml_bt_sdio_data *data, u32 address,
+                                u8 *buf, u32 len)
+{
+    struct sdio_func *func = data->sram_base_reg ?
+                             data->sram_func : data->bt_func;
+    u32 base_reg = data->sram_base_reg ?
+                   data->sram_base_reg : data->bt_base_reg;
+    u32 base = address & 0xfffe0000;
+    u32 offset = address & 0x1ffff;
+    int ret;
+
+    if (!data->map_func || !func)
+        return -ENODEV;
+
+    mutex_lock(&data->sdio_lock);
+    ret = aml_bt_sdio_set_base_reg(data, base_reg, base);
+    if (!ret)
+        ret = aml_bt_sdio_xfer_read(data, func, offset, buf, len);
+    mutex_unlock(&data->sdio_lock);
+    return ret;
+}
+
+static int aml_bt_sdio_mem_write(struct aml_bt_sdio_data *data, u32 address,
+                                 const u8 *buf, u32 len)
+{
+    struct sdio_func *func = data->sram_base_reg ?
+                             data->sram_func : data->bt_func;
+    u32 base_reg = data->sram_base_reg ?
+                   data->sram_base_reg : data->bt_base_reg;
+    u32 base = address & 0xfffe0000;
+    u32 offset = address & 0x1ffff;
+    int ret;
+
+    if (!data->map_func || !func)
+        return -ENODEV;
+
+    mutex_lock(&data->sdio_lock);
+    ret = aml_bt_sdio_set_base_reg(data, base_reg, base);
+    if (!ret)
+        ret = aml_bt_sdio_xfer_write(data, func, offset, buf, len);
+    mutex_unlock(&data->sdio_lock);
+    return ret;
+}
+
 static int aml_bt_sdio_read_mem_cb(struct aml_bt_dev *dev, u32 addr,
                                    u8 *buf, u32 len)
 {
@@ -439,7 +485,7 @@ static int aml_bt_sdio_read_mem_cb(struct aml_bt_dev *dev, u32 addr,
 
     if (!data)
         return -ENODEV;
-    return aml_bt_sdio_map_and_read(data, addr, buf, len);
+    return aml_bt_sdio_mem_read(data, addr, buf, len);
 }
 
 static int aml_bt_sdio_write_mem_cb(struct aml_bt_dev *dev, u32 addr,
@@ -449,7 +495,7 @@ static int aml_bt_sdio_write_mem_cb(struct aml_bt_dev *dev, u32 addr,
 
     if (!data)
         return -ENODEV;
-    return aml_bt_sdio_map_and_write(data, addr, buf, len);
+    return aml_bt_sdio_mem_write(data, addr, buf, len);
 }
 
 static int aml_bt_sdio_aon_update(struct aml_bt_dev *dev, u32 addr,
@@ -475,11 +521,24 @@ struct aml_bt_wifi_pm_legacy {
     atomic_t wifi_suspend_state;
 };
 
-extern struct aml_bt_wifi_pm_legacy w2_g_wifi_pm __attribute__((weak));
+struct aml_bt_wifi_pm_w2l {
+    atomic_t bus_suspend_cnt;
+    atomic_t drv_suspend_cnt;
+    atomic_t is_suht_down;
+    atomic_t wifi_enable;
+};
 
-static struct aml_bt_wifi_pm_legacy *aml_bt_sdio_wifi_pm(void)
+extern struct aml_bt_wifi_pm_legacy w2_g_wifi_pm __attribute__((weak));
+extern struct aml_bt_wifi_pm_w2l g_wifi_pm __attribute__((weak));
+
+static struct aml_bt_wifi_pm_legacy *
+aml_bt_sdio_wifi_pm(struct aml_bt_dev *dev)
 {
-    return &w2_g_wifi_pm;
+    if (dev->platform == AML_BT_W2L)
+        return (struct aml_bt_wifi_pm_legacy *)&g_wifi_pm;
+    if (dev->platform == AML_BT_W2)
+        return &w2_g_wifi_pm;
+    return NULL;
 }
 
 static bool aml_bt_sdio_fw_in_sleep(struct aml_bt_sdio_data *data)
@@ -515,15 +574,22 @@ static int aml_bt_sdio_transport_suspend(struct aml_bt_dev *dev)
     if (!data)
         return -ENODEV;
 
-    if (dev->platform == AML_BT_W1)
-        return 0;
+    if (dev->platform == AML_BT_W1) {
+        u32 reg;
+
+        ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_AON_A15, &reg);
+        if (ret)
+            return ret;
+        return aml_bt_sdio_write_word(data, AML_BT_W1_RG_AON_A15,
+                                      reg | BIT(31));
+    }
 
     if (dev->platform == AML_BT_W1U) {
         aml_bt_sync_rc_list(dev, false);
         return aml_bt_sdio_aon_update(dev, 0xf000d0, BIT(26), 0);
     }
 
-    pm = aml_bt_sdio_wifi_pm();
+    pm = aml_bt_sdio_wifi_pm(dev);
     if (pm && atomic_read(&pm->bus_suspend_cnt) != 0) {
         aml_bt_warn(dev, "SDIO suspend skipped: WiFi bus_suspend_cnt=%d\n",
                     atomic_read(&pm->bus_suspend_cnt));
@@ -547,21 +613,27 @@ static int aml_bt_sdio_transport_resume(struct aml_bt_dev *dev)
     if (!data)
         return -ENODEV;
 
-    if (dev->platform == AML_BT_W1)
-        return 0;
+    if (dev->platform == AML_BT_W1) {
+        u32 reg;
+
+        ret = aml_bt_sdio_read_word(data, AML_BT_W1_RG_AON_A15, &reg);
+        if (ret)
+            return ret;
+        return aml_bt_sdio_write_word(data, AML_BT_W1_RG_AON_A15,
+                                      reg & ~BIT(31));
+    }
 
     if (dev->platform == AML_BT_W1U)
         return aml_bt_sdio_aon_update(dev, 0xf000d0, 0, BIT(26));
 
-    pm = aml_bt_sdio_wifi_pm();
+    pm = aml_bt_sdio_wifi_pm(dev);
     if (pm) {
-        for (i = 0; i < 100; i++) {
-            if (atomic_read(&pm->bus_suspend_cnt) == 0)
-                break;
-            usleep_range(10000, 10000);
-        }
-        if (i == 100) {
-            aml_bt_warn(dev, "SDIO resume: WiFi still suspended\n");
+        atomic_t *cnt = dev->platform == AML_BT_W2L ?
+                        &pm->drv_suspend_cnt : &pm->bus_suspend_cnt;
+
+        if (atomic_read(cnt) != 0) {
+            aml_bt_warn(dev, "SDIO resume skipped: WiFi suspend count=%d\n",
+                        atomic_read(cnt));
             return 0;
         }
     }
@@ -645,1255 +717,6 @@ out:
     return ret;
 }
 
-static int aml_bt_sdio_load_firmware(struct aml_bt_dev *dev)
-{
-    struct aml_bt_sdio_data *data = dev->priv;
-    const struct firmware *fw;
-    u32 iccm_total, dccm_size, add_size = 0, hdr_size = 8;
-    u32 rom_size, iccm_len, dccm_len;
-    u32 reg;
-    const u8 *iccm, *dccm, *add = NULL;
-    int ret;
-
-    if (!dev->fw_name[0])
-        return 0;
-    ret = request_firmware(&fw, dev->fw_name, dev->dev);
-    if (ret) {
-        aml_bt_err(dev, "request_firmware(%s) failed: %d\n",
-                   dev->fw_name, ret);
-        return ret;
-    }
-
-    if (fw->size < 8) {
-        aml_bt_err(dev, "firmware %s too small: %zu\n",
-                   dev->fw_name, fw->size);
-        ret = -EINVAL;
-        goto out;
-    }
-
-    ret = aml_bt_sdio_setup_map(data);
-    if (ret) {
-        aml_bt_err(dev, "setup_map failed: %d\n", ret);
-        goto out;
-    }
-
-    iccm_total = aml_bt_sdio_le32(fw->data);
-    dccm_size = aml_bt_sdio_le32(fw->data + 4);
-
-    if (dev->platform == AML_BT_W1U) {
-        if (fw->size < 12) {
-            aml_bt_err(dev, "W1U firmware too small: %zu\n", fw->size);
-            ret = -EINVAL;
-            goto out;
-        }
-        add_size = aml_bt_sdio_le32(fw->data + 4);
-        dccm_size = aml_bt_sdio_le32(fw->data + 8);
-        hdr_size = 12;
-        if (dccm_size == 0x0cc0006f) {
-            data->firmware_started = true;
-            aml_bt_info(dev, "firmware has no SRAM image to download, skipping\n");
-            goto out;
-        }
-        if (fw->size < hdr_size + iccm_total + add_size + dccm_size) {
-            aml_bt_err(dev, "W1U firmware truncated: %zu\n", fw->size);
-            ret = -EINVAL;
-            goto out;
-        }
-        add = fw->data + hdr_size + iccm_total;
-        aml_bt_info(dev, "W1U: downloading ADD block: addr=%#x len=%#x\n",
-                    AML_BT_W1_ADD_BASE, add_size);
-        ret = aml_bt_sdio_write_map_word(data, 0x8150,
-                                         AML_BT_W1_ADD_BASE & 0xfffe0000);
-        if (!ret)
-            ret = aml_bt_sdio_download_block(data, AML_BT_W1_ADD_BASE,
-                                             add, add_size);
-        if (ret) {
-            aml_bt_err(dev, "W1U: download ADD block failed: %d\n", ret);
-            goto out;
-        }
-        reg = 0;
-        ret = aml_bt_sdio_read_word(data, AML_BT_REG_AON_A53, &reg);
-        if (!ret) {
-            reg &= 0xff7fffff;
-            reg |= (dev->config.system & 1) << 23;
-            ret = aml_bt_sdio_write_word(data, AML_BT_REG_AON_A53, reg);
-        }
-        if (!ret)
-            data->firmware_started = true;
-        goto out;
-    }
-
-    if (dev->platform == AML_BT_W2L)
-        rom_size = 384 * 1024;
-    else
-        rom_size = AML_BT_W1_ICCM_ROM_SIZE;
-
-    if (dev->platform == AML_BT_W2L) {
-        ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
-                                     (7 << 16) | 7);
-        if (ret)
-            goto out;
-        msleep(1);
-        ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET,
-                                     (4 << 16) | 4);
-        if (ret)
-            goto out;
-        msleep(1);
-    }
-
-    if (fw->size < hdr_size + iccm_total + dccm_size) {
-        aml_bt_err(dev, "firmware size invalid: size=%zu need=%u\n",
-                   fw->size, hdr_size + iccm_total + dccm_size);
-        ret = -EINVAL;
-        goto out;
-    }
-
-    iccm_len = iccm_total > rom_size ? iccm_total - rom_size : 0;
-    dccm_len = dccm_size;
-    iccm = fw->data + hdr_size + rom_size;
-    dccm = fw->data + hdr_size + iccm_total;
-
-    aml_bt_info(dev, "fw parsed: iccm=%#x dccm=%#x size=%zu\n",
-                iccm_len, dccm_len, fw->size);
-
-    aml_bt_info(dev, "downloading ICCM: addr=%#x len=%#x\n",
-                AML_BT_W1_ICCM_BASE + rom_size, iccm_len);
-    ret = aml_bt_sdio_download_block(data,
-                                     AML_BT_W1_ICCM_BASE + rom_size,
-                                     iccm, iccm_len);
-    if (ret) {
-        aml_bt_err(dev, "download ICCM failed: %d\n", ret);
-        goto out;
-    }
-    aml_bt_info(dev, "downloading DCCM: addr=%#x len=%#x\n",
-                AML_BT_W1_DCCM_BASE, dccm_len);
-    ret = aml_bt_sdio_download_block(data, AML_BT_W1_DCCM_BASE,
-                                     dccm, dccm_len);
-    if (ret) {
-        aml_bt_err(dev, "download DCCM failed: %d\n", ret);
-        goto out;
-    }
-
-    ret = aml_bt_sdio_read_word(data, AML_BT_REG_DF_A194, &reg);
-    if (ret)
-        goto out;
-    reg &= ~0x3U;
-    reg |= dev->config.isolation & 0x3;
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DF_A194, reg);
-    if (ret)
-        goto out;
-
-    if (dev->platform == AML_BT_W2L) {
-        ret = aml_bt_sdio_read_word(data, AML_BT_REG_FW_MODE, &reg);
-        if (ret)
-            goto out;
-        reg &= ~0x3U;
-        reg |= dev->config.firmware_mode & 0x3;
-        ret = aml_bt_sdio_write_word(data, AML_BT_REG_FW_MODE, reg);
-        if (ret)
-            goto out;
-    }
-
-    ret = aml_bt_sdio_read_word(data, AML_BT_REG_PMU_POWER_CFG, &reg);
-    if (ret)
-        goto out;
-    reg &= 0xedffffff;
-    reg |= (dev->config.antenna << 28) | (dev->config.bt_sink << 25);
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_PMU_POWER_CFG, reg);
-    if (ret)
-        goto out;
-
-    ret = aml_bt_sdio_read_word(data, AML_BT_REG_AON_A53, &reg);
-    if (ret)
-        goto out;
-    if (dev->platform == AML_BT_W2L) {
-        reg &= 0xffcf0000;
-        reg |= (dev->config.pin_mux << 20) |
-               (dev->config.factory << 21);
-    } else {
-        reg &= 0xff4f0000;
-        reg |= (dev->config.pin_mux << 20) |
-               (dev->config.factory << 21) |
-               (dev->config.system << 23);
-    }
-    reg |= ((dev->config.edr_digit_gain & 0xff) << 8) |
-           (dev->config.br_digit_gain & 0xff);
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_AON_A53, reg);
-    if (ret)
-        goto out;
-
-    ret = aml_bt_sdio_read_word(data, AML_BT_REG_AON_A59, &reg);
-    if (ret)
-        goto out;
-    reg &= ~0x3U;
-    reg |= dev->config.fwlog & 0x3;
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_AON_A59, reg);
-    if (ret)
-        goto out;
-
-    ret = aml_bt_sdio_write_word(data, AML_BT_REG_DEV_RESET, 0);
-    if (ret)
-        goto out;
-    msleep(50);
-    data->firmware_started = true;
-    aml_bt_info(dev, "Amlogic SDIO firmware downloaded and started\n");
-
-out:
-    release_firmware(fw);
-    return ret;
-}
-
-/**
- * aml_bt_sdio_read_reg - Read SDIO register
- * @dev: AML BT device
- * @reg: Register offset
- * @val: Pointer to store read value
- *
- * Returns 0 on success, negative error code on failure
- */
-static int aml_bt_sdio_read_reg(struct aml_bt_dev *dev, u32 reg, u32 *val)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    u32 tmp;
-    int ret;
-
-    if (!sdio_data || !sdio_data->func)
-        return -ENODEV;
-
-    mutex_lock(&sdio_data->sdio_lock);
-    ret = aml_bt_sdio_xfer_read(sdio_data, sdio_data->func, reg, &tmp, sizeof(tmp));
-    mutex_unlock(&sdio_data->sdio_lock);
-
-    if (!ret)
-        *val = tmp;
-    else
-        aml_bt_err(dev, "Failed to read register 0x%x: %d\n", reg, ret);
-
-    return ret;
-}
-
-/**
- * aml_bt_sdio_write_reg - Write SDIO register
- * @dev: AML BT device
- * @reg: Register offset
- * @val: Value to write
- *
- * Returns 0 on success, negative error code on failure
- */
-static int aml_bt_sdio_write_reg(struct aml_bt_dev *dev, u32 reg, u32 val)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    int ret;
-
-    if (!sdio_data || !sdio_data->func)
-        return -ENODEV;
-
-    mutex_lock(&sdio_data->sdio_lock);
-    ret = aml_bt_sdio_xfer_write(sdio_data, sdio_data->func, reg, &val, sizeof(val));
-    mutex_unlock(&sdio_data->sdio_lock);
-
-    if (ret)
-        aml_bt_err(dev, "Failed to write register 0x%x: %d\n", reg, ret);
-
-    return ret;
-}
-
-/**
- * aml_bt_sdio_read_fifo - Read data from RX FIFO
- * @dev: AML BT device
- * @buf: Buffer to read into
- * @len: Number of bytes to read
- *
- * Returns number of bytes read on success, negative error code on failure
- */
-static int aml_bt_sdio_read_fifo(struct aml_bt_dev *dev, u8 *buf, int len)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    int ret;
-
-    if (!sdio_data || !sdio_data->func)
-        return -ENODEV;
-
-    if (len > 2048)  /* Max SDIO block size */
-        len = 2048;
-
-    mutex_lock(&sdio_data->sdio_lock);
-    ret = aml_bt_sdio_xfer_read(sdio_data, sdio_data->func,
-                                SDIO_RX_FIFO_REG, buf, len);
-    mutex_unlock(&sdio_data->sdio_lock);
-
-    if (ret) {
-        aml_bt_err(dev, "Failed to read from RX FIFO: %d\n", ret);
-        return ret;
-    }
-
-    return len;
-}
-
-/**
- * aml_bt_sdio_write_fifo - Write data to TX FIFO
- * @dev: AML BT device
- * @buf: Buffer containing data
- * @len: Number of bytes to write
- *
- * Returns number of bytes written on success, negative error code on failure
- */
-static int aml_bt_sdio_write_fifo(struct aml_bt_dev *dev, u8 *buf, int len)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    int ret;
-
-    if (!sdio_data || !sdio_data->func)
-        return -ENODEV;
-
-    if (len > 2048)  /* Max SDIO block size */
-        return -EINVAL;
-
-    mutex_lock(&sdio_data->sdio_lock);
-    ret = aml_bt_sdio_xfer_write(sdio_data, sdio_data->func,
-                                 SDIO_TX_FIFO_REG, buf, len);
-    mutex_unlock(&sdio_data->sdio_lock);
-
-    if (ret) {
-        aml_bt_err(dev, "Failed to write to TX FIFO: %d\n", ret);
-        return ret;
-    }
-
-    return len;
-}
-
-/**
- * aml_bt_sdio_irq_handler - Interrupt handler for SDIO device
- * @func: SDIO function
- */
-static void aml_bt_sdio_irq_handler(struct sdio_func *func)
-{
-    struct aml_bt_dev *dev = sdio_get_drvdata(func);
-    struct aml_bt_sdio_data *sdio_data;
-
-    if (!dev)
-        return;
-
-    sdio_data = dev->priv;
-    sdio_data->irq_count++;
-
-    aml_bt_dbg(dev, "SDIO interrupt #%u\n", sdio_data->irq_count);
-    if (sdio_data->firmware_started)
-        queue_delayed_work(system_wq, &sdio_data->poll_work,
-                           msecs_to_jiffies(1));
-}
-
-/**
- * aml_bt_sdio_recovery_work - Error recovery work handler
- * @work: Delayed work structure
- */
-static void aml_bt_sdio_recovery_work(struct work_struct *work)
-{
-    struct aml_bt_sdio_data *sdio_data = container_of(work,
-                                                       struct aml_bt_sdio_data,
-                                                       recovery_work.work);
-    struct aml_bt_dev *dev = NULL;
-    
-    if (!sdio_data || !sdio_data->func)
-        return;
-
-    dev = sdio_get_drvdata(sdio_data->func);
-    if (!dev)
-        return;
-
-    aml_bt_info(dev, "Starting error recovery (error_count=%d)\n", 
-                sdio_data->error_count);
-
-    /* Reset error counter on successful recovery */
-    if (sdio_data->error_count > 0)
-        sdio_data->error_count--;
-
-    /* Reschedule if more errors pending */
-    if (sdio_data->error_count > 0)
-        queue_delayed_work(system_wq, &sdio_data->recovery_work, 
-                          msecs_to_jiffies(100));
-}
-
-/**
- * aml_bt_sdio_rx_work - RX work handler with flow control
- * @work: Work structure
- */
-static void aml_bt_sdio_rx_work(struct work_struct *work)
-{
-    struct aml_bt_dev *dev = container_of(work, struct aml_bt_dev, rx_work);
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    struct sk_buff *skb;
-    u32 status;
-    int len, ret;
-    u8 pkt_type;
-
-    if (!sdio_data || !test_bit(AML_BT_FLAG_RUNNING, &dev->flags))
-        return;
-
-    /* Throttle if too many active RX operations */
-    if (atomic_read(&sdio_data->active_rx_urbs) >= 4) {
-        sdio_data->flow_control_events++;
-        queue_work(system_wq, &dev->rx_work);
-        return;
-    }
-
-    atomic_inc(&sdio_data->active_rx_urbs);
-
-    /* Read status register */
-    ret = aml_bt_sdio_read_reg(dev, SDIO_STATUS_REG, &status);
-    if (ret) {
-        aml_bt_err(dev, "Failed to read status register\n");
-        sdio_data->rx_errors++;
-        sdio_data->error_count++;
-        goto out;
-    }
-
-    /* Check if data available */
-    if (!(status & SDIO_STATUS_RX_FIFO_RDY)) {
-        aml_bt_dbg(dev, "No RX data available\n");
-        goto out;
-    }
-
-    /* Read packet header (type + length) */
-    ret = aml_bt_sdio_read_fifo(dev, sdio_data->rx_buffer, 3);
-    if (ret != 3) {
-        aml_bt_err(dev, "Failed to read packet header: got %d bytes\n", ret);
-        sdio_data->rx_errors++;
-        sdio_data->error_count++;
-        goto out;
-    }
-
-    pkt_type = sdio_data->rx_buffer[0];
-    len = (sdio_data->rx_buffer[1] | (sdio_data->rx_buffer[2] << 8));
-
-    aml_bt_dbg(dev, "RX: type=%d, len=%d\n", pkt_type, len);
-
-    /* Validate packet length */
-    if (len > 2048) {
-        aml_bt_err(dev, "Invalid packet length: %d\n", len);
-        sdio_data->rx_errors++;
-        sdio_data->error_count++;
-        goto out;
-    }
-
-    /* Read packet data */
-    if (len > 0) {
-        ret = aml_bt_sdio_read_fifo(dev, sdio_data->rx_buffer + 3, len);
-        if (ret != len) {
-            aml_bt_err(dev, "Failed to read packet data: expected %d, got %d\n", 
-                      len, ret);
-            sdio_data->rx_errors++;
-            sdio_data->error_count++;
-            goto out;
-        }
-    }
-
-    /* Create SKB and pass to HCI core */
-    skb = bt_skb_alloc(len + 3, GFP_ATOMIC);
-    if (!skb) {
-        aml_bt_err(dev, "Failed to allocate SKB\n");
-        sdio_data->rx_errors++;
-        goto out;
-    }
-
-    skb_put_data(skb, sdio_data->rx_buffer, len + 3);
-    bt_cb(skb)->pkt_type = pkt_type;
-    skb->dev = (void *)dev->hdev;
-
-    ret = hci_recv_frame(dev->hdev, skb);
-    if (ret) {
-        aml_bt_err(dev, "Failed to pass packet to HCI core: %d\n", ret);
-        sdio_data->rx_errors++;
-        goto out;
-    }
-
-    /* Reset error counter on successful RX */
-    if (sdio_data->error_count > 0)
-        sdio_data->error_count--;
-
-out:
-    atomic_dec(&sdio_data->active_rx_urbs);
-
-    /* Schedule error recovery if needed */
-    if (sdio_data->error_count > 3)
-        queue_delayed_work(system_wq, &sdio_data->recovery_work,
-                          msecs_to_jiffies(100));
-}
-
-/**
- * aml_bt_sdio_tx_work - TX work handler with flow control
- * @work: Work structure
- */
-static void aml_bt_sdio_tx_work(struct work_struct *work)
-{
-    struct aml_bt_dev *dev = container_of(work, struct aml_bt_dev, tx_work);
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    struct sk_buff *skb;
-    u32 i, slot = 8, handle, aligned, prio;
-    u32 tx_base, info_base;
-    u32 desc[8 * 4];
-    bool found;
-    u8 *buf;
-
-    if (!sdio_data || !test_bit(AML_BT_FLAG_RUNNING, &dev->flags))
-        return;
-    tx_base = dev->platform == AML_BT_W1 ||
-              dev->platform == AML_BT_W1U ? 0x939020 : 0x508000;
-    info_base = dev->platform == AML_BT_W1 ||
-                dev->platform == AML_BT_W1U ? 0x93b078 : 0x510018;
-
-    while (!skb_queue_empty(&sdio_data->tx_queue)) {
-        skb = skb_dequeue(&sdio_data->tx_queue);
-        if (!skb)
-            break;
-
-        aligned = (skb->len + 3) & ~3U;
-        if (aligned > 1032) {
-            kfree_skb(skb);
-            sdio_data->tx_errors++;
-            continue;
-        }
-        handle = skb->len >= 2 ? get_unaligned_le16(skb->data) & 0xfff : 0;
-        buf = kmemdup(skb->data, skb->len, GFP_ATOMIC);
-        if (!buf) {
-            skb_queue_head(&sdio_data->tx_queue, skb);
-            break;
-        }
-        if (aligned > skb->len)
-            memset(buf + skb->len, 0, aligned - skb->len);
-
-        if (aml_bt_sdio_map_and_read(sdio_data, info_base,
-                                     (u8 *)desc, sizeof(desc))) {
-            kfree(buf);
-            skb_queue_head(&sdio_data->tx_queue, skb);
-            queue_delayed_work(system_wq, &sdio_data->recovery_work,
-                               msecs_to_jiffies(20));
-            break;
-        }
-
-        slot = 8;
-        prio = 0;
-        for (i = 0; i < 8; i++) {
-            /* status: 0=unused, 1=used, 2=complete */
-            if (desc[i * 4 + 2] == 2) {
-                desc[i * 4] = 0xffffffff;
-                desc[i * 4 + 1] = 0;
-                desc[i * 4 + 2] = 0;
-                aml_bt_sdio_write_word(sdio_data, info_base + i * 16,
-                                       0xffffffff);
-                aml_bt_sdio_write_word(sdio_data, info_base + i * 16 + 4, 0);
-                aml_bt_sdio_write_word(sdio_data, info_base + i * 16 + 8, 0);
-            }
-            if (desc[i * 4 + 2] == 0 && slot == 8)
-                slot = i;
-        }
-        if (slot == 8) {
-            kfree(buf);
-            skb_queue_head(&sdio_data->tx_queue, skb);
-            queue_delayed_work(system_wq, &sdio_data->recovery_work,
-                               msecs_to_jiffies(20));
-            break;
-        }
-
-        /* Vendor ordering: next prio = max prio of same handle + 1,
-         * starting from 0 for a new handle.
-         */
-        found = false;
-        prio = 0;
-        for (i = 0; i < 8; i++) {
-            if (desc[i * 4 + 1] == handle) {
-                if (desc[i * 4] >= prio)
-                    prio = desc[i * 4];
-                found = true;
-            }
-        }
-        if (!found)
-            prio = 0xffffffff;
-        prio++;
-
-        if (aml_bt_sdio_map_and_write(sdio_data,
-                                      tx_base + slot * 1032,
-                                      buf, aligned) ||
-            aml_bt_sdio_write_word(sdio_data,
-                                   info_base + slot * 16,
-                                   prio) ||
-            aml_bt_sdio_write_word(sdio_data,
-                                   info_base + slot * 16 + 4,
-                                   handle) ||
-            aml_bt_sdio_write_word(sdio_data,
-                                   info_base + slot * 16 + 8,
-                                   1)) {
-            kfree(buf);
-            skb_queue_head(&sdio_data->tx_queue, skb);
-            sdio_data->tx_errors++;
-            queue_delayed_work(system_wq, &sdio_data->recovery_work,
-                               msecs_to_jiffies(20));
-            break;
-        }
-        kfree(buf);
-        kfree_skb(skb);
-    }
-
-    /* Reschedule if more packets pending */
-    if (!skb_queue_empty(&sdio_data->tx_queue))
-        queue_work(system_wq, &dev->tx_work);
-
-    clear_bit(AML_BT_FLAG_TX_FLOW, &dev->flags);
-}
-
-/**
- * aml_bt_sdio_send - Send HCI packet via SDIO with flow control
- * @dev: AML BT device
- * @skb: Socket buffer with HCI packet
- */
-static u32 aml_bt_sdio_ring_diff(u32 r, u32 w, u32 size);
-
-static int aml_bt_sdio_send(struct aml_bt_dev *dev, struct sk_buff *skb)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    u32 r, w, aligned, off, first;
-    u8 *buf;
-    u32 used, free;
-
-    if (!dev || !sdio_data || !test_bit(AML_BT_FLAG_RUNNING, &dev->flags)) {
-        kfree_skb(skb);
-        return -ENODEV;
-    }
-
-    if (bt_cb(skb)->pkt_type != HCI_COMMAND_PKT &&
-        bt_cb(skb)->pkt_type != HCI_ACLDATA_PKT &&
-        bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) {
-        if (bt_cb(skb)->pkt_type != HCI_15P4_PKT &&
-            bt_cb(skb)->pkt_type != 0xff) {
-            kfree_skb(skb);
-            return -EINVAL;
-        }
-        if (dev->platform == AML_BT_W2L &&
-            bt_cb(skb)->pkt_type == HCI_15P4_PKT) {
-            u32 r, w, aligned, off, first;
-            u32 used, space;
-            u8 *buf;
-            aligned = (skb->len + 3) & ~3U;
-            buf = kmemdup(skb->data, skb->len, GFP_KERNEL);
-            if (!buf) {
-                kfree_skb(skb);
-                return -ENOMEM;
-            }
-            if (aligned > skb->len)
-                memset(buf + skb->len, 0, aligned - skb->len);
-            if (!aml_bt_sdio_read_word(sdio_data, 0x514028, &r) &&
-                !aml_bt_sdio_read_word(sdio_data, 0x51402c, &w)) {
-                used = aml_bt_sdio_ring_diff(r & 0x7ff, w & 0x7ff,
-                                             0x800);
-                space = used >= 0x800 ? 0 : 0x800 - used - 1;
-                if (aligned > space) {
-                    kfree(buf);
-                    kfree_skb(skb);
-                    return -EAGAIN;
-                }
-                off = w & 0x7ff;
-                first = min_t(u32, aligned, 0x800 - off);
-                aml_bt_sdio_map_and_write(sdio_data, 0x703000 + off,
-                                          buf, first);
-                if (first < aligned)
-                    aml_bt_sdio_map_and_write(sdio_data, 0x703000,
-                                              buf + first,
-                                              aligned - first);
-                w = (w + aligned) & 0x7ff;
-                aml_bt_sdio_write_word(sdio_data, 0x51402c, w);
-            }
-            kfree(buf);
-            kfree_skb(skb);
-            return 0;
-        }
-        kfree_skb(skb);
-        return -ENOTSUPP;
-    }
-
-    if (bt_cb(skb)->pkt_type == HCI_COMMAND_PKT) {
-        aligned = (skb->len + 3) & ~3U;
-        buf = kmalloc(aligned, GFP_KERNEL);
-        if (!buf) {
-            kfree_skb(skb);
-            return -ENOMEM;
-        }
-        memcpy(buf, skb->data, skb->len);
-        if (aligned > skb->len)
-            memset(buf + skb->len, 0, aligned - skb->len);
-
-        if (aml_bt_sdio_read_word(sdio_data,
-                                  dev->platform == AML_BT_W1 ||
-                                  dev->platform == AML_BT_W1U ?
-                                  0x93b060 : 0x510000, &r) ||
-            aml_bt_sdio_read_word(sdio_data,
-                                  dev->platform == AML_BT_W1 ||
-                                  dev->platform == AML_BT_W1U ?
-                                  0x93b064 : 0x510004, &w)) {
-            kfree(buf);
-            kfree_skb(skb);
-            return -EIO;
-        }
-        if (w >= r)
-            used = w - r;
-        else
-            used = sdio_data->cmd_fifo_size - r + w;
-        free = sdio_data->cmd_fifo_size - used - 1;
-        if (aligned > free) {
-            kfree(buf);
-            skb_queue_head(&sdio_data->tx_queue, skb);
-            queue_work(system_wq, &dev->tx_work);
-            return -EBUSY;
-        }
-        /* w is a ring-relative offset (0..cmd_fifo_size-1). */
-        off = w;
-        first = min_t(u32, aligned, sdio_data->cmd_fifo_size - off);
-        if (aml_bt_sdio_map_and_write(sdio_data,
-                                      sdio_data->cmd_fifo_base + off,
-                                      buf, first) ||
-            (first < aligned &&
-             aml_bt_sdio_map_and_write(sdio_data,
-                                       sdio_data->cmd_fifo_base,
-                                       buf + first, aligned - first))) {
-            kfree(buf);
-            kfree_skb(skb);
-            return -EIO;
-        }
-        w = (off + aligned) % sdio_data->cmd_fifo_size;
-        if (dev->platform == AML_BT_W1 ||
-            dev->platform == AML_BT_W1U)
-            r = 0x93b064;
-        else
-            r = 0x510004;
-        aml_bt_sdio_write_word(sdio_data, r, w);
-        kfree(buf);
-        kfree_skb(skb);
-        return 0;
-    }
-
-    aligned = (skb->len + 3) & ~3U;
-    if (aligned > 1032) {
-        kfree_skb(skb);
-        return -EMSGSIZE;
-    }
-    buf = kmemdup(skb->data, skb->len, GFP_KERNEL);
-    if (!buf) {
-        kfree_skb(skb);
-        return -ENOMEM;
-    }
-    if (aligned > skb->len)
-        memset(buf + skb->len, 0, aligned - skb->len);
-
-    skb_queue_tail(&sdio_data->tx_queue, skb);
-    set_bit(AML_BT_FLAG_TX_FLOW, &dev->flags);
-    queue_work(system_wq, &dev->tx_work);
-    kfree(buf);
-    return 0;
-}
-
-/**
- * aml_bt_sdio_open - Open SDIO transport
- * @dev: AML BT device
- */
-static u32 aml_bt_sdio_ring_diff(u32 r, u32 w, u32 size)
-{
-    if (w >= r)
-        return w - r;
-    return size - r + w;
-}
-
-static u32 aml_bt_sdio_ring_next(u32 r, u32 consumed, u32 base, u32 size)
-{
-    u64 next = (u64)(r - base) + consumed;
-    next %= size;
-    return base + (u32)next;
-}
-
-static int aml_bt_sdio_write_rx_read_ptrs(struct aml_bt_sdio_data *data)
-{
-    __le32 ptr;
-    int ret;
-
-    ptr = cpu_to_le32(data->rx_type_r);
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base,
-                                    (u8 *)&ptr, sizeof(ptr));
-    if (ret)
-        return ret;
-
-    ptr = cpu_to_le32(data->rx_event_r);
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 4,
-                                    (u8 *)&ptr, sizeof(ptr));
-    if (ret)
-        return ret;
-
-    ptr = cpu_to_le32(data->rx_data_r);
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 12,
-                                    (u8 *)&ptr, sizeof(ptr));
-    if (ret || !data->rx15_size)
-        return ret;
-
-    ptr = cpu_to_le32(data->rx15_r);
-    return aml_bt_sdio_map_and_write(data, data->rx_event_base + 8,
-                                     (u8 *)&ptr, sizeof(ptr));
-}
-
-/*
- * Reset all firmware ring pointers to offset 0 and initialize the TX queue
- * descriptor table. Mirrors the vendor driver's post-firmware init: the
- * pointer registers hold ring-relative offsets, not SRAM addresses.
- */
-static int aml_bt_sdio_init_rings(struct aml_bt_dev *dev)
-{
-    struct aml_bt_sdio_data *data = dev->priv;
-    u32 zero = 0;
-    u32 cmd_r, cmd_w, info_base;
-    u32 desc[8 * 4];
-    int i, ret;
-
-    if (dev->platform == AML_BT_W1 || dev->platform == AML_BT_W1U) {
-        cmd_r = 0x93b060;
-        cmd_w = 0x93b064;
-        info_base = 0x93b078;
-    } else {
-        cmd_r = 0x510000;
-        cmd_w = 0x510004;
-        info_base = 0x510018;
-    }
-
-    /* RX type/event/data read pointers */
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base,
-                                    (u8 *)&zero, sizeof(zero));
-    if (ret)
-        goto out;
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 4,
-                                    (u8 *)&zero, sizeof(zero));
-    if (ret)
-        goto out;
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 12,
-                                    (u8 *)&zero, sizeof(zero));
-    if (ret)
-        goto out;
-
-    /* RX data write pointer and type/event write pointers */
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 0x10,
-                                    (u8 *)&zero, sizeof(zero));
-    if (ret)
-        goto out;
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 0x20,
-                                    (u8 *)&zero, sizeof(zero));
-    if (ret)
-        goto out;
-    ret = aml_bt_sdio_map_and_write(data, data->rx_event_base + 0x24,
-                                    (u8 *)&zero, sizeof(zero));
-    if (ret)
-        goto out;
-
-    /* HCI command FIFO read/write pointers */
-    ret = aml_bt_sdio_write_word(data, cmd_r, 0);
-    if (ret)
-        goto out;
-    ret = aml_bt_sdio_write_word(data, cmd_w, 0);
-    if (ret)
-        goto out;
-
-    /* TX queue slots: prio=max, handle=0, status=UNUSED */
-    for (i = 0; i < 8; i++) {
-        desc[i * 4] = 0xffffffff;
-        desc[i * 4 + 1] = 0;
-        desc[i * 4 + 2] = 0;
-        desc[i * 4 + 3] = 0;
-    }
-    ret = aml_bt_sdio_map_and_write(data, info_base, (u8 *)desc,
-                                    sizeof(desc));
-out:
-    return ret;
-}
-
-static void aml_bt_sdio_deliver_event(struct aml_bt_dev *dev,
-                                      const u8 *packet, u32 len)
-{
-    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
-    if (!skb)
-        return;
-    skb_put_data(skb, packet, len);
-    hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
-    if (len >= 2)
-        aml_bt_cmd_process_event(dev, packet[0], skb);
-    hci_recv_frame(dev->hdev, skb);
-}
-
-static void aml_bt_sdio_deliver_acl(struct aml_bt_dev *dev,
-                                    const u8 *packet, u32 len)
-{
-    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
-    if (!skb)
-        return;
-    skb_put_data(skb, packet, len);
-    hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
-    hci_recv_frame(dev->hdev, skb);
-}
-
-static void aml_bt_sdio_deliver_sco(struct aml_bt_dev *dev,
-                                     const u8 *packet, u32 len)
-{
-    struct sk_buff *skb = bt_skb_alloc(len, GFP_ATOMIC);
-    if (!skb)
-        return;
-    skb_put_data(skb, packet, len);
-    hci_skb_pkt_type(skb) = HCI_SCODATA_PKT;
-    hci_recv_frame(dev->hdev, skb);
-}
-
-static void aml_bt_sdio_deliver_15p4(struct aml_bt_dev *dev,
-                                     const u8 *packet, u32 len)
-{
-    aml_bt_coex_rx_15p4(dev, packet, len);
-}
-
-static void aml_bt_sdio_poll_work(struct work_struct *work)
-{
-    struct aml_bt_sdio_data *data =
-        container_of(work, struct aml_bt_sdio_data, poll_work.work);
-    struct aml_bt_dev *dev = sdio_get_drvdata(data->func);
-    u8 *meta = data->rx_meta_buf;
-    u8 *type_ring = data->rx_type_buf;
-    u8 *event_ring = data->rx_event_buf;
-    u8 *data_ring = data->rx_data_buf;
-    u32 type_w, event_w, data_w, rx15_w = 0;
-    u32 type_diff, event_diff, data_diff, rx15_diff = 0;
-    u32 i, type_count, type_consumed = 0;
-    int ret;
-
-    if (!dev || !data->firmware_started || !meta || !type_ring ||
-        !event_ring || !data_ring)
-        goto resched;
-
-    ret = aml_bt_sdio_map_and_read(data, data->rx_event_base,
-                                   meta, 2364);
-    if (ret) {
-        data->rx_errors++;
-        if (data->rx_errors > 10)
-            aml_bt_dev_reset(dev);
-        goto resched;
-    }
-
-    type_w = get_unaligned_le32(meta + 32);
-    event_w = get_unaligned_le32(meta + 36);
-    data_w = get_unaligned_le32(meta + 16);
-
-    if (!data->ring_debug_logged) {
-        data->ring_debug_logged = true;
-        aml_bt_info(dev, "RX ring offsets: type r=%u w=%u, event r=%u w=%u, data r=%u w=%u\n",
-                    data->rx_type_r, type_w, data->rx_event_r, event_w,
-                    data->rx_data_r, data_w);
-    }
-
-    type_diff = aml_bt_sdio_ring_diff(data->rx_type_r,
-                                      type_w,
-                                      data->rx_type_size);
-    type_count = type_diff & ~3U;
-    if (!type_count)
-        goto update;
-
-    ret = aml_bt_sdio_map_and_read(data,
-                                   data->rx_event_base + 0x3c,
-                                   type_ring, data->rx_type_size);
-    if (ret)
-        goto resched;
-
-    event_diff = aml_bt_sdio_ring_diff(data->rx_event_r,
-                                       event_w,
-                                       data->rx_event_size);
-    data_diff = aml_bt_sdio_ring_diff(data->rx_data_r,
-                                      data_w,
-                                      data->rx_data_size);
-
-    if (event_diff)
-        aml_bt_sdio_map_and_read(data,
-                                 data->rx_event_base + 0x13c,
-                                 event_ring, data->rx_event_size);
-    if (data_diff)
-        aml_bt_sdio_map_and_read(data,
-                                 data->rx_data_base,
-                                 data_ring, data->rx_data_size);
-
-    if (data->rx15_size) {
-        rx15_w = get_unaligned_le32(meta + 28);
-        rx15_diff = aml_bt_sdio_ring_diff(data->rx15_r, rx15_w,
-                                          data->rx15_size);
-        if (rx15_diff &&
-            aml_bt_sdio_map_and_read(data, 0x702000, data->rx15_buf,
-                                     data->rx15_size))
-            goto resched;
-    }
-
-    for (i = 0; i < type_count; i += 4) {
-        u8 type = type_ring[(data->rx_type_r + i) %
-                            data->rx_type_size];
-        if (type == HCI_EVENT_PKT) {
-            u32 evt_off = data->rx_event_r;
-            u8 code = event_ring[(evt_off + 1) %
-                                      data->rx_event_size];
-            u8 param_len = event_ring[(evt_off + 2) %
-                                      data->rx_event_size];
-            u32 consumed = (3 + param_len + 3) & ~3U;
-            u8 *pkt;
-            u32 j;
-            if (consumed > event_diff)
-                break;
-            pkt = kmalloc(2 + param_len, GFP_ATOMIC);
-            if (pkt) {
-                pkt[0] = code;
-                pkt[1] = param_len;
-                for (j = 0; j < param_len; j++)
-                    pkt[2 + j] =
-                        event_ring[(evt_off + 3 + j) %
-                                   data->rx_event_size];
-                aml_bt_sdio_deliver_event(dev, pkt, 2 + param_len);
-                kfree(pkt);
-            }
-            data->rx_event_r =
-                aml_bt_sdio_ring_next(data->rx_event_r,
-                                      consumed, 0,
-                                      data->rx_event_size);
-            event_diff -= consumed;
-            type_consumed += 4;
-        } else if (type == HCI_ACLDATA_PKT ||
-                   type == HCI_SCODATA_PKT) {
-            u32 data_off = data->rx_data_r;
-            u16 dlen = ((u16)data_ring[(data_off + 6) %
-                                       data->rx_data_size]) |
-                       ((u16)data_ring[(data_off + 7) %
-                                       data->rx_data_size] << 8);
-            u32 consumed = ((8 + dlen + 3) & ~3U);
-            u8 *pkt;
-            u32 j;
-            u16 handle;
-            if (dlen > 1024)
-                break;
-            handle = ((u16)data_ring[(data_off + 4) %
-                                     data->rx_data_size]) |
-                     ((u16)data_ring[(data_off + 5) %
-                                     data->rx_data_size] << 8);
-            if (consumed > data_diff)
-                break;
-            pkt = kmalloc(4 + dlen, GFP_ATOMIC);
-            if (pkt) {
-                put_unaligned_le16(handle, pkt);
-                put_unaligned_le16(dlen, pkt + 2);
-                for (j = 0; j < dlen; j++)
-                    pkt[4 + j] =
-                        data_ring[(data_off + 8 + j) %
-                                  data->rx_data_size];
-                if (type == HCI_SCODATA_PKT)
-                    aml_bt_sdio_deliver_sco(dev, pkt, 4 + dlen);
-                else
-                    aml_bt_sdio_deliver_acl(dev, pkt, 4 + dlen);
-                kfree(pkt);
-            }
-            data->rx_data_r =
-                aml_bt_sdio_ring_next(data->rx_data_r,
-                                      consumed, 0,
-                                      data->rx_data_size);
-            data_diff -= consumed;
-            type_consumed += 4;
-        } else {
-            type_consumed += 4;
-        }
-    }
-
-    data->rx_type_r =
-        aml_bt_sdio_ring_next(data->rx_type_r,
-                              type_consumed, 0,
-                              data->rx_type_size);
-
-update:
-    aml_bt_sdio_write_rx_read_ptrs(data);
-
-resched:
-    if (data->firmware_started)
-        queue_delayed_work(system_wq, &data->poll_work,
-                           msecs_to_jiffies(20));
-}
-
-static int aml_bt_sdio_open(struct aml_bt_dev *dev)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    bool irq_claimed = false;
-    int ret;
-
-    if (!sdio_data || !sdio_data->func)
-        return -ENODEV;
-
-    aml_bt_info(dev, "Opening SDIO transport\n");
-
-    /* Allocate RX/TX buffers */
-    sdio_data->rx_buffer = devm_kmalloc(&sdio_data->func->dev,
-                                        2048, GFP_KERNEL);
-    if (!sdio_data->rx_buffer)
-        return -ENOMEM;
-
-    sdio_data->tx_buffer = devm_kmalloc(&sdio_data->func->dev,
-                                        2048, GFP_KERNEL);
-    if (!sdio_data->tx_buffer)
-        return -ENOMEM;
-
-    /* Ring work buffers (avoid large kernel-stack usage in poll_work) */
-    if (!sdio_data->rx_meta_buf) {
-        sdio_data->rx_meta_buf = devm_kmalloc(&sdio_data->func->dev,
-                                              2364, GFP_KERNEL);
-        sdio_data->rx_type_buf = devm_kmalloc(&sdio_data->func->dev,
-                                              sdio_data->rx_type_size,
-                                              GFP_KERNEL);
-        sdio_data->rx_event_buf = devm_kmalloc(&sdio_data->func->dev,
-                                               sdio_data->rx_event_size,
-                                               GFP_KERNEL);
-        sdio_data->rx_data_buf = devm_kmalloc(&sdio_data->func->dev,
-                                              sdio_data->rx_data_size,
-                                              GFP_KERNEL);
-        if (!sdio_data->rx_type_buf || !sdio_data->rx_event_buf ||
-            !sdio_data->rx_data_buf)
-            return -ENOMEM;
-    }
-
-    /* Initialize flow control counters */
-    atomic_set(&sdio_data->active_rx_urbs, 0);
-    atomic_set(&sdio_data->active_tx_urbs, 0);
-    sdio_data->error_count = 0;
-    sdio_data->irq_count = 0;
-    mutex_init(&sdio_data->sdio_lock);
-
-    if (sdio_data->map_func && aml_bt_sdio_owns_func(dev, sdio_data->map_func)) {
-        sdio_claim_host(sdio_data->map_func);
-        ret = sdio_enable_func(sdio_data->map_func);
-        if (!ret)
-            ret = sdio_set_block_size(sdio_data->map_func, 512);
-        sdio_release_host(sdio_data->map_func);
-        if (ret)
-            goto err_cleanup;
-    }
-    if (sdio_data->bt_func && aml_bt_sdio_owns_func(dev, sdio_data->bt_func)) {
-        sdio_claim_host(sdio_data->bt_func);
-        ret = sdio_enable_func(sdio_data->bt_func);
-        if (!ret)
-            ret = sdio_set_block_size(sdio_data->bt_func, 512);
-        sdio_release_host(sdio_data->bt_func);
-        if (ret)
-            goto err_cleanup;
-    }
-
-    /* Register interrupt handler without touching unknown chip registers */
-    sdio_claim_host(sdio_data->func);
-    ret = sdio_claim_irq(sdio_data->func, aml_bt_sdio_irq_handler);
-    if (ret) {
-        aml_bt_err(dev, "Failed to register IRQ handler: %d\n", ret);
-        sdio_release_host(sdio_data->func);
-        goto err_cleanup;
-    }
-    irq_claimed = true;
-    sdio_release_host(sdio_data->func);
-    aml_bt_info(dev, "SDIO IRQ registered, loading firmware\n");
-
-    if (dev->platform == AML_BT_W2 || dev->platform == AML_BT_W2L) {
-        ret = aml_bt_sdio_aon_update(dev, 0xf00060,
-                                     BIT(24),
-                                     BIT(27) | BIT(26));
-        if (ret) {
-            aml_bt_err(dev, "Failed to clear BT low-power flags: %d\n",
-                       ret);
-            goto err_cleanup;
-        }
-        if (dev->platform == AML_BT_W2L) {
-            ret = aml_bt_sdio_aon_update(dev, 0xf00040, 0, BIT(28));
-            if (ret) {
-                aml_bt_err(dev, "Failed to clear W2L shutdown flag: %d\n",
-                           ret);
-                goto err_cleanup;
-            }
-        }
-    }
-
-    ret = aml_bt_sdio_load_firmware(dev);
-    if (ret) {
-        aml_bt_err(dev, "Failed to load/start SDIO firmware: %d\n", ret);
-        goto err_cleanup;
-    }
-
-    /* Ring pointers are ring-relative offsets and start at 0. */
-    sdio_data->rx_type_r = 0;
-    sdio_data->rx_event_r = 0;
-    sdio_data->rx_data_r = 0;
-    sdio_data->rx15_r = 0;
-    sdio_data->ring_debug_logged = false;
-
-    ret = aml_bt_sdio_init_rings(dev);
-    if (ret) {
-        aml_bt_err(dev, "Failed to initialize SDIO rings: %d\n", ret);
-        goto err_cleanup;
-    }
-
-    INIT_DELAYED_WORK(&sdio_data->poll_work,
-                      aml_bt_sdio_poll_work);
-    sdio_data->firmware_started = true;
-    queue_delayed_work(system_wq, &sdio_data->poll_work,
-                       msecs_to_jiffies(20));
-
-    aml_bt_info(dev, "SDIO transport opened with firmware and HCI ring support\n");
-
-    return 0;
-
-err_cleanup:
-    if (irq_claimed) {
-        sdio_claim_host(sdio_data->func);
-        sdio_release_irq(sdio_data->func);
-        sdio_release_host(sdio_data->func);
-    }
-    /*
-     * Do not disable bt_func/map_func here. On W1/W1U, function 5
-     * (bt_func) and function 1 (map_func) are shared with the Wi-Fi
-     * SDIO stack, which relies on them remaining enabled.
-     */
-    return ret;
-}
-
-/**
- * aml_bt_sdio_close - Close SDIO transport
- * @dev: AML BT device
- */
-static int aml_bt_sdio_close(struct aml_bt_dev *dev)
-{
-    struct aml_bt_sdio_data *sdio_data = dev->priv;
-    struct sk_buff *skb;
-
-    if (!sdio_data || !sdio_data->func)
-        return -ENODEV;
-
-    aml_bt_info(dev, "Closing SDIO transport\n");
-
-    sdio_data->firmware_started = false;
-    cancel_delayed_work_sync(&sdio_data->poll_work);
-    cancel_delayed_work_sync(&sdio_data->recovery_work);
-
-    /* Flush TX queue */
-    while ((skb = skb_dequeue(&sdio_data->tx_queue)) != NULL)
-        kfree_skb(skb);
-
-    sdio_claim_host(sdio_data->func);
-
-    /* Release interrupt handler */
-    sdio_release_irq(sdio_data->func);
-    sdio_release_host(sdio_data->func);
-
-    if (dev->platform == AML_BT_W2 || dev->platform == AML_BT_W2L)
-        aml_bt_sdio_aon_update(dev, 0xf00060, 0, BIT(24));
-
-    /* bt_func/map_func are shared with the Wi-Fi SDIO stack; keep enabled */
-
-    aml_bt_info(dev, "SDIO transport closed (IRQs: %u, RX errors: %u, TX errors: %u)\n",
-                sdio_data->irq_count, sdio_data->rx_errors, sdio_data->tx_errors);
-
-    return 0;
-}
-
 /* -------------------------------------------------------------------------
  * W1 (0x8888:0x8888) support
  *
@@ -1904,7 +727,6 @@ static int aml_bt_sdio_close(struct aml_bt_dev *dev)
  * ------------------------------------------------------------------------- */
 
 /* Vendor W1 BT PMU registers (SDIO func5 mapped addresses) */
-#define AML_BT_W1_RG_AON_A15        0xf0003c
 #define AML_BT_W1_RG_AON_A53        0xf000d4
 #define AML_BT_W1_RG_BT_PMU_A12     0xf03030
 #define AML_BT_W1_RG_BT_PMU_A14     0xf03038
@@ -2535,6 +1357,20 @@ out:
     return ret;
 }
 
+static int aml_bt_sdio_w1u_uart_prepare(struct aml_bt_dev *dev)
+{
+    struct aml_bt_sdio_data *data = dev->priv;
+    int ret;
+
+    ret = aml_bt_sdio_setup_map(data);
+    if (ret)
+        return ret;
+    ret = aml_bt_sdio_aon_update(dev, 0xf000d0, 0, BIT(26));
+    if (ret)
+        return ret;
+    return aml_bt_sdio_w1u_download_add(dev);
+}
+
 static void aml_bt_sdio_w1u_start_work(struct work_struct *work)
 {
     struct aml_bt_dev *dev =
@@ -2547,6 +1383,15 @@ static void aml_bt_sdio_w1u_start_work(struct work_struct *work)
 
     aml_bt_load_config(dev);
 
+    if (data->map_func && !aml_bt_sdio_owns_func(dev, data->map_func)) {
+        sdio_claim_host(data->map_func);
+        ret = sdio_enable_func(data->map_func);
+        if (!ret)
+            ret = sdio_set_block_size(data->map_func, 512);
+        sdio_release_host(data->map_func);
+        if (ret)
+            aml_bt_warn(dev, "W1U: enable SDIO map func failed: %d\n", ret);
+    }
     if (data->bt_func && aml_bt_sdio_owns_func(dev, data->bt_func)) {
         sdio_claim_host(data->bt_func);
         ret = sdio_enable_func(data->bt_func);
@@ -2558,25 +1403,78 @@ static void aml_bt_sdio_w1u_start_work(struct work_struct *work)
                         ret);
     }
 
+    /*
+     * The ADD patch is downloaded by uart_prepare after the UART baud rate
+     * update and before the UART firmware download, matching hciattach.
+     */
     for (attempt = 0; attempt < AML_BT_W1_POWER_ATTEMPTS; attempt++) {
-        ret = aml_bt_sdio_setup_map(data);
+        ret = aml_bt_uart_start(dev);
         if (!ret)
-            ret = aml_bt_sdio_aon_update(dev, 0xf000d0, 0, BIT(26));
-        if (!ret)
-            ret = aml_bt_sdio_w1u_download_add(dev);
-        if (!ret) {
-            ret = aml_bt_uart_start(dev);
-            if (!ret)
-                return;
-            aml_bt_err(dev, "W1U: UART HCI start failed: %d\n", ret);
-        } else {
-            aml_bt_warn(dev, "W1U: SDIO ADD download attempt %d failed: %d\n",
-                        attempt + 1, ret);
-        }
+            return;
+        aml_bt_warn(dev, "W1U: UART HCI start attempt %d failed: %d\n",
+                    attempt + 1, ret);
         msleep(500);
     }
 
     aml_bt_err(dev, "W1U: giving up on UART HCI start: %d\n", ret);
+}
+
+static void aml_bt_sdio_uart_start_work(struct work_struct *work)
+{
+    struct aml_bt_dev *dev =
+        container_of(work, struct aml_bt_dev, fw_load_work.work);
+    struct aml_bt_sdio_data *data = dev->priv;
+    int attempt, ret = 0;
+
+    if (!data)
+        return;
+
+    aml_bt_load_config(dev);
+
+    if (data->map_func && !aml_bt_sdio_owns_func(dev, data->map_func)) {
+        sdio_claim_host(data->map_func);
+        ret = sdio_enable_func(data->map_func);
+        if (!ret)
+            ret = sdio_set_block_size(data->map_func, 512);
+        sdio_release_host(data->map_func);
+        if (ret)
+            aml_bt_warn(dev, "enable SDIO map func failed: %d\n", ret);
+    }
+    if (data->bt_func && aml_bt_sdio_owns_func(dev, data->bt_func)) {
+        sdio_claim_host(data->bt_func);
+        ret = sdio_enable_func(data->bt_func);
+        if (!ret)
+            ret = sdio_set_block_size(data->bt_func, 512);
+        sdio_release_host(data->bt_func);
+        if (ret)
+            aml_bt_warn(dev, "enable BT SDIO func failed: %d\n", ret);
+    }
+
+    ret = aml_bt_sdio_setup_map(data);
+    if (!ret) {
+        if (dev->platform == AML_BT_W2) {
+            ret = aml_bt_sdio_aon_update(dev, 0xf00060, BIT(24),
+                                         BIT(27) | BIT(26));
+        } else {
+            ret = aml_bt_sdio_aon_update(dev, 0xf00060, BIT(24), BIT(26));
+            if (!ret)
+                ret = aml_bt_sdio_aon_update(dev, 0xf00040, 0, BIT(28));
+        }
+    }
+    if (ret) {
+        aml_bt_warn(dev, "clear BT low-power flags failed: %d\n", ret);
+        return;
+    }
+
+    for (attempt = 0; attempt < AML_BT_W1_POWER_ATTEMPTS; attempt++) {
+        ret = aml_bt_uart_start(dev);
+        if (!ret)
+            return;
+        aml_bt_warn(dev, "SDIO UART HCI start attempt %d failed: %d\n",
+                    attempt + 1, ret);
+        msleep(500);
+    }
+    aml_bt_err(dev, "giving up on SDIO UART HCI start: %d\n", ret);
 }
 
 static int aml_bt_sdio_probe_w1(struct sdio_func *func)
@@ -2617,6 +1515,7 @@ static int aml_bt_sdio_probe_w1(struct sdio_func *func)
     sdio_data->misc_ctrl_reg = 0x5080;
     sdio_data->bt_misc_disable_bit = 23;
     sdio_data->hci_via_uart = true;
+    sdio_data->misc_ctrl_func2 = true;
     mutex_init(&sdio_data->sdio_lock);
 
     dev->priv = sdio_data;
@@ -2652,25 +1551,31 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
 {
     struct aml_bt_sdio_data *sdio_data;
     struct aml_bt_dev *dev;
+    bool w2_family;
     int ret;
 
     dev_info(&func->dev, "Probing SDIO device: %04x:%04x\n",
              func->vendor, func->device);
 
     /*
-     * Amlogic SDIO cards expose Wi-Fi and Bluetooth on different functions.
-     * On combo cards where function 5 exists, BT must stay on function 5 and
-     * function 7 is reserved for Wi-Fi. Only use function 7 as a BT fallback
-     * when function 5 is not present.
+     * W1/W1U expose the BT function on function 5, while W2/W2L use
+     * function 7 for BT and function 5 belongs to the Wi-Fi driver
+     * (rx-desc).  Function numbers must be matched per chip family; a
+     * function 5 existing on a W2/W2L card must not hide function 7.
      */
-    if (func->num != 5 && func->num != 7) {
+    w2_family = id && (id->device == SDIO_PRODUCT_ID_W2_A ||
+                       id->device == SDIO_PRODUCT_ID_W2_B ||
+                       id->device == SDIO_PRODUCT_ID_W2L_A ||
+                       id->device == SDIO_PRODUCT_ID_W2L_B ||
+                       id->device == SDIO_PRODUCT_ID_W2L_C ||
+                       id->device == SDIO_PRODUCT_ID_W2L_D ||
+                       id->device == SDIO_PRODUCT_ID_W2L_E ||
+                       id->device == SDIO_PRODUCT_ID_W2L_F);
+    if ((w2_family && func->num != 7) ||
+        (!w2_family && func->num != 5)) {
         dev_dbg(&func->dev,
-                "Skipping non-Bluetooth SDIO function %u\n", func->num);
-        return -ENODEV;
-    }
-    if (func->num == 7 && func->card && func->card->sdio_func[5]) {
-        dev_info(&func->dev,
-                 "Skipping SDIO function 7 because function 5 exists\n");
+                "Skipping SDIO function %u for %s family\n",
+                func->num, w2_family ? "W2/W2L" : "W1/W1U");
         return -ENODEV;
     }
 
@@ -2748,6 +1653,7 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         sdio_data->misc_ctrl_reg = 0x5080;
         sdio_data->bt_misc_disable_bit = 23;
         sdio_data->hci_via_uart = true;
+        sdio_data->misc_ctrl_func2 = true;
         mutex_init(&sdio_data->sdio_lock);
 
         dev->priv = sdio_data;
@@ -2758,6 +1664,7 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         dev->write_mem = aml_bt_sdio_write_mem_cb;
         dev->transport_suspend = aml_bt_sdio_transport_suspend;
         dev->transport_resume = aml_bt_sdio_transport_resume;
+        dev->uart_prepare = aml_bt_sdio_w1u_uart_prepare;
 
         dev_set_drvdata(&func->dev, dev);
         sdio_set_drvdata(func, dev);
@@ -2775,7 +1682,17 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         return 0;
     }
 
-    /* Allocate SDIO-specific data */
+    /*
+     * W2/W2L SDIO is a combo Wi-Fi/BT interface where HCI runs over UART
+     * (legacy hciattach "aml"/"aml_15p4").  The SDIO function only manages
+     * BT power flags, GPIO wakeup, RC list and PM; firmware and HCI are
+     * handled by aml_bt_uart.
+     */
+    if (dev->hdev) {
+        hci_free_dev(dev->hdev);
+        dev->hdev = NULL;
+    }
+
     sdio_data = devm_kzalloc(&func->dev, sizeof(*sdio_data), GFP_KERNEL);
     if (!sdio_data) {
         aml_bt_free_dev(dev);
@@ -2791,40 +1708,17 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
         return -ENOMEM;
     }
     sdio_data->map_func = aml_bt_sdio_find_func(sdio_data, 1);
-    if (dev->platform == AML_BT_W1 ||
-        dev->platform == AML_BT_W1U) {
-        sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 5);
-        sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
-        sdio_data->bt_base_reg = 0x8150;
-        sdio_data->misc_ctrl_reg = 0x5080;
-        sdio_data->bt_misc_disable_bit = 23;
-        sdio_data->rx_event_base = 0x93b260;
-        sdio_data->rx_data_base = 0x938000;
-        sdio_data->rx_type_size = 256;
-        sdio_data->rx_event_size = 2048;
-        sdio_data->rx_data_size = 1032 * 4;
-        sdio_data->cmd_fifo_base = 0x93c260;
-        sdio_data->cmd_fifo_size = 2048;
-    } else {
-        sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 7);
-        sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
-        sdio_data->bt_base_reg = 0x8170;
-        sdio_data->sram_base_reg = 0x8040;
-        sdio_data->misc_ctrl_reg = 0x5080;
-        sdio_data->bt_misc_disable_bit = 25;
-        sdio_data->rx_event_base = 0x514000;
-        sdio_data->rx_data_base = 0x500000;
-        sdio_data->rx_type_size = 256;
-        sdio_data->rx_event_size = 2048;
-        sdio_data->rx_data_size = 4128;
-        sdio_data->cmd_fifo_base = 0x518000;
-        sdio_data->cmd_fifo_size = 4096;
-    }
+    sdio_data->bt_func = aml_bt_sdio_find_func(sdio_data, 7);
+    sdio_data->sram_func = aml_bt_sdio_find_func(sdio_data, 2);
+    sdio_data->bt_base_reg = 0x8170;
+    sdio_data->sram_base_reg = 0x8040;
+    sdio_data->misc_ctrl_reg = 0x5080;
+    sdio_data->bt_misc_disable_bit = 25;
+    sdio_data->hci_via_uart = true;
+    mutex_init(&sdio_data->sdio_lock);
+
     dev->priv = sdio_data;
     dev->transport = AML_BT_SDIO;
-    dev->open = aml_bt_sdio_open;
-    dev->close = aml_bt_sdio_close;
-    dev->send = aml_bt_sdio_send;
     dev->read_reg = aml_bt_sdio_read_reg_cb;
     dev->write_reg = aml_bt_sdio_write_reg_cb;
     dev->read_mem = aml_bt_sdio_read_mem_cb;
@@ -2832,33 +1726,17 @@ static int aml_bt_sdio_probe(struct sdio_func *func,
     dev->transport_suspend = aml_bt_sdio_transport_suspend;
     dev->transport_resume = aml_bt_sdio_transport_resume;
 
-    /* Set up TX queue */
-    skb_queue_head_init(&sdio_data->tx_queue);
-
-    /* Initialize work handlers */
-    INIT_WORK(&dev->rx_work, aml_bt_sdio_rx_work);
-    INIT_WORK(&dev->tx_work, aml_bt_sdio_tx_work);
-    INIT_DELAYED_WORK(&sdio_data->recovery_work, aml_bt_sdio_recovery_work);
-
-    /* Initialize flow control counters */
-    atomic_set(&sdio_data->active_rx_urbs, 0);
-    atomic_set(&sdio_data->active_tx_urbs, 0);
-    sdio_data->error_count = 0;
-
-    /* Register driver data */
     dev_set_drvdata(&func->dev, dev);
     sdio_set_drvdata(func, dev);
+    aml_bt_input_init(dev);
+    aml_bt_init_wakeup_irq(dev);
+    aml_bt_sysfs_register(dev);
+    aml_bt_coex_init(dev);
 
-    /* Register with HCI core */
-    ret = aml_bt_register_device(dev);
-    if (ret) {
-        aml_bt_err(dev, "Failed to register device: %d\n", ret);
-        aml_bt_free_dev(dev);
-        return ret;
-    }
+    INIT_DELAYED_WORK(&dev->fw_load_work, aml_bt_sdio_uart_start_work);
+    schedule_delayed_work(&dev->fw_load_work, msecs_to_jiffies(20));
 
-    aml_bt_info(dev, "SDIO device registered with flow control support\n");
-
+    aml_bt_info(dev, "SDIO device registered (HCI via UART)\n");
     return 0;
 }
 

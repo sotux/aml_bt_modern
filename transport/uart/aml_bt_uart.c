@@ -1439,6 +1439,14 @@ static int aml_bt_uart_disable_event(struct aml_bt_uart *u)
     return aml_bt_uart_tci_write_reg(u, 0x00a70014, 0x00);
 }
 
+static int aml_bt_uart_send_default_wakeup(struct aml_bt_uart *u)
+{
+    static const u8 data[] = { 0x19, 0xff, 0x01, 0x0a, 0x0b };
+
+    return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
+                                 data, sizeof(data));
+}
+
 static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
 {
     u8 params[255];
@@ -1451,8 +1459,15 @@ static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
     if (u->bt->platform == AML_BT_W1)
         return 0;
 
-    if (u->bt->platform == AML_BT_W1U && u->bt->config.manf_cnt &&
-        u->bt->config.w1u_manf_rows) {
+    /*
+     * Legacy hciattach: W1U uses Manfcnt + W1UManfData groups when Manfcnt is
+     * non-zero, otherwise the default APCF payload.  W2/W2L always send the
+     * hardcoded APCF payload; the config ManfData field is not used here.
+     */
+    if (u->bt->platform == AML_BT_W1U) {
+        if (!u->bt->config.manf_cnt)
+            return aml_bt_uart_send_default_wakeup(u);
+
         mask = u->bt->config.manf_cnt;
         for (row = 0; row < 16; row++) {
             const u8 *row_data = u->bt->config.w1u_manf_data[row];
@@ -1461,41 +1476,20 @@ static int aml_bt_uart_set_wakeup_params(struct aml_bt_uart *u)
             if (!(mask & BIT(row)))
                 continue;
             group_len = (u32)row_data[0] + 1;
-            if (!row_data[0] || group_len > 16 ||
-                total + group_len + 1 > sizeof(params))
-                continue;
+            if (group_len > 16 || total + group_len + 1 > sizeof(params))
+                break;
             memcpy(params + 1 + total, row_data, group_len);
             total += group_len;
             cnt++;
         }
-    }
-
-    if (cnt) {
+        if (!cnt)
+            return -EINVAL;
         params[0] = cnt;
         return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
                                      params, 1 + total);
     }
 
-    if (u->bt->config.apcf_manf_len) {
-        const u8 *data = u->bt->config.apcf_manf_data;
-        u32 len = u->bt->config.apcf_manf_len;
-
-        if (len >= 4 && data[0] == 0x01 && data[1] == 0x22 &&
-            data[2] == 0xfc && data[3] <= len - 4)
-            return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
-                                         data + 4, data[3]);
-        if (len <= sizeof(params))
-            return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
-                                         data, len);
-    }
-
-    params[0] = 0x19;
-    params[1] = 0xff;
-    params[2] = 0x01;
-    params[3] = 0x0a;
-    params[4] = 0x0b;
-    return aml_bt_uart_sync_xchg(u, HCI_VSC_WAKE_WRITE_DATA,
-                                 params, 5);
+    return aml_bt_uart_send_default_wakeup(u);
 }
 
 #define AML_BT_ADDR_DIR             "/etc/bluetooth/aml"
@@ -1661,13 +1655,26 @@ static int aml_bt_uart_fw_init(struct aml_bt_uart *u)
 {
     int ret;
 
-    if (u->bt->platform == AML_BT_W1U)
-        aml_bt_uart_trigger_w1u_stpbt();
-
     ret = aml_bt_uart_update_baudrate(u);
     if (ret) {
         aml_bt_err(u->bt, "UART baudrate update failed: %d\n", ret);
         return ret;
+    }
+
+    /*
+     * Legacy hciattach updates the baud rate before opening /dev/stpbt to
+     * download the W1U SDIO ADD patch, and only then downloads the UART
+     * firmware.  Transports with an SDIO ADD patch install uart_prepare.
+     */
+    if (u->bt->uart_prepare) {
+        ret = u->bt->uart_prepare(u->bt);
+        if (ret) {
+            aml_bt_err(u->bt, "UART pre-firmware prepare failed: %d\n",
+                       ret);
+            return ret;
+        }
+    } else if (u->bt->platform == AML_BT_W1U) {
+        aml_bt_uart_trigger_w1u_stpbt();
     }
 
     ret = aml_bt_uart_download_fw(u);

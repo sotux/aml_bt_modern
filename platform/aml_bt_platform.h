@@ -11,11 +11,13 @@
  * @AML_BT_PLATFORM_W1: W1 platform (legacy)
  * @AML_BT_PLATFORM_W2: W2 platform (mainstream)
  * @AML_BT_PLATFORM_W2L: W2L platform (enhanced with HW acceleration)
+ * @AML_BT_PLATFORM_W1U: W1U platform (12-byte firmware header)
  */
 enum aml_bt_platform_type {
     AML_BT_PLATFORM_W1 = 1,
     AML_BT_PLATFORM_W2 = 2,
     AML_BT_PLATFORM_W2L = 3,
+    AML_BT_PLATFORM_W1U = 4,
 };
 
 /**
