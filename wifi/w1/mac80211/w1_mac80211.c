@@ -126,6 +126,35 @@ static struct ieee80211_supported_band w1_band_5ghz = {
 	},
 };
 
+static const struct ieee80211_iface_limit w1_iface_limits[] = {
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_STATION) |
+			 BIT(NL80211_IFTYPE_AP) |
+			 BIT(NL80211_IFTYPE_P2P_CLIENT) |
+			 BIT(NL80211_IFTYPE_P2P_GO),
+	},
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_P2P_DEVICE),
+	},
+};
+
+static const struct ieee80211_iface_combination w1_iface_combinations[] = {
+	{
+		.num_different_channels = 1,
+		.max_interfaces = 2,
+		.limits = w1_iface_limits,
+		.n_limits = ARRAY_SIZE(w1_iface_limits),
+	},
+};
+
+static bool w1_is_ap_vif(struct ieee80211_vif *vif)
+{
+	return vif->type == NL80211_IFTYPE_AP ||
+	       vif->type == NL80211_IFTYPE_P2P_GO;
+}
+
 static const u32 w1_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP40,
 	WLAN_CIPHER_SUITE_WEP104,
@@ -142,7 +171,8 @@ static int w1_op_start(struct ieee80211_hw *hw)
 	if (ret)
 		return ret;
 
-	w1_set_cam_mode(w1, 0, MODE_STA);
+	if (!w1->ap_mode)
+		w1_set_cam_mode(w1, 0, MODE_STA);
 	return 0;
 }
 
@@ -150,6 +180,13 @@ static void w1_op_stop(struct ieee80211_hw *hw)
 {
 	struct w1_dev *w1 = hw->priv;
 
+	cancel_delayed_work_sync(&w1->roc_work);
+	w1->roc_active = false;
+	w1->roc_saved_valid = false;
+	if (w1->beacon_enabled) {
+		w1_enable_beacon(w1, 0, false);
+		w1->beacon_enabled = false;
+	}
 	w1_hw_stop(w1);
 }
 
@@ -158,13 +195,26 @@ static int w1_op_add_interface(struct ieee80211_hw *hw,
 {
 	struct w1_dev *w1 = hw->priv;
 
+	if (vif->type == NL80211_IFTYPE_P2P_DEVICE)
+		return 0;
+
 	if (vif->type != NL80211_IFTYPE_STATION &&
-	    vif->type != NL80211_IFTYPE_MONITOR)
+	    vif->type != NL80211_IFTYPE_MONITOR &&
+	    vif->type != NL80211_IFTYPE_AP &&
+	    vif->type != NL80211_IFTYPE_P2P_CLIENT &&
+	    vif->type != NL80211_IFTYPE_P2P_GO)
 		return -EOPNOTSUPP;
 
 	w1->vif = vif;
 	w1_set_mac_addr(w1, vif->addr);
-	w1_set_cam_mode(w1, 0, MODE_STA);
+	w1->ap_mode = w1_is_ap_vif(vif);
+	if (w1->ap_mode) {
+		w1_clear_sta_table(w1);
+		w1_set_bssid(w1, vif->addr);
+		w1_set_cam_mode(w1, 0, MODE_AP);
+	} else {
+		w1_set_cam_mode(w1, 0, MODE_STA);
+	}
 	w1_interface_enable(w1, 0, true);
 	return 0;
 }
@@ -174,11 +224,21 @@ static void w1_op_remove_interface(struct ieee80211_hw *hw,
 {
 	struct w1_dev *w1 = hw->priv;
 
+	if (vif->type == NL80211_IFTYPE_P2P_DEVICE)
+		return;
+
+	if (w1->beacon_enabled) {
+		w1_enable_beacon(w1, 0, false);
+		w1->beacon_enabled = false;
+	}
+	w1_clear_sta_table(w1);
 	w1_interface_enable(w1, 0, false);
 	if (w1->vif == vif)
 		w1->vif = NULL;
 	w1->associated = false;
 	w1->sta_id = 0;
+	w1->ap_mode = false;
+	w1->beacon_enabled = false;
 }
 
 static int w1_op_change_interface(struct ieee80211_hw *hw,
@@ -186,7 +246,10 @@ static int w1_op_change_interface(struct ieee80211_hw *hw,
 				  enum nl80211_iftype new_type, bool p2p)
 {
 	if (new_type != NL80211_IFTYPE_STATION &&
-	    new_type != NL80211_IFTYPE_MONITOR)
+	    new_type != NL80211_IFTYPE_MONITOR &&
+	    new_type != NL80211_IFTYPE_AP &&
+	    new_type != NL80211_IFTYPE_P2P_CLIENT &&
+	    new_type != NL80211_IFTYPE_P2P_GO)
 		return -EOPNOTSUPP;
 	return 0;
 }
@@ -206,19 +269,197 @@ static int w1_op_config(struct ieee80211_hw *hw, u32 changed)
 	return 0;
 }
 
+static void w1_ap_update_beacon(struct w1_dev *w1,
+				struct ieee80211_vif *vif)
+{
+	struct sk_buff *skb;
+
+	if (!w1_is_ap_vif(vif))
+		return;
+
+	skb = ieee80211_beacon_get(w1->hw, vif);
+	if (!skb) {
+		if (w1_debug)
+			pr_info("aml_w1: no AP beacon template available\n");
+		return;
+	}
+
+	if (w1_debug)
+		pr_info("aml_w1: AP beacon template len=%u\n", skb->len);
+	if (w1_set_beacon_buf(w1, 0, skb->data, skb->len))
+		pr_warn_ratelimited("aml_w1: failed to update beacon buffer\n");
+	dev_kfree_skb_any(skb);
+}
+
+static void w1_roc_restore_channel(struct w1_dev *w1)
+{
+	if (!w1->roc_saved_valid || !w1->roc_saved_chandef.chan)
+		return;
+
+	w1_set_channel(w1, &w1->roc_saved_chandef, 0);
+	if (w1->associated)
+		w1_connect_channel(w1);
+	w1->roc_saved_valid = false;
+}
+
+static void w1_roc_work(struct work_struct *work)
+{
+	struct w1_dev *w1 = container_of(to_delayed_work(work),
+					 struct w1_dev, roc_work);
+
+	if (!w1->roc_active)
+		return;
+	w1->roc_active = false;
+	if (w1_debug)
+		pr_info("aml_w1: ROC expired\n");
+	w1_roc_restore_channel(w1);
+	ieee80211_remain_on_channel_expired(w1->hw);
+}
+
+static int w1_op_remain_on_channel(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
+				   struct ieee80211_channel *chan,
+				   int duration,
+				   enum ieee80211_roc_type type)
+{
+	struct w1_dev *w1 = hw->priv;
+	struct cfg80211_chan_def chandef;
+	int ret;
+
+	if (!READ_ONCE(w1->device_started))
+		return -ENODEV;
+	if (w1->roc_active)
+		return -EBUSY;
+
+	cfg80211_chandef_create(&chandef, chan, NL80211_CHAN_NO_HT);
+
+	if ((w1->associated || w1->ap_mode) && hw->conf.chandef.chan) {
+		w1->roc_saved_chandef = hw->conf.chandef;
+		w1->roc_saved_valid = true;
+	} else {
+		w1->roc_saved_valid = false;
+	}
+
+	ret = w1_set_channel(w1, &chandef, 0);
+	if (ret) {
+		w1->roc_saved_valid = false;
+		return ret;
+	}
+
+	if (w1_debug)
+		pr_info("aml_w1: ROC chan=%u freq=%u duration=%d\n",
+			chan->hw_value, chan->center_freq, duration);
+	w1->roc_active = true;
+	ieee80211_ready_on_channel(hw);
+	ieee80211_queue_delayed_work(hw, &w1->roc_work,
+				     msecs_to_jiffies(duration));
+	return 0;
+}
+
+static int w1_op_cancel_remain_on_channel(struct ieee80211_hw *hw,
+					  struct ieee80211_vif *vif)
+{
+	struct w1_dev *w1 = hw->priv;
+
+	cancel_delayed_work_sync(&w1->roc_work);
+	if (w1->roc_active) {
+		w1->roc_active = false;
+		w1_roc_restore_channel(w1);
+	}
+	if (w1_debug)
+		pr_info("aml_w1: ROC cancelled\n");
+	return 0;
+}
+
+static int w1_op_start_ap(struct ieee80211_hw *hw,
+			  struct ieee80211_vif *vif)
+{
+	struct w1_dev *w1 = hw->priv;
+	const struct cfg80211_chan_def *chandef = &vif->bss_conf.chandef;
+
+	if (!chandef->chan)
+		chandef = &hw->conf.chandef;
+
+	if (w1_debug)
+		pr_info("aml_w1: start AP %pM\n", vif->addr);
+
+	w1->ap_mode = true;
+	w1->associated = false;
+	w1->sta_id = 0;
+	w1->beacon_enabled = false;
+	w1->beacon_interval = vif->bss_conf.beacon_int ?: 100;
+	w1_clear_sta_table(w1);
+
+	w1_set_mac_addr(w1, vif->addr);
+	w1_set_bssid(w1, vif->addr);
+	w1_set_cam_mode(w1, 0, MODE_AP);
+	w1_interface_enable(w1, 0, true);
+
+	if (chandef->chan) {
+		w1_set_channel(w1, chandef, 0);
+		w1_connect_channel(w1);
+	} else {
+		w1_dpd_memory_download(w1);
+	}
+
+	w1_set_preamble(w1, vif->bss_conf.use_short_preamble);
+	w1_set_slot_time(w1,
+		(vif->bss_conf.chandef.chan &&
+		 vif->bss_conf.chandef.chan->band == NL80211_BAND_5GHZ) ||
+		vif->bss_conf.use_short_slot ? 9 : 20);
+	return 0;
+}
+
+static void w1_op_stop_ap(struct ieee80211_hw *hw,
+			  struct ieee80211_vif *vif)
+{
+	struct w1_dev *w1 = hw->priv;
+
+	if (w1_debug)
+		pr_info("aml_w1: stop AP %pM\n", vif->addr);
+	if (w1->beacon_enabled) {
+		w1_enable_beacon(w1, 0, false);
+		w1->beacon_enabled = false;
+	}
+	w1_clear_sta_table(w1);
+}
+
 static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
 				   struct ieee80211_vif *vif,
 				   struct ieee80211_bss_conf *info,
 				   u32 changed)
 {
 	struct w1_dev *w1 = hw->priv;
+	bool ap = w1_is_ap_vif(vif);
 
 	if (changed & BSS_CHANGED_BSSID) {
 		if (!is_zero_ether_addr(info->bssid))
 			w1_set_bssid(w1, info->bssid);
 	}
 
-	if (changed & BSS_CHANGED_ASSOC) {
+	if (ap) {
+		if (changed & BSS_CHANGED_BEACON)
+			w1_ap_update_beacon(w1, vif);
+		if (changed & BSS_CHANGED_BEACON_INT) {
+			w1->beacon_interval = info->beacon_int ?: 100;
+			if (w1->beacon_enabled)
+				w1_set_beacon_interval(w1, 0,
+						       w1->beacon_interval);
+		}
+		if (changed & BSS_CHANGED_BEACON_ENABLED) {
+			if (info->enable_beacon) {
+				if (info->beacon_int)
+					w1->beacon_interval = info->beacon_int;
+				w1_set_beacon_interval(w1, 0,
+						       w1->beacon_interval ?: 100);
+				w1_enable_beacon(w1, 0, true);
+				w1->beacon_enabled = true;
+			} else if (w1->beacon_enabled) {
+				w1_enable_beacon(w1, 0, false);
+				w1->beacon_enabled = false;
+			}
+		}
+	} else if (changed & BSS_CHANGED_ASSOC) {
 		bool was_associated = w1->associated;
 
 		w1->associated = info->assoc;
@@ -304,16 +545,30 @@ static int w1_op_sta_state(struct ieee80211_hw *hw,
 			   enum ieee80211_sta_state new_state)
 {
 	struct w1_dev *w1 = hw->priv;
+	bool ap = w1_is_ap_vif(vif);
 
 	if (old_state < IEEE80211_STA_ASSOC &&
 	    new_state >= IEEE80211_STA_ASSOC) {
-		w1->sta_id = 1;
-		w1_register_sta(w1, 0, w1->sta_id, sta->addr, false);
+		u16 aid = ap ? sta->aid : 1;
+
+		if (ap) {
+			if (!aid)
+				aid = 1;
+			w1_add_sta_entry(w1, sta->addr, aid);
+		} else {
+			w1->sta_id = 1;
+		}
+		w1_register_sta(w1, 0, aid, sta->addr, false);
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
-		if (w1->sta_id)
-			w1_unregister_sta(w1, 0, w1->sta_id);
-		w1->sta_id = 0;
+		u16 aid = ap ? (u16)(sta->aid & 0xff) : w1->sta_id;
+
+		if (aid)
+			w1_unregister_sta(w1, 0, aid);
+		if (ap)
+			w1_del_sta_entry(w1, sta->addr);
+		else
+			w1->sta_id = 0;
 	}
 	return 0;
 }
@@ -365,6 +620,10 @@ static const struct ieee80211_ops w1_ops = {
 	.conf_tx = w1_op_conf_tx,
 	.set_key = w1_op_set_key,
 	.sta_state = w1_op_sta_state,
+	.start_ap = w1_op_start_ap,
+	.stop_ap = w1_op_stop_ap,
+	.remain_on_channel = w1_op_remain_on_channel,
+	.cancel_remain_on_channel = w1_op_cancel_remain_on_channel,
 	.sw_scan_start = w1_op_sw_scan_start,
 	.sw_scan_complete = w1_op_sw_scan_complete,
 	.flush = w1_op_flush,
@@ -383,9 +642,18 @@ static int __init w1_init(void)
 	w1 = hw->priv;
 	memset(w1, 0, sizeof(*w1));
 	w1->hw = hw;
+	spin_lock_init(&w1->sta_lock);
+	INIT_DELAYED_WORK(&w1->roc_work, w1_roc_work);
 	hw->queues = 4;
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
-		BIT(NL80211_IFTYPE_MONITOR);
+		BIT(NL80211_IFTYPE_MONITOR) |
+		BIT(NL80211_IFTYPE_AP) |
+		BIT(NL80211_IFTYPE_P2P_CLIENT) |
+		BIT(NL80211_IFTYPE_P2P_GO) |
+		BIT(NL80211_IFTYPE_P2P_DEVICE);
+	hw->wiphy->iface_combinations = w1_iface_combinations;
+	hw->wiphy->n_iface_combinations = ARRAY_SIZE(w1_iface_combinations);
+	hw->wiphy->max_remain_on_channel_duration = 5000;
 	hw->wiphy->flags |= WIPHY_FLAG_NETNS_OK;
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &w1_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &w1_band_5ghz;
@@ -443,6 +711,7 @@ static void __exit w1_exit(void)
 	if (!w1)
 		return;
 	hw = w1->hw;
+	cancel_delayed_work_sync(&w1->roc_work);
 	ieee80211_unregister_hw(hw);
 	w1_hw_remove(w1);
 	ieee80211_free_hw(hw);

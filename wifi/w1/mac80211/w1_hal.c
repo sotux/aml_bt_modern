@@ -16,6 +16,8 @@
 #include "wifi_hal_com.h"
 #include "wifi_hif.h"
 #include "wifi_hal_cmd.h"
+#include "wifi_hal.h"
+#include "wifi_hal_txdesc.h"
 #include "patch_fi_cmd.h"
 #include "wifi_mac_main_reg.h"
 #include "dpd_memory_packet.h"
@@ -210,6 +212,7 @@ static int w1_send_channel_switch(struct w1_dev *w1, u16 channel, u8 bw,
 	cs.flag = flag;
 	cs.bw = bw;
 	cs.channel = channel;
+	cs.res[0] = w1->ap_mode ? 1 : 0;
 	cs.pri_chan = *(u32 *)&primary;
 
 	return w1_send_cmd(w1, &cs, sizeof(cs));
@@ -338,7 +341,7 @@ int w1_set_bssid(struct w1_dev *w1, const u8 *bssid)
 	return 0;
 }
 
-int w1_register_sta(struct w1_dev *w1, u8 vid, u8 sta_id,
+int w1_register_sta(struct w1_dev *w1, u8 vid, u16 sta_id,
 		    const u8 *mac, bool encrypt)
 {
 	struct RegStaIdParam p = { 0 };
@@ -349,12 +352,289 @@ int w1_register_sta(struct w1_dev *w1, u8 vid, u8 sta_id,
 	memcpy(p.StaMac, mac, ETH_ALEN);
 	p.encrypt = encrypt ? 1 : 0;
 
+	if (w1_debug)
+		pr_info("aml_w1: register sta vid=%u aid=%u mac=%pM enc=%u\n",
+			vid, sta_id, mac, p.encrypt);
 	return w1_send_cmd(w1, &p, sizeof(p));
 }
 
-int w1_unregister_sta(struct w1_dev *w1, u8 vid, u8 sta_id)
+int w1_unregister_sta(struct w1_dev *w1, u8 vid, u16 sta_id)
 {
+	if (w1_debug)
+		pr_info("aml_w1: unregister sta vid=%u aid=%u\n", vid, sta_id);
 	return w1_set_param_cmd(w1, UnRegStaID_CMD, vid, sta_id);
+}
+
+void w1_add_sta_entry(struct w1_dev *w1, const u8 *mac, u16 aid)
+{
+	struct w1_sta_entry *free_entry = NULL;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_STA; i++) {
+		struct w1_sta_entry *e = &w1->sta_table[i];
+
+		if (!e->used) {
+			if (!free_entry)
+				free_entry = e;
+			continue;
+		}
+		if (ether_addr_equal(e->mac, mac)) {
+			e->aid = aid;
+			spin_unlock_irqrestore(&w1->sta_lock, flags);
+			return;
+		}
+	}
+	if (free_entry) {
+		ether_addr_copy(free_entry->mac, mac);
+		free_entry->aid = aid;
+		free_entry->used = true;
+	}
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+}
+
+void w1_del_sta_entry(struct w1_dev *w1, const u8 *mac)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_STA; i++) {
+		struct w1_sta_entry *e = &w1->sta_table[i];
+
+		if (e->used && ether_addr_equal(e->mac, mac)) {
+			e->used = false;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+}
+
+u8 w1_lookup_sta_id(struct w1_dev *w1, const u8 *mac)
+{
+	unsigned long flags;
+	u8 id = 0;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_STA; i++) {
+		struct w1_sta_entry *e = &w1->sta_table[i];
+
+		if (e->used && ether_addr_equal(e->mac, mac)) {
+			id = e->aid & 0xff;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+	return id;
+}
+
+void w1_clear_sta_table(struct w1_dev *w1)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	memset(w1->sta_table, 0, sizeof(w1->sta_table));
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+}
+
+static u32 w1_get_beacon_addr(struct w1_dev *w1, u8 vid)
+{
+	struct hw_interface *hif = w1->hif;
+	struct BcnFrmAddrCmd cmd = { 0 };
+
+	if (w1->beacon_addr)
+		return w1->beacon_addr;
+
+	cmd.Cmd = Bcn_Frm_Addr_Cmd;
+	cmd.vid = vid;
+	if (!w1_send_cmd_sync(w1, &cmd, sizeof(cmd)) && cmd.address)
+		w1->beacon_addr = cmd.address;
+
+	if (!w1->beacon_addr) {
+		u32 pages = hif->hw_config.bcn_page_num / WIFI_MAX_VID;
+
+		w1->beacon_addr = hif->hw_config.beaconframeaddress +
+			vid * pages * PAGE_LEN;
+	}
+
+	if (w1_debug)
+		pr_info("aml_w1: beacon addr vid=%u = 0x%x\n", vid,
+			w1->beacon_addr);
+	return w1->beacon_addr;
+}
+
+int w1_set_beacon_buf(struct w1_dev *w1, u8 vid, const u8 *pBeacon, size_t len)
+{
+	unsigned char buffer[1024] = { 0 };
+	struct hw_interface *hif = w1->hif;
+	struct TxDescPage *pbeacon_s = (struct TxDescPage *)buffer;
+	struct hw_tx_vector_bits *TxVector_Bit;
+	struct OtherTxPage *other_page;
+	u32 BcnAddr;
+	u16 Rate = WIFI_11N_MCS0;
+	u16 Flag = w1->channel_bw;
+	int total_valid_len = len + sizeof(struct TxDescPage) - 1;
+	int firstpagelen = 0, otherpagelen = 0;
+
+	if (!len || len > sizeof(buffer) - sizeof(struct TxDescPage) -
+	    sizeof(struct HW_TxBufferInfo))
+		return -EINVAL;
+
+	BcnAddr = w1_get_beacon_addr(w1, vid);
+	if (!BcnAddr)
+		return -EIO;
+
+	memcpy(pbeacon_s->txdata, pBeacon, len);
+
+	if (total_valid_len <= PAGE_LEN) {
+		pbeacon_s->BufferInfo.MPDUBufFlag = 0;
+		pbeacon_s->BufferInfo.MPDUBufFlag = HW_FIRST_MPDUBUF_FLAG |
+			HW_FIRST_AGG_FLAG | HW_LAST_MPDUBUF_FLAG |
+			HW_LAST_AGG_FLAG;
+		pbeacon_s->BufferInfo.MPDUBufFlag |= HW_MPDU_LEN_SET(len);
+		pbeacon_s->BufferInfo.MPDUBufFlag |= HW_BUFFER_LEN_SET(0);
+		pbeacon_s->BufferInfo.MPDUBufNext = 0;
+		pbeacon_s->BufferInfo.MPDUBufAddr = (unsigned int)(SYS_TYPE)
+			((struct TxDescPage *)(SYS_TYPE)BcnAddr)->txdata;
+		pbeacon_s->TxPriv.PageNum = 1;
+	} else {
+		firstpagelen = PAGE_LEN - (sizeof(struct TxDescPage) - 1);
+		otherpagelen = len - firstpagelen;
+		other_page = (struct OtherTxPage *)(buffer + PAGE_LEN);
+
+		if (otherpagelen > 0) {
+			memmove((void *)(other_page->txdata), (void *)other_page,
+				otherpagelen);
+			memset((void *)other_page, 0,
+			       sizeof(struct HW_TxBufferInfo));
+		}
+		pbeacon_s->BufferInfo.MPDUBufFlag = HW_FIRST_MPDUBUF_FLAG |
+			HW_FIRST_AGG_FLAG | HW_LAST_AGG_FLAG |
+			HW_MPDU_LEN_SET(len) | HW_BUFFER_LEN_SET(firstpagelen);
+		pbeacon_s->BufferInfo.MPDUBufAddr = (unsigned int)(SYS_TYPE)
+			((struct TxDescPage *)(SYS_TYPE)BcnAddr)->txdata;
+		pbeacon_s->BufferInfo.MPDUBufNext = (unsigned int)(SYS_TYPE)
+			(BcnAddr + PAGE_LEN);
+
+		other_page->BufferInfo.MPDUBufFlag = HW_LAST_MPDUBUF_FLAG |
+			HW_FIRST_AGG_FLAG | HW_LAST_AGG_FLAG |
+			HW_MPDU_LEN_SET(len) | HW_BUFFER_LEN_SET(0);
+		other_page->BufferInfo.MPDUBufNext = 0;
+		other_page->BufferInfo.MPDUBufAddr = (unsigned int)(SYS_TYPE)
+			((struct OtherTxPage *)(SYS_TYPE)(BcnAddr + PAGE_LEN))->txdata;
+		otherpagelen += sizeof(struct HW_TxBufferInfo) + FCS_LEN;
+		pbeacon_s->TxPriv.PageNum = 2;
+	}
+
+	TxVector_Bit = &pbeacon_s->TxVector;
+	TxVector_Bit->tv_reserved0 = 0;
+	TxVector_Bit->tv_fw_duration_valid = 0;
+	TxVector_Bit->tv_rty_flag = 0;
+	TxVector_Bit->tv_ack_policy = NOACK;
+	TxVector_Bit->tv_single_ampdu = 0;
+	TxVector_Bit->tv_wnet_vif_id = vid;
+	TxVector_Bit->tv_ack_to_en = 0;
+	TxVector_Bit->tv_ack_timeout = 0;
+	TxVector_Bit->tv_ht.htbit.tv_format = hw_rate2tv_format(Rate);
+	TxVector_Bit->tv_ht.htbit.tv_nonht_mod =
+		hal_tx_desc_nonht_mode(Rate, Flag);
+	TxVector_Bit->tv_ht.htbit.tv_tx_pwr = hal_tx_desc_get_power(Rate);
+	TxVector_Bit->tv_ht.htbit.tv_tx_rate = Rate;
+	TxVector_Bit->tv_ht.htbit.tv_Channel_BW = Flag;
+	TxVector_Bit->tv_ht.htbit.tv_preamble_type =
+		wifi_conf_mib.dot11PreambleType;
+	TxVector_Bit->tv_ht.htbit.tv_GI_type = 0;
+	TxVector_Bit->tv_ht.htbit.tv_antenna_set = 0;
+	TxVector_Bit->tv_ht.htbit.tv_cfend_flag = 0;
+	TxVector_Bit->tv_ht.htbit.tv_bar_flag = 0;
+	TxVector_Bit->tv_ht.htbit.tv_beamformed = 0;
+	TxVector_Bit->tv_ht.htbit.tv_rts_flag = 0;
+	TxVector_Bit->tv_ht.htbit.tv_cts_flag = 0;
+	TxVector_Bit->tv_L_length =
+		hal_tx_desc_get_len(Rate, len + FCS_LEN, 0, Flag, 0);
+	TxVector_Bit->tv_sounding = 0;
+	TxVector_Bit->tv_ampdu_flag = 0;
+	TxVector_Bit->tv_length = len + FCS_LEN;
+	TxVector_Bit->tv_STBC = 0;
+	TxVector_Bit->tv_FEC_coding = 0;
+	TxVector_Bit->tv_num_exten_ss = 0;
+	TxVector_Bit->tv_num_tx = 1;
+	TxVector_Bit->tv_expansion_mat_type = 1;
+	TxVector_Bit->tv_no_sig_extn = (Rate > WIFI_11B_11M) ? 0 : 1;
+	TxVector_Bit->tv_SequenceNum = 0;
+	TxVector_Bit->tv_FrameControl = get_unaligned_le16(pBeacon);
+	TxVector_Bit->tv_sq_valid = 0;
+	TxVector_Bit->tv_fc_valid = 1;
+	TxVector_Bit->tv_du_valid = 0;
+	TxVector_Bit->tv_beacon_flag = 1;
+	TxVector_Bit->tv_htc_modify = 0;
+	TxVector_Bit->tv_txcsum_enbale = 1;
+	TxVector_Bit->tv_encrypted_disable = 0;
+	TxVector_Bit->tv_tkip_mic_enable = 1;
+	TxVector_Bit->tv_dyn_bw_nonht = 0;
+	TxVector_Bit->tv_txop_ps_not = 0;
+	TxVector_Bit->tv_usr_postion = 0;
+	TxVector_Bit->tv_group_id = 0;
+	TxVector_Bit->tv_partial_id = 0;
+	TxVector_Bit->tv_num_users = 0;
+	TxVector_Bit->tv_num_sts = 0;
+	TxVector_Bit->tv_ch_bw_nonht = Flag;
+	TxVector_Bit->tv_MPDUInfoAddr = BcnAddr;
+	TxVector_Bit->tv_tid_num = 0;
+	TxVector_Bit->tv_control_wrapper = 0;
+	TxVector_Bit->tv_llength_hw_calc = 0;
+
+	pbeacon_s->TxPriv.TID = QUEUE_BEACON;
+	pbeacon_s->TxPriv.StaId = 1;
+	pbeacon_s->TxPriv.Flag = WIFI_IS_Group | WIFI_IS_NOACK | (Flag << 8);
+	pbeacon_s->TxPriv.vid = vid;
+	pbeacon_s->TxPriv.TxCurrentRate = Rate;
+	pbeacon_s->TxPriv.AggrNum = 1;
+	pbeacon_s->TxPriv.AggrLen = len + FCS_LEN;
+	pbeacon_s->TxPriv.txretrynum = 0;
+	pbeacon_s->TxPriv.txsretrynum = 0;
+	pbeacon_s->TxPriv.pTxInfo = 0;
+	pbeacon_s->TxPriv.Flag2 = TX_DESCRIPTER_NOT_FREE |
+		TX_DESCRIPTER_BEACON;
+	pbeacon_s->TxPriv.FrameExchDur = 30;
+
+	if (w1_debug)
+		pr_info("aml_w1: beacon buf len=%zu page=%u bw=%u\n",
+			len, pbeacon_s->TxPriv.PageNum, Flag);
+
+	if (otherpagelen == 0) {
+		hif->hif_ops.hi_write_sram((unsigned char *)(SYS_TYPE)buffer,
+					   (unsigned char *)(SYS_TYPE)BcnAddr,
+					   total_valid_len);
+	} else {
+		hif->hif_ops.hi_write_sram((unsigned char *)(SYS_TYPE)buffer,
+					   (unsigned char *)(SYS_TYPE)BcnAddr,
+					   PAGE_LEN);
+		hif->hif_ops.hi_write_sram(
+			(unsigned char *)(SYS_TYPE)(buffer + PAGE_LEN),
+			(unsigned char *)(SYS_TYPE)(BcnAddr + PAGE_LEN),
+			otherpagelen);
+	}
+	return 0;
+}
+
+int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval)
+{
+	if (interval < 10)
+		interval = 10;
+	if (w1_debug)
+		pr_info("aml_w1: beacon interval %u\n", interval);
+	return w1_set_param_cmd(w1, BCNInterval_Cmd, vid, interval);
+}
+
+int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable)
+{
+	if (w1_debug)
+		pr_info("aml_w1: beacon %s\n", enable ? "enable" : "disable");
+	return w1_set_param_cmd(w1, Beacon_Enable_Cmd, vid,
+				enable ? ENABLE_BEACON : DISABLE_BEACON);
 }
 
 int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode)

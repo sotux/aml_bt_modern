@@ -130,7 +130,7 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 	int page_num;
 	u16 fc, seq;
 	u8 hw_rate, bw, flags = 0, flags2 = 0;
-	u8 tid, qid;
+	u8 tid, qid, sta_id;
 	bool is_mgmt, is_data, is_qos;
 	bool group;
 	int ret;
@@ -145,6 +145,12 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 	is_data = ieee80211_is_data(fc);
 	is_qos = is_data && ieee80211_is_data_qos(fc);
 	group = is_multicast_ether_addr(skb->data + 4);
+	if (!w1->ap_mode)
+		sta_id = 1;
+	else if (group)
+		sta_id = 0;
+	else
+		sta_id = w1_lookup_sta_id(w1, skb->data + 4);
 
 	if (is_mgmt || !is_data) {
 		tid = QUEUE_MANAGE;
@@ -160,10 +166,10 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 	hw_rate = w1_tx_rate_to_hw(w1, info, rate, &bw);
 
 	if (w1_debug && (!is_mgmt || w1_debug > 1))
-		pr_info("w1_tx: len=%d fc=0x%04x a1=%pM a2=%pM hw_rate=0x%02x bw=%u tries=%u flags=0x%x rate_flags=0x%x rts=%u cts=%u tid=%u qid=%u\n",
+		pr_info("w1_tx: len=%d fc=0x%04x a1=%pM a2=%pM sta=%u hw_rate=0x%02x bw=%u tries=%u flags=0x%x rate_flags=0x%x rts=%u cts=%u tid=%u qid=%u\n",
 			frame_len, fc, skb->data + 4,
 			frame_len >= 16 ? skb->data + 10 : NULL,
-			hw_rate, bw, rate->count, info->flags, rate->flags,
+			sta_id, hw_rate, bw, rate->count, info->flags, rate->flags,
 			info->control.use_rts, info->control.use_cts_prot,
 			tid, qid);
 
@@ -194,7 +200,7 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 
 	page_num = hal_calc_mpdu_page(frame_len);
 
-	agg.StaId = 1;
+	agg.StaId = sta_id;
 	w1_tx_fill_rates(w1, info, &agg, hw_rate);
 	agg.EncryptType = WIFI_NO_WEP;
 	agg.KeyId = 0;

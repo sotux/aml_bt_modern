@@ -1,7 +1,7 @@
-# W1 WiFi mac80211 Stage-A/B Capability Matrix
+# W1 WiFi mac80211 Stage-A/B/C Capability Matrix
 
 > Date: 2026-12-19
-> Status: Stage A PoC and Stage B **verified on W1 hardware**: 2.4 GHz HT20 (72.2 Mbps) and 5 GHz HT40 (150 Mbps) links work with WPA2-PSK/CCMP, mac80211 SW crypto, WMM/RTS/CTS/short-preamble/retry config and TX ACK status; 1400-byte pings run at 0% loss and BT `hci0` stays up while WiFi is active.
+> Status: Stage A PoC, Stage B and Stage C **verified on W1 hardware**: STA on 2.4 GHz HT20/5 GHz HT40 and AP on 2.4 GHz HT20 work with WPA2-PSK/CCMP, mac80211 SW crypto, WMM/RTS/CTS/short-preamble/retry config and TX ACK status; 1400-byte pings run at 0% loss; AP/P2P remain-on-channel and P2P device interface are verified; BT `hci0` stays up while WiFi is active.
 
 ## Implemented in `aml_w1_mac80211.ko`
 
@@ -24,6 +24,10 @@
 | SW crypto | Yes (Stage B decision) | `set_key` returns `-EOPNOTSUPP`, so mac80211 performs CCMP encryption/decryption; WPA2-PSK/CCMP verified on 2.4 GHz and 5 GHz. W1 marks protected RX frames `keymiss_err=1` when no CAM key exists; driver passes those raw encrypted frames to mac80211 and only drops `mic_err`/`icv_err` frames. W1 hardware CAM offload remains unimplemented. |
 | Conf TX / WMM | Yes (Stage B) | `conf_tx` maps mac80211 AC numbering (VO/VI/BE/BK) to W1 AC numbering (BE/BK/VI/VO), converts CW exponents and sends `AC_*_Param_Cmd`; RTS threshold, ERP CTS protection, short preamble, slot time and long/short retry limits are mapped and verified via driver configuration logs. |
 | TX status / ACK | Yes (Stage B) | Reports `IEEE80211_TX_STAT_ACK` for acknowledged unicast, `IEEE80211_TX_STAT_NOACK_TRANSMITTED` for successful no-ACK frames, ACK RSSI when valid, and combined long+short retry count. |
+| Interface modes / combinations | Yes (Stage C) | Advertises managed, AP, monitor, P2P-client, P2P-GO and P2P-device; declares `ieee80211_iface_combination` with one STA/AP/P2P-client/P2P-GO interface plus one P2P-device on a single channel. P2P-device creation was verified with `iw dev wlan0 interface add ... type __p2pdev`. |
+| AP mode | Yes (Stage C) | `start_ap`, `stop_ap`, and `bss_info_changed` (`BSS_CHANGED_BEACON`, `BSS_CHANGED_BEACON_ENABLED`, `BSS_CHANGED_BEACON_INT`, ERP preamble/slot) map to W1 `Bcn_Frm_Addr_Cmd`, `BCNInterval_Cmd` and `Beacon_Enable_Cmd`, plus W1 `TxDescPage`/`OtherTxPage` beacon buffer construction. mac80211 5.15 has no driver `set_beacon`/`change_beacon` callbacks; beacon updates arrive through `BSS_CHANGED_BEACON` and are rebuilt with `ieee80211_beacon_get()`. Verified WPA2-PSK/CCMP AP with wpa_supplicant AP mode: beacon, probe response, auth/assoc, EAPOL/data and 1400-byte ping. |
+| P2P / remain-on-channel | Yes (Stage C) | `remain_on_channel` switches the W1 channel and signals `ieee80211_ready_on_channel()`; delayed work signals `ieee80211_remain_on_channel_expired()` and restores the operating channel when associated/AP. `cancel_remain_on_channel` cancels the work and restores the channel without an expiry event. Verified ROC start/expiry and cancellation via `iw dev wlan0 offchannel` and interface-down cancellation. Management/action frames use the normal mac80211 TX path (`w1_tx`); mac80211 5.15 has no separate driver `mgmt_tx` callback. TX status for management frames was verified via wpa_supplicant AP auth/assoc/deauth. |
+| AP station/AID lifecycle | Yes (Stage C) | `sta_state` registers/unregisters AP stations using `sta->aid` with `RegStaID_CMD`/`UnRegStaID_CMD`, keeps a MAC-to-AID table, and TX uses the station AID (low byte) for AP unicast, 0 for group/unknown AP frames, and 1 for STA mode. Verified AID 1 on the first client; station unregister on client disconnect and beacon/TIM update were observed. |
 
 ## Stage-A hardware verification (2026-12-19)
 
@@ -56,16 +60,24 @@ Bring-up findings recorded for future work:
 - **BT coexistence**: `hci0` stayed up during both 2.4 GHz and 5 GHz WiFi runs.
 - **Known scope limits**: HT LDPC/STBC/VHT and A-MPDU are not advertised/implemented; hardware CAM is not used (SW crypto decision above).
 
+## Stage-C hardware verification (2026-12-19)
+
+- **AP (2.4 GHz HT20)**: `wpa_supplicant` AP mode (`mode=2`, WPA2-PSK/CCMP, channel 6, HT20) on `ap0`; host client associated with `authorized: yes`, `associated: yes`, `tx bitrate 72.2 MBit/s MCS 7 short GI`; 20 x 1400-byte pings at 0.1 s: 0% loss. `iw dev ap0 station dump` showed AID 1, `preamble short`, WMM yes, CTS protection yes.
+- **Beacon path**: `iw dev ap0 ap start` with a crafted beacon was observed by a host scan on channel 6 with RSSI -22 dBm, TIM included; `wpa_supplicant` AP beacon updates (including TIM update on station join/leave) were observed in driver logs (`beacon buf len=208`, page 1).
+- **AP cleanup**: driving the `ap0` interface down / stopping `wpa_supplicant` produced `beacon disable`/`stop AP` and `unregister sta vid=0 aid=1` cleanly; a subsequent `wpa_supplicant` restart and station reconnect worked.
+- **ROC**: `iw dev wlan0 offchannel 2437 1000` produced `ROC chan=6 freq=2437 duration=1000` followed by `ROC expired`; a 5000 ms ROC followed by `ip link set wlan0 down` produced `ROC cancelled` through `cancel_remain_on_channel`.
+- **P2P**: P2P-client/P2P-GO/P2P-device interface modes are advertised; `iw dev wlan0 interface add p2p-dev0 type __p2pdev` succeeded and `iw dev` showed a P2P-device wdev. Management frames (auth/assoc/probe response/deauth) were transmitted through the normal mac80211 TX path and returned TX status events to wpa_supplicant.
+- **BT coexistence**: `hci0` remained `UP RUNNING PSCAN` while the W1 AP was active.
+- **Important AP bring-up finding**: W1 `CHANNEL_SWITCH_CMD` requires `Channel_Switch.res[0] = 1` (soft-AP mode bit) when starting AP; without it the firmware did not transmit beacons. The driver now sets this bit based on `w1->ap_mode`. Also note that `iw ap start` only programs the beacon; authentication/association needs a userspace MLME (wpa_supplicant AP mode or hostapd). Background wpa_supplicant/connman scans temporarily pause AP beacons via mac80211 `BSS_CHANGED_BEACON_ENABLED`; stop/disable WiFi management during beacon-only tests.
+
 ## Not implemented yet
 
-- AP mode (`start_ap`, beacon/probe-response management, DTIM, `set_tim`).
-- P2P Device / remain-on-channel / `mgmt_tx` / action frame injection.
 - Hardware encryption/CAM key offload; RX replay counter tracking; explicit FCS error reporting (firmware strips FCS).
 - VHT capabilities (HT 1x1 HT20/HT40 is implemented; VHT/LDPC/STBC advertising is not).
 - A-MPDU aggregation / Block Ack.
 - Power save / U-APSD / WoW / suspend-resume.
 - `configure_filter` firmware RX filter mapping (`phy_set_rx_filter`), monitor/injection promiscuous modes.
-- Deauth/Action frame explicit TX verification; only mac80211 local deauth path exercised indirectly.
+- Deauth/Action frame explicit TX verification beyond AP management status; full P2P GO/client workflow and Wi-Fi Display/NoA firmware commands.
 - Firmware download from `/lib/firmware`; `fucode_em4.h` remains embedded like the legacy driver.
 - BT coexistence tuning beyond preserving the shared SDIO/PMU wake callback and enabling `COEXIST_CMD`.
 

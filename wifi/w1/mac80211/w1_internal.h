@@ -18,12 +18,19 @@
 #define W1_RX_FIFO_SIZE			(4 * 224 * 512)
 #define W1_RX_FIFO_EXTRA		(2 * 512)
 #define W1_TX_DESC_OFFSET_ALIGN		8
+#define W1_MAX_STA			32
 
 struct hw_interface;
 
 struct w1_tx_slot {
 	struct sk_buff *skb;
 	unsigned long cookie;
+	bool used;
+};
+
+struct w1_sta_entry {
+	u8 mac[ETH_ALEN];
+	u16 aid;
 	bool used;
 };
 
@@ -34,11 +41,13 @@ struct w1_dev {
 
 	struct mutex io_lock;
 	spinlock_t tx_slot_lock;
+	spinlock_t sta_lock;
 	struct sk_buff_head tx_queue;
 	struct delayed_work tx_work;
 
 	struct w1_tx_slot tx_slots[W1_TX_SLOTS];
 	unsigned long tx_cookie;
+	struct w1_sta_entry sta_table[W1_MAX_STA];
 
 	void *rx_buf;
 	u32 rx_buf_size;
@@ -57,6 +66,15 @@ struct w1_dev {
 	bool hw_ready;
 	bool device_started;
 	bool scan_in_progress;
+	bool ap_mode;
+	bool beacon_enabled;
+	u16 beacon_interval;
+	u32 beacon_addr;
+
+	bool roc_active;
+	bool roc_saved_valid;
+	struct cfg80211_chan_def roc_saved_chandef;
+	struct delayed_work roc_work;
 
 	struct ieee80211_vif *vif;
 	u8 channel;
@@ -89,9 +107,16 @@ int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
 		   u8 vid);
 int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr);
 int w1_set_bssid(struct w1_dev *w1, const u8 *bssid);
-int w1_register_sta(struct w1_dev *w1, u8 vid, u8 sta_id,
+int w1_register_sta(struct w1_dev *w1, u8 vid, u16 sta_id,
 		    const u8 *mac, bool encrypt);
-int w1_unregister_sta(struct w1_dev *w1, u8 vid, u8 sta_id);
+int w1_unregister_sta(struct w1_dev *w1, u8 vid, u16 sta_id);
+u8 w1_lookup_sta_id(struct w1_dev *w1, const u8 *mac);
+void w1_add_sta_entry(struct w1_dev *w1, const u8 *mac, u16 aid);
+void w1_del_sta_entry(struct w1_dev *w1, const u8 *mac);
+void w1_clear_sta_table(struct w1_dev *w1);
+int w1_set_beacon_buf(struct w1_dev *w1, u8 vid, const u8 *beacon, size_t len);
+int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval);
+int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable);
 int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode);
 int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable);
 void w1_set_preamble(struct w1_dev *w1, bool short_preamble);

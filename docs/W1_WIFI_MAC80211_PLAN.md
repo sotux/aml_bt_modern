@@ -240,7 +240,7 @@ SDIO RX -> W1 RX descriptor
 
 ---
 
-## 5.1 当前实现状态（阶段 A/B）
+## 5.1 当前实现状态（阶段 A/B/C）
 
 已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建初版驱动，详细能力矩阵见
 [wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
@@ -253,6 +253,7 @@ SDIO RX -> W1 RX descriptor
 - GPIO threaded IRQ、RX SRAM ring 读取、TX descriptor 构建与 SDIO func4 发送；
 - mac80211 2.4G/5G 信道、legacy/HT 1x1 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
 - 阶段 B：HT20/HT40（MCS0-7，SGI20/40）、40 MHz 中心信道与 primary offset、W1 RX 中心信道到 primary 信道转换、`REPORTS_TX_ACK_STATUS` 与 ACK/no-ACK/retry 状态、WMM `conf_tx` AC 映射、RTS/CTS、short preamble、slot time、long/short retry limit 映射；
+- 阶段 C：AP 模式（`start_ap`/`stop_ap`、`bss_info_changed` 驱动 beacon buffer/interval/enable、`ieee80211_beacon_get()` 模板更新、W1 `TxDescPage`/`OtherTxPage` 构造）；STA/AP station AID 生命周期映射到 `sta_state` 与 `RegStaID_CMD`/`UnRegStaID_CMD`，AP TX 使用 AID、组播使用 0；`remain_on_channel`/`cancel_remain_on_channel`（ROC ready/expired、通道恢复）；`ieee80211_iface_combination`（STA/AP/P2P-client/P2P-GO + P2P-device 单通道）；管理/动作帧通过 mac80211 正常 TX 路径发送并返回 TX status；
 - `w1_txdesc.c` 过渡复用 legacy `wifi_hal_txdesc.c`。
 
 阶段 B 实机验收（2026-12-19）：
@@ -263,10 +264,17 @@ SDIO RX -> W1 RX descriptor
 - 安全性：阶段 B 明确采用 mac80211 软件加密路径（`set_key` 返回 `-EOPNOTSUPP`），WPA2-PSK/CCMP 在 2.4G/5G 均通过；W1 硬件 CAM 映射暂缓。
 - BT 共存：WiFi 活动期间 `hci0` 保持工作。
 
+阶段 C 实机验收（2026-12-19）：
+
+- 2.4 GHz HT20 AP：`wpa_supplicant` AP mode（WPA2-PSK/CCMP，channel 6）启动，host client 成功认证/关联/EAPOL，`authorized: yes`、`associated: yes`，TX MCS7 short GI 72.2 Mbps；20 x 1400 字节 ping 0% 丢包；station join/leave 触发`RegStaID_CMD`/`UnRegStaID_CMD` 与 beacon/TIM 更新；AP stop 时 beacon disable 正常。
+- Beacon：`iw dev ap0 ap start` 写入的精简 beacon 在 host 扫描中被发现（channel 6，带 TIM）；AP 启动需在 W1 `CHANNEL_SWITCH_CMD` 中设置 `res[0]=1`（soft-AP bit），否则 firmware 不发送 beacon。
+- ROC/P2P：`iw dev wlan0 offchannel 2437 1000` 触发 ROC start/expired；5000 ms ROC 中 `ip link set wlan0 down` 触发 ROC cancelled；P2P-device 接口可创建；P2P-client/P2P-GO/P2P-device 接口模式已广告；管理帧（auth/assoc/probe response/deauth）经 mac80211 TX 路径发送并返回 TX status。
+- BT 共存：AP 活动期间 `hci0` 保持 UP RUNNING PSCAN。
+
 尚未实现/未验证：
 
-- VHT capability、HT LDPC/STBC 广告、A-MPDU、AP/P2P、`mgmt_tx`/remain-on-channel、硬件 CAM 加密、省电与 suspend/resume；
-- Deauth/Action 帧显式验证、`configure_filter` 固件 RX filter 映射；
+- VHT capability、HT LDPC/STBC 广告、A-MPDU、硬件 CAM 加密、省电与 suspend/resume；
+- 完整 P2P GO/client 流程（NoA/OPPPS）、Deauth/Action 帧显式单独验证、`configure_filter` 固件 RX filter 映射；
 - 不能与 legacy `vlsicomm.ko` 同时加载；测试时需通过 `options vlsicomm wifi_init_disable=1` 禁用 legacy WiFi 初始化，再加载 `mac80211` 与 `aml_w1_mac80211.ko`。
 
 ---
