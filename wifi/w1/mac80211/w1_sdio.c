@@ -17,6 +17,7 @@
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/mmc/host.h>
+#include <linux/jiffies.h>
 
 #include "w1_internal.h"
 #include "wifi_hal_com.h"
@@ -37,6 +38,18 @@ static const struct w1_sdio_bus_ops *w1_sdio_ops(void)
 	if (!w1_bus)
 		w1_bus = w1_get_sdio_bus_ops();
 	return w1_bus;
+}
+
+unsigned int w1_sdio_rx_align(unsigned int len)
+{
+	struct sdio_func *func;
+
+	if (!w1_sdio_ops())
+		return len;
+	func = w1_sdio_ops()->get_func(SDIO_FUNC6);
+	if (!func || !func->card)
+		return len;
+	return sdio_align_size(func, len);
 }
 
 static enum irqreturn w1_irq_primary(int irq, void *data)
@@ -103,6 +116,36 @@ static irqreturn_t w1_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 
 	status = hif->hif_ops.hi_read_word(RG_WIFI_IF_HOST_IRQ_ST);
+	if (w1_health) {
+		static unsigned long next_log;
+
+		if (time_after(jiffies, next_log)) {
+			struct tx_complete_status *txc = w1->tx_status_buf;
+			u32 fwframe = 0, fwpage = 0;
+
+			if (txc && hif->hw_config.txcompleteaddress) {
+				hif->hif_ops.hi_read_sram(
+					(unsigned char *)txc,
+					(unsigned char *)(SYS_TYPE)
+					hif->hw_config.txcompleteaddress,
+					sizeof(*txc));
+				fwframe = txc->txdoneframecounter;
+				fwpage = txc->txpagecounter;
+			}
+
+			next_log = jiffies + 2 * HZ;
+			pr_info("aml_w1: health irq=%08x rxptr=%u rxhost=%u fdh=%u fdt=%u infl=%u free=%u qlen=%u done=%u pagedone=%u off=%u fwev=%u fwf=%u fwp=%u\n",
+				status,
+				(status & FW_RX_PTR_MASK) >> FW_RX_PTR_OFFSET,
+				w1->rx_host_offset,
+				hif->rx_fifo.FDH, hif->rx_fifo.FDT,
+				w1->tx_inflight, w1->tx_page_free,
+				skb_queue_len(&w1->tx_queue),
+				w1->tx_done_counter, w1->tx_page_done_counter,
+				w1->tx_page_offset, w1->fw_event_counter,
+				fwframe, fwpage);
+		}
+	}
 	if (!status)
 		goto clear;
 

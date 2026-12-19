@@ -42,7 +42,7 @@ Tested on CoreELEC 22 (kernel 5.15, W1 combo), with the legacy `vlsicomm` stack 
 - Static IPv4 + `ping`: 20 pings @0.1 s: 0% loss; 50 x 1400-byte pings @0.1 s at 54 Mbps: 0% loss, 4 tx retries, 0 tx failed; signal about -57 dBm.
 - BT coexistence: `hci0` stayed `UP RUNNING PSCAN` during WiFi association/scan; `hcitool scan --flush` worked; no BT errors observed.
 - Module unload/reload (`wlan0` down, `rmmod aml_w1_mac80211`) repeated cleanly.
-- Driver diagnostics: module parameter `w1_debug=1` logs TX/RX frames, rates, and TX completion status.
+- Driver diagnostics: module parameter `w1_debug=1` logs TX/RX frames, rates, and TX completion status; `w1_health=1` logs 2-second periodic IRQ/RX/TX/firmware-counter health lines and RX parse-reset warnings.
 
 Bring-up findings recorded for future work:
 
@@ -75,7 +75,7 @@ Bring-up findings recorded for future work:
 
 ## Stage-D hardware verification (2026-12-19)
 
-- **A-MPDU / Block Ack**: mac80211 TX BA and RX BA sessions were established (`ampdu tx start`, `ampdu rx start`, `addba` logs), and A-MPDU aggregates with `n=1..4` returned `TX_DESCRIPTOR_STATUS_OK` (`status=1`) in debug runs. A 4 MB and 16 MB TCP transfer in each direction between W1 AP (`W1TEST`, 2.4 GHz HT20, WPA2-PSK/CCMP) and a Linux host produced identical MD5 checksums (`device→host` and `host→device`), with ping continuing at 0% loss. Limiting aggregates to 6 MPDUs avoids a W1 firmware hang observed with larger aggregate bursts under sustained high-throughput traffic.
+- **A-MPDU / Block Ack**: mac80211 TX BA and RX BA sessions were established (`ampdu tx start`, `ampdu rx start`, `addba` logs), and A-MPDU aggregates with `n=1..4` returned `TX_DESCRIPTOR_STATUS_OK` (`status=1`) in debug runs. A 4 MB and 16 MB TCP transfer in each direction between W1 AP (`W1TEST`, 2.4 GHz HT20, WPA2-PSK/CCMP) and a Linux host produced identical MD5 checksums (`device→host` and `host→device`), with ping continuing at 0% loss. Limiting aggregates to 6 MPDUs avoids larger aggregate bursts under sustained high-throughput traffic; see the sustained-transfer follow-up below for the later A-MPDU sub-descriptor stride fix.
 - **STA power save**: W1 STA on `SOTUX-IoT` (2.4 GHz, WPA2-PSK/CCMP); `iw dev wlan0 set power_save on` logged `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE` transitions and host pings to the device completed 10/10 with 0% loss while power save was enabled; beacons and reboot/assoc traffic stayed functional.
 - **WoWLAN**: `iw phy phyX wowlan enable magic-packet disconnect` succeeded and showed the enabled triggers; `.set_wakeup` was invoked. The full system suspend/resume wake-source path was not exercised in the automated session (requires a real suspend/wake event), but the WoW command, pattern, pointer-resync and shared SDIO PM callbacks are implemented.
 - **Regression**: W1 AP with `w1_debug=0` remained associated and beaconing during bidirectional bulk traffic; BT `hci0` stayed `UP RUNNING PSCAN` with no BT errors; module unload/reload succeeded cleanly.
@@ -115,6 +115,18 @@ Bring-up findings recorded for future work:
   - Fixed VHT-MCS4 (`iw dev wlan0 set bitrates vht-mcs-5 1:4 sgi-5`): UDP 88.6 Mbit/s, 0% loss; TCP 78 Mbit/s sender / 72.9 Mbit/s receiver with 0 TCP retransmits.
   - Host-to-box TCP (box RX) in the same setup: ~112-114 Mbit/s.
 - **Limitation**: higher VHT MCS (8/9) have high hardware retry/PER on this AP/link; minstrel may still probe them and cause TCP throughput variation, while fixed MCS4 is the most reliable high-throughput setting. The W1 SDIO TX pipeline saturates around 90 Mbit/s UDP in these tests.
+
+## Sustained-transfer / SFTP stability follow-up (2026-12-19)
+
+- **Symptom**: host wired (WiFi off) -> box STA over `SOTUX-AP` (5 GHz VHT80, WPA2-CCMP, Ethernet unplugged), 600 MB SFTP upload dropped from >10 MB/s to ~10 KiB/s and stalled; subsequently the link disconnected with `CTRL-EVENT-BEACON-LOSS`, local disconnect reason 4, and auth timeouts. Reproduced deterministically with `sftp` (512 MB chunked file) both to `/dev/null` and to `/storage`, typically after 12-50 MB, while `dd | ssh ... 'cat > /dev/null'` could sustain 2 GB.
+- **W1 wedge signature**: `w1_health=1` showed host TX inflight slots pinned at 16, `done`/`pagedone` frozen, and firmware SRAM `txdoneframecounter`/`txpagecounter` (`fwf`/`fwp`) frozen as well while firmware event type 4 continued; `w1_irq_thread` stopped seeing `TX_OK`/`RX_OK` and the RX pointer stopped advancing. Disabling Bluetooth did not change the failure; limiting TX to non-aggregated or single-MPDU A-MPDU (`max_agg=1`) allowed a 512 MB SFTP upload to complete, isolating the issue to multi-MPDU A-MPDU TX.
+- **Root cause 1 - A-MPDU sub-descriptor stride**: `w1_tx_send_frames()` placed each MPDU at `page_num * PAGE_LEN` bytes in the combined SDIO FUNC4 buffer. `page_num` comes from `hal_calc_mpdu_page()` (W1 per-page headers) and is one page larger than the SDIO block stride `ALIGN(frame_len + HI_TXDESC_DATAOFFSET, PAGE_LEN)` for frame lengths 401-408, 901-920, 1401-1432 and 1901-1944 bytes. When such a frame appeared inside a multi-MPDU aggregate, the following sub-descriptor was written at the wrong offset, corrupting the firmware descriptor stream and wedging TX. Fixed by using the legacy `ALIGN(frame_len + HI_TXDESC_DATAOFFSET, PAGE_LEN)` stride for buffer size/offsets while keeping `page_num` for page accounting, `aggr_page_num` and `tx_page_offset`. The 6-MPDU aggregate cap is retained.
+- **Root cause 2 - RX FIFO wrap alignment**: `w1_rx_irq()` now matches legacy `hi_soft_rx_irq()`: when a FUNC6 read reaches `rx_fifo.FDN`, read only `host_remain`, compute SDIO block padding via `sdio_align_size()`, copy the wrapper bytes from `FDB + FDN` to `FDB`, advance `FDT`/`rx_host_offset` by the aligned length, and publish `FDH`/`FDT` after the loop. This keeps the software RX pointer aligned with hardware auto-updated `RDPTR` (`SDIO_UPDATE_HOST_RDPTR=1`) across host FIFO wraps under sustained RX load; 2 GB `dd | ssh` + concurrent scans had previously failed at ~1.15 GB with the same wedged signature and passed after the fix.
+- **Validation** (BT blocked during isolation unless noted; box Ethernet used only for management):
+  - 512 MB and 2 GB SFTP uploads to `/dev/null` with default 6-MPDU aggregation: pass, ~11.2 MB/s, link remained associated.
+  - 2 GB SFTP upload to `/storage` (SD card): pass, file size 2147483648 bytes, ~10.6 MB/s, no BEACON-LOSS/auth timeout/RX parse reset.
+  - 512 MB SFTP with Bluetooth enabled (`hci0` UP RUNNING) and five concurrent `iw dev wlan0 scan` runs: link stayed associated; short 128 MB SFTP with BT enabled returned RC=0.
+- **Diagnostics**: `w1_health=1` periodic line reports IRQ status, FW RX pointer vs `rxhost`, RX FIFO head/tail, TX inflight/free pages, TX queue length, host completion/page counters, `tx_page_offset`, FW event counter and firmware completion/page counters (`fwf`/`fwp`).
 
 ## Remaining hardware/OS limitations and unverified items
 

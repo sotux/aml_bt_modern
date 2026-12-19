@@ -315,6 +315,18 @@ SDIO RX -> W1 RX descriptor
 - 测试结果（盒子→host）：修正前约 20-24 Mbit/s TCP、~23 Mbit/s UDP；修正后默认 minstrel 安静时段 UDP ~80 Mbit/s（10 s 持续约 70 Mbit/s）、TCP ~68-72 Mbit/s（长测随信道重传波动 27-68 Mbit/s）；固定 VHT-MCS4（`iw dev wlan0 set bitrates vht-mcs-5 1:4 sgi-5`）UDP 88.6 Mbit/s/0% loss、TCP 78/72.9 Mbit/s/0 TCP retrans；host→盒子 TCP ~112-114 Mbit/s。
 - 限制：该 AP 链路上 VHT MCS8/9 硬件重传/PER 偏高，minstrel 会周期探测高 MCS 导致 TCP 波动；固定 MCS4 最稳定。W1 TX 管线在本次测试中 UDP 饱和约 90 Mbit/s。AP 模式本次未重新跑吞吐，但共用同一 TX 完成/聚合路径。
 
+阶段 I（持续传输/SFTP 稳定性修正）实机验收（2026-12-19）：
+
+- 现象：host 有线、盒子 STA 无线（`SOTUX-AP` 5 GHz VHT80、WPA2-CCMP、网线拔掉）下，600 MB SFTP 上传从 >10 MB/s 掉到约 10 KiB/s 并停顿，随后出现 `CTRL-EVENT-BEACON-LOSS`、本地 reason=4 断连和认证超时。用 `sftp`（512 MB 文件）上传到 `/dev/null` 和 `/storage` 均可在 12-50 MB 内稳定复现，而 `dd | ssh ... 'cat > /dev/null'` 曾可持续 2 GB。
+- W1 卡死特征：`w1_health=1` 显示 host `tx_inflight=16`、`done/pagedone` 冻结，同时固件 SRAM 的 `txdoneframecounter/txpagecounter`（`fwf/fwp`）也冻结，仅固件事件 type 4 继续；IRQ 不再出现 `TX_OK/RX_OK`，RX 指针不再前进。关闭蓝牙不影响复现；禁用聚合或仅单 MPDU A-MPDU（`max_agg=1`）时 512 MB SFTP 可完成，定位到多 MPDU A-MPDU TX。
+- 根因 1（A-MPDU 子描述符步长）：`w1_tx_send_frames()` 原先按 `page_num * PAGE_LEN` 在 SDIO FUNC4 缓冲区中排列每个 MPDU。`page_num` 来自 `hal_calc_mpdu_page()`（包含 W1 每页头部开销），对 401-408、901-920、1401-1432、1901-1944 字节等帧长会比 SDIO 块步长 `ALIGN(frame_len + HI_TXDESC_DATAOFFSET, PAGE_LEN)` 多一页；当这类帧出现在多 MPDU 聚合中时，后续子描述符写到错误偏移，破坏固件描述符流并卡死 TX。修正为按 legacy `hi_sdio_setup_scat_data()` 的 `ALIGN(frame_len + HI_TXDESC_DATAOFFSET, PAGE_LEN)` 计算缓冲区大小和子描述符偏移，同时 `page_num` 仍用于页释放、`aggr_page_num` 和 `tx_page_offset`；保留 6 MPDU 聚合上限。
+- 根因 2（RX FIFO 回绕对齐）：`w1_rx_irq()` 对齐 legacy `hi_soft_rx_irq()`：当 FUNC6 读取到达 `rx_fifo.FDN` 时只读 `host_remain`，用 `sdio_align_size()` 计算 SDIO 块填充，将 `FDB + FDN` 处的 wrapper 字节复制到 `FDB`，按对齐后长度推进 `FDT`/`rx_host_offset`，循环结束再发布 `FDH/FDT`。这样在 `SDIO_UPDATE_HOST_RDPTR=1` 下保持软件 RX 指针与硬件自动更新的 RDPTR 在 host FIFO 回绕时一致；此前 2 GB `dd | ssh` + 并发扫描在约 1.15 GB 处失败的卡死特征在加入该修复后消失。
+- 验收结果（隔离时 `rfkill block bluetooth`，盒子有线仅用于管理）：
+  - 512 MB 与 2 GB SFTP 上传到 `/dev/null`（默认 6-MPDU 聚合）：通过，约 11.2 MB/s，链路保持关联。
+  - 2 GB SFTP 上传到 `/storage`（SD 卡）：通过，文件完整 2147483648 字节，约 10.6 MB/s，无 BEACON-LOSS/认证超时/RX parse reset。
+  - 蓝牙开启（`hci0` UP RUNNING）且 512 MB SFTP 期间并发 5 次 `iw dev wlan0 scan`：链路保持关联；蓝牙开启下 128 MB SFTP 返回 RC=0。
+- 诊断参数：`w1_health=1` 每 2 秒输出 IRQ 状态、FW RX 指针与 `rxhost`、RX FIFO 头尾、TX inflight/free pages、TX 队列长度、host 完成/页计数、`tx_page_offset`、FW 事件计数及固件完成/页计数（`fwf/fwp`），并在 RX 解析异常时打印 `rx parse reset` 警告。
+
 尚未实现/未验证（硬件/OS 限制与剩余项）：
 
 - W1 硬件/固件限制：FCS/PLCP 错误上报（RX descriptor 无字段且固件剥离 FCS）；1x1 硬件不支持 TX STBC/DCM、VHT160/80+80、beamforming、2x2 MIMO；无 host-visible RX filter 命令/寄存器；BT 共存仅保留共享 SDIO/PMU 回调和 `COEXIST_CMD`，未额外调优；

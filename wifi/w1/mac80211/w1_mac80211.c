@@ -25,6 +25,10 @@ unsigned int w1_debug;
 module_param(w1_debug, uint, 0644);
 MODULE_PARM_DESC(w1_debug, "Enable verbose TX/RX debug logging");
 
+unsigned int w1_health;
+module_param(w1_health, uint, 0644);
+MODULE_PARM_DESC(w1_health, "Periodic W1 IRQ/TX/RX health logging");
+
 static struct ieee80211_channel w1_2ghz_channels[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1, .max_power = 20 },
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2, .max_power = 20 },

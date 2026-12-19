@@ -299,22 +299,31 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 	struct hw_interface *hif = w1->hif;
 	int total_pages = 0;
 	int total_aggr_len = 0;
-	int total_bytes;
+	int total_bytes = 0;
 	int offset = 0;
 	u8 *buf;
 	struct hi_tx_desc *first_desc = NULL;
 	int i;
 	int ret;
 
-	for (i = 0; i < n; i++)
+	/* Match legacy hi_sdio_setup_scat_data(): each MPDU occupies
+	 * ALIGN(frame_len + HI_TXDESC_DATAOFFSET, PAGE_LEN) bytes in the
+	 * SDIO FUNC4 stream.  page_num accounts for W1 per-page headers and
+	 * can be one page larger for some lengths (e.g. 401-408 bytes), so
+	 * using page_num * PAGE_LEN as the sub-descriptor stride corrupts
+	 * following A-MPDU descriptors and wedges the firmware TX path.
+	 */
+	for (i = 0; i < n; i++) {
 		total_pages += infos[i].page_num;
+		total_bytes += ALIGN(infos[i].frame_len + HI_TXDESC_DATAOFFSET,
+				     PAGE_LEN);
+	}
 	if (ampdu)
 		total_aggr_len = w1_tx_calc_aggr_len(infos, n);
 	else
 		total_aggr_len = infos[0].frame_len + infos[0].crypto_len +
 				FCS_LEN;
 
-	total_bytes = total_pages * PAGE_LEN;
 	buf = kzalloc(total_bytes, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
@@ -416,7 +425,8 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 				fi->hw_rate, fi->bw, fi->encrypt_type, fi->key_id,
 				fi->page_num, total_pages);
 
-		offset += fi->page_num * PAGE_LEN;
+		offset += ALIGN(fi->frame_len + HI_TXDESC_DATAOFFSET,
+				PAGE_LEN);
 	}
 
 	mutex_lock(&w1->io_lock);

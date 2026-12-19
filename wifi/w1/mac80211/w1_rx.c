@@ -167,22 +167,38 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 		return;
 
 	remain = rx_total_len;
+	fdt = fifo->FDT;
 	while (remain) {
-		u32 host_remain = fifo->FDN - fifo->FDT;
-		u32 read_len = min(remain, host_remain);
+		u32 host_remain = fifo->FDN - fdt;
+		u32 read_len;
+		u32 wrapper = 0;
 
-		if (read_len > READ_LEN_PER_ONCE)
-			read_len = READ_LEN_PER_ONCE;
+		read_len = (remain > READ_LEN_PER_ONCE) ?
+			   READ_LEN_PER_ONCE : remain;
+		if (read_len >= host_remain) {
+			read_len = host_remain;
+			wrapper = w1_sdio_rx_align(read_len) - read_len;
+		}
 
-		hif->hif_ops.hi_rcv_frame((unsigned char *)fifo->FDB + fifo->FDT,
+		hif->hif_ops.hi_rcv_frame((unsigned char *)fifo->FDB + fdt,
 					  (unsigned char *)(SYS_TYPE)w1->rx_host_offset,
 					  read_len);
 
-		fifo->FDT = CIRCLE_Addition2(fifo->FDT, read_len, fifo->FDN);
+		if (wrapper > 0) {
+			if (wrapper > remain - read_len)
+				wrapper = remain - read_len;
+			memcpy(fifo->FDB,
+			       (unsigned char *)fifo->FDB + fifo->FDN,
+			       wrapper);
+			read_len += wrapper;
+		}
+
+		fdt = CIRCLE_Addition2(fdt, read_len, fifo->FDN);
 		w1->rx_host_offset = CIRCLE_Addition2(w1->rx_host_offset,
 						      read_len, rxmax);
 		remain -= read_len;
 	}
+	fifo->FDT = fdt;
 
 	fdh = fifo->FDH;
 	fdt = fifo->FDT;
@@ -213,6 +229,10 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 		aligned_len = ALIGN(frame_len, 4);
 
 		if (rxd.RxLength == 0 || aligned_len > total_len) {
+			if (w1_health)
+				pr_warn("aml_w1: rx parse reset fdh=%u fdt=%u total=%u rxlen=%u upload=%u\n",
+					fdh, fdt, total_len, rxd.RxLength,
+					rxd.upload2host_flag);
 			fdh = fdt;
 			break;
 		}

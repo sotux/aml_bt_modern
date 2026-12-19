@@ -122,6 +122,7 @@ struct w1_dev {
 
 extern struct w1_dev *w1_global;
 extern unsigned int w1_debug;
+extern unsigned int w1_health;
 
 int w1_hw_probe(struct w1_dev *w1, struct device *dev);
 void w1_hw_remove(struct w1_dev *w1);
@@ -207,6 +208,7 @@ void w1_tx_resume_sync(struct w1_dev *w1);
 void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr);
 void w1_rx_flush(struct w1_dev *w1);
 
+unsigned int w1_sdio_rx_align(unsigned int len);
 int w1_irq_setup(struct w1_dev *w1);
 void w1_irq_teardown(struct w1_dev *w1);
 
