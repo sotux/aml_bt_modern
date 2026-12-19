@@ -414,8 +414,8 @@ aml_bt_modern/
 │   ├── w2_bt_fw_uart.bin, w2_bt_fw_usb.bin
 │   ├── w2l_bt_15p4_fw_uart.bin, w2l_bt_15p4_fw_usb.bin
 │   └── btd, btiw
-├── tools/（phase3/phase4 检查脚本）
-└── docs/（含 LEGACY_* 参考文档）
+├── wifi/w1/（aml_sdio.ko + aml_w1_mac80211.ko）
+└── docs/（含 LEGACY_* 参考文档与 WiFi/固件分析文档）
 ```
 
 ---

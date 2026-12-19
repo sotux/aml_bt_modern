@@ -17,7 +17,7 @@
 
 ### 当前状态
 
-- 代码结构：core / transport / platform / firmware / tools / docs 已建立，`Kbuild` 将各源文件编译为独立模块（总源码约 10k 行 C/H）。
+- 代码结构：core / transport / platform / firmware / wifi / docs 已建立，`Kbuild` 将各源文件编译为独立模块（总源码约 10k 行 C/H）。
 - 已完成的关键对齐：
   - 固件解析为真实裸头（W1/W2/W2L 8 字节；W1U 12 字节+ADD；W2L ROM 384K），固件名按平台完整选择；
   - 传输架构：**只有 USB 使用内核 HCI + CBW/SRAM rings**；W1/W1U/W2/W2L SDIO 与 W2 PCIe 只做电源/AON/RC list/GPIO/PM 侧带，HCI 与固件下载走 UART；已移除虚构的 SDIO/PCIe HCI ring 与固件下载路径；
@@ -27,7 +27,7 @@
   - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
   - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee`、`aml_rclist`/`bt_logctrl`；UART `HCI_15P4_PKT` 分帧分流；
   - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，支持 `br_only_addrs` 静态按地址禁用 EDR，以及 `auto_br_only` 自动检测 completion 停顿并原地降级该地址为 BR-only（ECH-E9 音箱自动降级，QCY/Redmi 耳机保持 EDR），实测播放稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
-- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（Stage A–E 完成，STA/AP/P2P/A-MPDU/PS/WoWLAN 已在 W1 实机验证），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已在 Stage E 移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md) 和 [docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md)。
+- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（STA/AP/P2P、HT/VHT80、WPA2/WEP/TKIP/PMF、A-MPDU、PS、WoL/ARP agent 映射等已实现并完成实机验证），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)、[docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
   - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
@@ -104,9 +104,8 @@ aml_bt_modern/
 │   ├── w2l_bt_15p4_fw_uart.bin, w2l_bt_15p4_fw_usb.bin
 │   └── btd, btiw
 ├── wifi/
-│   └── w1/（已从 w1-aml 移植；W2 WiFi 未移植且暂不移植）
-├── tools/（phase3/phase4 检查脚本）
-└── docs/（核心文档 + LEGACY_* 旧驱动参考文档 + WIFI_PORTING_STATUS.md）
+│   └── w1/（aml_sdio.ko + aml_w1_mac80211.ko；W2 WiFi 未移植且暂不移植）
+└── docs/（核心文档 + LEGACY_* 旧驱动参考文档 + WiFi/固件分析文档）
 ```
 
 ---
@@ -133,6 +132,10 @@ aml_bt_modern/
 | [docs/TESTING.md](./docs/TESTING.md) | 测试指南 |
 | [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) | 故障排查 |
 | [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md) | WiFi 移植现状（W1 已移植、W2 未移植/暂不移植） |
+| [docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 重构方案与阶段验收记录 |
+| [wifi/w1/mac80211/CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md) | W1 mac80211 能力、实机验证和限制 |
+| [docs/W1_FIRMWARE_REVERSE.md](./docs/W1_FIRMWARE_REVERSE.md) | W1 蓝牙固件逆向分析 |
+| [docs/W1_WIFI_DRIVER_ANALYSIS.md](./docs/W1_WIFI_DRIVER_ANALYSIS.md) | 旧 W1 WiFi 驱动分析基线 |
 | [docs/INDEX.md](./docs/INDEX.md) | 文档索引（含旧驱动参考文档清单） |
 | [docs/LEGACY_*.md](./docs/INDEX.md) | 旧驱动源码分析：上电时序、固件加载、USB/SDIO/UART 传输、HCI/PM、现代映射 |
 

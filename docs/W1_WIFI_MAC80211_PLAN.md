@@ -15,7 +15,7 @@
 
 主要依据：
 
-- 现有 W1 驱动已经有 `cfg80211_ops`（[wifi_cfg80211.c](../wifi/w1/vmac/wifi_cfg80211.c)），但内部自带 `wifi_mac_*`、`rc80211_minstrel*`、聚合调度、加解密、P2P、省电和接口管理；
+- 现有 W1 驱动已经有 `cfg80211_ops`（原 `wifi_cfg80211.c`，已在 Stage E 删除），但内部自带 `wifi_mac_*`、`rc80211_minstrel*`、聚合调度、加解密、P2P、省电和接口管理；
 - W1 的 SDIO/HAL 已经能收发携带 802.11 帧的 TX/RX descriptor；
 - W1 固件和 RF 配置已有明确的下载、校准和寄存器访问路径；
 - 但 W1 的 firmware 命令协议、TX descriptor、STA/CAM key 表、A-MPDU 机制是私有格式，需要做映射和实机验证。

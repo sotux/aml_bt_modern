@@ -52,9 +52,8 @@
 | `transport/pci/` | W2-only PCIe 侧带 + UART HCI 启动 |
 | `platform/` | 平台识别与配置；不要依赖其虚构 MMIO 模型 |
 | `firmware/` | 固件名称选择、裸头解析、`aml_bt.conf` 与固件文件 |
-| `wifi/w1/` | W1 WiFi：`vmac/` 仅保留共享 SDIO/PMU 层（`aml_sdio.ko`）、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 与 RF 配置；`mac80211/` 是实机验证的 `aml_w1_mac80211.ko`（Stage A–E）；旧 `vlsicomm` 栈已删除；W2 WiFi 未移植且暂不移植 |
-| `docs/` | 架构、实现、测试、排障、旧驱动分析与映射文档 |
-| `tools/` | 验证脚本 |
+| `wifi/w1/` | W1 WiFi：`vmac/` 仅保留共享 SDIO/PMU 层（`aml_sdio.ko`）、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 与 RF 配置；`mac80211/` 是实机验证的 `aml_w1_mac80211.ko`（HT/VHT80、WPA2/WEP/TKIP/PMF、P2P、A-MPDU、PS/WoWLAN 等）；旧 `vlsicomm` 栈已删除；W2 WiFi 未移植且暂不移植 |
+| `docs/` | 架构、实现、测试、排障、旧驱动分析与 WiFi/固件分析文档 |
 
 `Kbuild` 中每个 `.c` 编译为独立模块。新增文件时同步更新 `Kbuild` 与文档。
 

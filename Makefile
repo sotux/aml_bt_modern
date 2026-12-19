@@ -23,10 +23,6 @@ FIRMWARE_SRCS := firmware/aml_bt_firmware.c
 ALL_SRCS := $(CORE_SRCS) $(TRANSPORT_SRCS) $(PLATFORM_SRCS) $(FIRMWARE_SRCS)
 ALL_HEADERS := $(shell find core platform firmware -name "*.h" 2>/dev/null)
 
-# Phase 3 sources for syntax check
-PHASE3_SRCS := $(PLATFORM_SRCS) $(FIRMWARE_SRCS)
-PHASE3_HEADERS := platform/aml_bt_platform.h firmware/aml_bt_firmware.h
-
 # Default target
 .PHONY: all
 all: modules
@@ -81,8 +77,6 @@ help:
 	@echo "  make clean            - Clean build artifacts"
 	@echo "  make config           - Show build configuration"
 	@echo "  make check_kernel     - Verify kernel headers"
-	@echo "  make check-phase3     - Verify Phase 3 (platform & firmware) syntax"
-	@echo "  make build-phase3     - Compile Phase 3 object files"
 	@echo ""
 	@echo "Variables:"
 	@echo "  KERNEL_SRC=path       - Path to kernel source (default: /lib/modules/\$(uname -r)/build)"
@@ -93,12 +87,6 @@ help:
 	@echo "  make                  # Build with default kernel"
 	@echo "  make KERNEL_SRC=/path/to/kernel-5.15  # Specific kernel"
 	@echo "  make ARCH=arm CROSS_COMPILE=arm-linux-"  # Cross-compile"
-
-# Phase 3 Validation
-.PHONY: check-phase3
-check-phase3:
-	@echo "=== Phase 3 Compilation Verification ==="
-	@./check_phase3.sh
 
 .PHONY: tags
 tags:
