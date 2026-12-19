@@ -64,7 +64,7 @@
 
 ### 1.2 WiFi 驱动栈现状（蓝牙之外）
 
-- `wifi/w1/`：已从 `w1-aml/project_w1` 复制并适配，构建产物为 `aml_sdio.ko` 与 `vlsicomm.ko`。
+- `wifi/w1/`：W1 WiFi Stage A–E 完成；`w1/vmac` 仅保留共享 SDIO/PMU 驱动 `aml_sdio.ko` 与 HAL 头文件/TX descriptor 复用文件，WiFi 协议栈由 `w1/mac80211` 的 `aml_w1_mac80211.ko` 提供；旧 `vlsicomm` 栈已删除。
 - `wifi/w2/`：**尚未移植**。旧 W2 WiFi 位于 `w2-aml/aml_drv`（fullmac + `aml_bus`，支持 SDIO/USB/PCIe，生成 `w2.ko`/`w2_comm.ko`），架构与 W1 vmac 不同；W2 WiFi 当前明确暂不移植。
 - 因此，目前蓝牙驱动中涉及“WiFi 公共驱动协同”的接口（`bus_suspend_cnt`、WiFi alive/ops 等）主要按旧驱动协议预留，尚未与 W2 WiFi 驱动联调。
 - 完整现状与后续移植清单见 [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)。

@@ -203,6 +203,8 @@ aml_bt: RX ring offsets: type r=0 w=..., event r=0 w=..., data r=0 w=...
 
 ### W1 模块 hci0 DOWN / BD Address 00:00:00:00:00:00 (HCI 实际走 UART)
 
+> 注（2026-12-19）：W1 WiFi 已切换为 mac80211 驱动，旧 `vlsicomm` 及 `bt_coexist`/`wifi_radio_disable`/`wifi_init_disable` 参数已在 Stage E 移除；本节涉及这些参数的段落为历史排查记录。
+
 **症状**: 模块探测成功但蓝牙不可用：无 hci0，或（旧实现误把 SDIO 注册为 HCI 时）`hciconfig -a` 显示 `Bus: SDIO`、BD Address 全 0、`DOWN`：
 
 ```

@@ -1,4 +1,4 @@
-# W1 WiFi mac80211 Stage-A/B/C/D Capability Matrix
+# W1 WiFi mac80211 Stage-A/B/C/D/E Capability Matrix
 
 > Date: 2026-12-19
 > Status: Stage A PoC, Stage B, Stage C and Stage D **verified on W1 hardware**: STA/AP on 2.4 GHz/5 GHz HT20/HT40 with WPA2-PSK/CCMP, mac80211 SW crypto, WMM/RTS/CTS/short-preamble/retry config, TX ACK status, AP/P2P ROC and P2P device; Stage D adds A-MPDU/Block Ack (TX and RX), mac80211 PS and WoWLAN mapping with shared SDIO GPL bus ops; BT `hci0` stays up while WiFi is active.
@@ -34,7 +34,7 @@
 
 ## Stage-A hardware verification (2026-12-19)
 
-Tested on CoreELEC 22 (kernel 5.15, W1 combo), with legacy `vlsicomm` disabled via `options vlsicomm wifi_init_disable=1` and only `mac80211` + `aml_w1_mac80211.ko` driving W1 WiFi:
+Tested on CoreELEC 22 (kernel 5.15, W1 combo), with the legacy `vlsicomm` stack subsequently removed in Stage E and only `mac80211` + `aml_w1_mac80211.ko` driving W1 WiFi:
 
 - `iw dev wlan0 scan`: SOTUX-AP on 5 GHz (channels 40/60) and beacons across 2.4/5 GHz received.
 - `wpa_supplicant` WPA2-PSK/CCMP: auth, assoc, EAPOL key negotiation, `authorized: yes`, `associated: yes`.
@@ -45,7 +45,6 @@ Tested on CoreELEC 22 (kernel 5.15, W1 combo), with legacy `vlsicomm` disabled v
 
 Bring-up findings recorded for future work:
 
-- Loading both `vlsicomm.ko` and `aml_w1_mac80211.ko` is unsupported; use the legacy module's `wifi_init_disable=1` option (or remove legacy init) when testing the new module.
 - `cfg80211_get_drvinfo` panics from ethtool if `wiphy->dev.parent` is NULL; `SET_IEEE80211_DEV(hw, w1->dev)` is required before registration.
 - W1 RX reports protected unicast/multicast frames with `keymiss_err=1` and `decrypt=0` when no CAM key is installed; these frames must reach mac80211 software decryption. Dropping only `mic_err || icv_err` works for CCMP data.
 - Without the DPD memory table, high-rate TX (>=18 Mbps) fails with `TX_DESCRIPTOR_STATUS_AGED`; transmitting small frames would hide this. Keep DPD download/connect-event handling.
@@ -79,6 +78,7 @@ Bring-up findings recorded for future work:
 - **STA power save**: W1 STA on `SOTUX-IoT` (2.4 GHz, WPA2-PSK/CCMP); `iw dev wlan0 set power_save on` logged `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE` transitions and host pings to the device completed 10/10 with 0% loss while power save was enabled; beacons and reboot/assoc traffic stayed functional.
 - **WoWLAN**: `iw phy phyX wowlan enable magic-packet disconnect` succeeded and showed the enabled triggers; `.set_wakeup` was invoked. The full system suspend/resume wake-source path was not exercised in the automated session (requires a real suspend/wake event), but the WoW command, pattern, pointer-resync and shared SDIO PM callbacks are implemented.
 - **Regression**: W1 AP with `w1_debug=0` remained associated and beaconing during bidirectional bulk traffic; BT `hci0` stayed `UP RUNNING PSCAN` with no BT errors; module unload/reload succeeded cleanly.
+- **Stage E cleanup**: removed legacy `vlsicomm` sources (`wifi_mac_*.c`, old `wifi_cfg80211.c`, `rc80211_minstrel*`, legacy `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`wifi_crypto`, Android/old-kernel helpers and old `vmac1` hack). `aml_sdio.ko` and `aml_w1_mac80211.ko` build from the remaining shared headers/SDIO/TX-descriptor files, and CoreELEC `package.mk` builds and installs both modules.
 
 ## Not implemented yet
 
@@ -93,25 +93,23 @@ Bring-up findings recorded for future work:
 
 ## Build
 
-The new module is intentionally **not** built by CoreELEC `package.mk` yet; the legacy `vlsicomm` driver remains the default image path.
+Stage E removed the legacy `vlsicomm` WiFi stack. CoreELEC `package.mk` now builds the shared `aml_sdio.ko` module and `aml_w1_mac80211.ko`; `modules-load.d` loads `wifi_dummy`, `aml_sdio` and `aml_w1_mac80211`, and `modprobe.d` expresses the `wifi_dummy`/`aml_sdio` soft dependency. `wifi/w1/vmac/` retains only the shared SDIO/PMU implementation, the shared HAL headers, `wifi_hal_txdesc.c` and RF/config files needed by the new driver.
 
 ```bash
 cd /home/zheng/projects/coreelec/aml_bt_modern
 B=/home/zheng/projects/coreelec/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22
 K=$(ls -d "$B"/build/linux-* | head -1)
 
-# First build the shared aml_sdio module (legacy vmac tree)
+# First build the shared aml_sdio module
 PATH="$B/toolchain/lib/clang/bin:$B/toolchain/bin:$PATH" \
 make -C wifi/w1/vmac M="$PWD/wifi/w1/vmac" \
   KERNEL_SRC="$K" ARCH=arm64 LLVM=1 \
   CROSS_COMPILE=aarch64-libreelec-linux-gnu- modules
 
-# Then build the new mac80211 module and resolve aml_sdio exports
+# Then build the mac80211 module and resolve aml_sdio exports
 PATH="$B/toolchain/lib/clang/bin:$B/toolchain/bin:$PATH" \
 make -C wifi/w1/mac80211 M="$PWD/wifi/w1/mac80211" \
   KERNEL_SRC="$K" ARCH=arm64 LLVM=1 \
   CROSS_COMPILE=aarch64-libreelec-linux-gnu- \
   KBUILD_EXTRA_SYMBOLS="$PWD/wifi/w1/vmac/Module.symvers" modules
 ```
-
-Loading both `vlsicomm.ko` and `aml_w1_mac80211.ko` is unsupported; they both own W1 WiFi PMU/firmware and would register conflicting WiFi interfaces.

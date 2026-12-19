@@ -1507,8 +1507,8 @@ EXPORT_SYMBOL_GPL(w1_g_w1_hif_ops);
 
 /*
  * Explicit GPL ops interface for consumers that do not own aml_sdio
- * state (currently the mac80211 W1 driver).  The legacy vlsicomm driver
- * continues to use the historical exported globals until Stage E.
+ * state (the mac80211 W1 driver).  The historical exported symbols are
+ * retained because the W1 Bluetooth platform code resolves them at runtime.
  */
 static int w1_sdio_ops_wake_w1(void)
 {

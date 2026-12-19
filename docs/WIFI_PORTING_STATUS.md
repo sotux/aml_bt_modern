@@ -7,27 +7,20 @@
 
 ## 1. 当前现代仓库状态
 
-### 1.1 W1 WiFi：已移植
+### 1.1 W1 WiFi：Stage A–E 完成
 
 位置：[wifi/w1](../wifi/w1)
 
-- 来源：从旧目录 `w1-aml/project_w1` 复制后适配 Linux 5.15 / 现代构建环境。
-- 规模：现代目录约 200 个文件；旧目录约 207 个文件（含旧根 Makefile）。
-- 与旧源码对比：约 32 个文件有差异，主要集中在：
-  - `vmac/Makefile`、`create_version_file.pl`、`version.h`（构建与版本生成适配）
-  - `vmac/w1_sdio/w1_sdio.c`（SDIO 初始化/共享 func5 适配）
-  - `vmac/wifi_cfg80211.c`、`wifi_drv_main.c`、`wifi_mac_*`、`wifi_hal_platform.c` 等新内核 API/编译修复
-- 构建产物：
-  - `aml_sdio.ko`
-  - `vlsicomm.ko`
+- 协议栈：mac80211 驱动 `wifi/w1/mac80211`（`aml_w1_mac80211.ko`），已完成 Stage A–E 并在 W1 实机验证 STA/AP/P2P、HT20/HT40、软件加密、A-MPDU/Block Ack、PS、WoWLAN 映射和 BT 共存；
+- 共享层：`wifi/w1/vmac/w1_sdio/w1_sdio.c` 构建 `aml_sdio.ko`，通过 `w1_get_sdio_bus_ops()` GPL ops 向 mac80211 驱动提供共享 SDIO/PMU 访问；
+- 旧 `vlsicomm` 协议栈（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/HAL 实现、`crypto/`、Android/旧内核代码和 `vmac1` hack）已在 Stage E 删除；
+- `wifi/w1/vmac/` 只保留共享 SDIO/PMU 实现、mac80211 依赖的 HAL 头文件、`wifi_hal_txdesc.c` 及 RF/配置文件（共约 100 个文件，较旧栈删除 116 个文件）；
+- CoreELEC `package.mk` 构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`；`modules-load.d` 加载 `wifi_dummy`、`aml_sdio`、`aml_w1_mac80211`，`modprobe.d` 使用 `softdep aml_w1_mac80211 pre: wifi_dummy aml_sdio`。
 
-W1 WiFi 现有实现细节与 mac80211 重构准备见：
-- [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md)
+详细实现与测试见：
 - [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md)
-- 新的 mac80211 Phase-A 骨架位于 [wifi/w1/mac80211](../wifi/w1/mac80211)（`aml_w1_mac80211.ko`），已交叉编译通过，但尚未实机验证，且暂不纳入 CoreELEC 默认构建；
-  能力矩阵见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
-- CoreELEC `package.mk` 的 `make_target()` 目前只编译 `wifi/w1/vmac`；
-  `modules-load.d` 加载 `aml_sdio`、`vlsicomm`（以及 `wifi_dummy`）。
+- [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)
+- 旧驱动源码分析（历史参考）：[W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md)
 
 ### 1.2 W2 WiFi：未移植
 
@@ -49,7 +42,7 @@ W1 WiFi 现有实现细节与 mac80211 重构准备见：
 | 源码目录 | `project_w1/vmac`、`project_w1/common` | `aml_drv/`、`aml_drv/fullmac/`、`aml_drv/aml_bus/`、`common/` |
 | 文件规模 | 约 207 个（含根 Makefile） | 约 185 个（含固件、RF、脚本） |
 | 总线 | SDIO | SDIO / USB / PCIe |
-| 构建模块 | `aml_sdio.ko`、`vlsicomm.ko` | `w2.ko`、`w2_comm.ko`（`CONFIG_AML_FULLMAC=m`） |
+| 构建模块（旧） | `aml_sdio.ko`、`vlsicomm.ko`（现为 `aml_sdio.ko`、`aml_w1_mac80211.ko`） | `w2.ko`、`w2_comm.ko`（`CONFIG_AML_FULLMAC=m`） |
 | 主要固件 | W1 WiFi 固件/配置 | `wifi_w2_fw_{sdio,usb,pcie}.bin`、`wifi_w2_revC_fw_{sdio,usb,pcie}.bin` |
 | RF/配置文件 | `aml_wifi_rf*.txt`、`aml_wifi_drv_cfg_0.conf` | `aml_w2_rf_*.txt`、`aml_wifi_rf.txt`、`aml_custom_config.txt`、`aml_country_pwr_limit.txt`、`rwnx_*.ini`、`agcram*.bin` |
 

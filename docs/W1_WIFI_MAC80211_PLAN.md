@@ -111,20 +111,20 @@ Linux 5.15 的 `struct ieee80211_ops` 中，PoC 优先实现：
 
 ### 4.2 现有 W1 组件去留
 
-| 现有组件 | 处理建议 |
+| 现有组件 | 阶段 E 处理结果 |
 |---|---|
-| `w1_sdio/w1_sdio.c` | 复用 SDIO 访问、EFUSE、PMU、BT 共享；整理成共享总线层 |
-| `wifi_hal.c` | 保留 HAL/TX/RX 基础机制，重构对外 API |
-| `wifi_hal_cmd.c` | 保留固件命令与 RF/校准；按 mac80211 需要裁剪 |
-| `wifi_hal_txdesc.c` | 保留 TX descriptor 构造，去掉与旧 MLME 强耦合部分 |
-| `wifi_drv_reg_ops.c` | 保留寄存器访问，纳入 HAL |
-| `wifi_cfg80211.c` | 删除/替换，由 mac80211 接管 cfg80211 |
-| `wifi_mac_*.c` | 大部分替换：MLME/STA/扫描/速率/加密/P2P/省电 |
-| `rc80211_minstrel*` | 由 mac80211 速率控制替换 |
-| `crypto/` | 若走 mac80211 软件加密可移除；若走 W1 CAM 需重写 key 映射 |
-| `wifi_drv_xmit.c` | 保留 TX descriptor 组装思想，删除私有聚合/重传调度 |
-| `wifi_pt_*`、`wifi_iwpriv_cmd.c` | 从生产路径解耦，改为 debugfs/testmode/可选模块 |
-| `wifi_android.c` | 与 Android 相关部分清理或配置隔离 |
+| `w1_sdio/w1_sdio.c` | 保留为 `aml_sdio.ko` 共享 SDIO/PMU 总线层，导出 `w1_get_sdio_bus_ops()` GPL ops |
+| `wifi_hal.c` | 删除（功能由 mac80211 驱动的 `w1_hal.c`/`w1_sdio.c` 接管） |
+| `wifi_hal_cmd.c` | 删除（所需命令与 RF 校准已在 `w1_hal.c` 重构） |
+| `wifi_hal_txdesc.c` | 保留，由 `w1_txdesc.c` 直接复用 |
+| `wifi_drv_reg_ops.c` | 删除（所需寄存器访问已在 mac80211 HAL 中实现） |
+| `wifi_cfg80211.c` | 删除，cfg80211/mac80211 由新驱动接管 |
+| `wifi_mac_*.c` | 删除（MLME/STA/扫描/速率/加密/P2P/省电由 mac80211 接管） |
+| `rc80211_minstrel*` | 删除，使用 mac80211 minstrel_ht |
+| `crypto/` | 删除，使用 mac80211 软件加密 |
+| `wifi_drv_xmit.c` | 删除，TX/A-MPDU 由新驱动实现 |
+| `wifi_pt_*`、`wifi_iwpriv_cmd.c` | 删除（旧私有生产/调试入口） |
+| `wifi_android.c` | 删除（Android 兼容代码移除） |
 
 ### 4.3 数据路径
 
@@ -240,7 +240,7 @@ SDIO RX -> W1 RX descriptor
 
 ---
 
-## 5.1 当前实现状态（阶段 A/B/C/D）
+## 5.1 当前实现状态（阶段 A/B/C/D/E）
 
 已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建初版驱动，详细能力矩阵见
 [wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
@@ -255,7 +255,8 @@ SDIO RX -> W1 RX descriptor
 - 阶段 B：HT20/HT40（MCS0-7，SGI20/40）、40 MHz 中心信道与 primary offset、W1 RX 中心信道到 primary 信道转换、`REPORTS_TX_ACK_STATUS` 与 ACK/no-ACK/retry 状态、WMM `conf_tx` AC 映射、RTS/CTS、short preamble、slot time、long/short retry limit 映射；
 - 阶段 C：AP 模式（`start_ap`/`stop_ap`、`bss_info_changed` 驱动 beacon buffer/interval/enable、`ieee80211_beacon_get()` 模板更新、W1 `TxDescPage`/`OtherTxPage` 构造）；STA/AP station AID 生命周期映射到 `sta_state` 与 `RegStaID_CMD`/`UnRegStaID_CMD`，AP TX 使用 AID、组播使用 0；`remain_on_channel`/`cancel_remain_on_channel`（ROC ready/expired、通道恢复）；`ieee80211_iface_combination`（STA/AP/P2P-client/P2P-GO + P2P-device 单通道）；管理/动作帧通过 mac80211 正常 TX 路径发送并返回 TX status；
 - 阶段 D：A-MPDU/Block Ack 映射（`.ampdu_action` TX/RX 会话、`ADDBA_OK_CMD`/`Del_BA_CMD`、64 项 BA 表、最多 6 MPDU A-MPDU、legacy `AGGR_len`/delimiter/padding、子描述符和组合 SDIO FUNC4 写）；mac80211 PS 流程（`SUPPORTS_PS`/`PS_NULLFUNC_STACK`、`IEEE80211_CONF_CHANGE_PS` -> W1 `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE`、PMU `HOST_SLEEP_REQ`、固件唤醒状态机）；WoWLAN/suspend-resume 映射（`WIPHY_WOWLAN_*`、`Add_Pattern_Cmd`、`WoW_Enable_Cmd`、`GET_SDIO_PTR_CMD` 指针恢复、`.set_wakeup`、共享 SDIO PM 回调）；共享 SDIO/PMU 接口收敛为 `w1_get_sdio_bus_ops()` GPL ops；
-- `w1_txdesc.c` 过渡复用 legacy `wifi_hal_txdesc.c`。
+- 阶段 E：删除旧 `vlsicomm` WiFi 栈源码（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`wifi_crypto`、Android/旧内核兼容代码、旧 `vmac1` 命名 hack）；保留 `aml_sdio.ko` 共享 SDIO/PMU 层、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 和 RF/配置文件；CoreELEC `package.mk` 改为构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`，`modules-load.d`/`modprobe.d` 切换为新模块；
+- `w1_txdesc.c` 复用保持下来的共享 `wifi_hal_txdesc.c`。
 
 阶段 B 实机验收（2026-12-19）：
 
@@ -279,24 +280,30 @@ SDIO RX -> W1 RX descriptor
 - WoWLAN/PM：`iw phy phyX wowlan enable magic-packet disconnect` 配置成功并触发 `.set_wakeup`；WoW 命令、pattern、指针恢复和共享 SDIO PM 回调已实现；完整系统 suspend/wake 源未在自动测试中触发。
 - BT 共存：AP 高吞吐与 STA 省电测试期间 `hci0` 保持 `UP RUNNING PSCAN`。
 
+阶段 E 清理与构建验收（2026-12-19）：
+
+- 删除 116 个旧栈文件；裁剪后的 `wifi/w1/vmac` 只保留共享 SDIO/PMU 实现、24 个 HAL 依赖头文件、`wifi_hal_txdesc.c` 与 RF/配置文件；
+- 新的 `wifi/w1/vmac/Makefile` 只构建 `aml_sdio.ko`，`wifi/w1/mac80211/Makefile` 构建 `aml_w1_mac80211.ko`；两个模块在 CoreELEC 构建树通过 `kernel_make` 路径构建成功；
+- CoreELEC `package.mk`、`modules-load.d`、`modprobe.d` 已切换为加载 `aml_sdio` + `aml_w1_mac80211`，不再构建/加载 `vlsicomm`。
+
 尚未实现/未验证：
 
 - VHT capability、HT LDPC/STBC 广告、硬件 CAM 加密；
 - U-APSD client（mac80211 5.15 不允许与 `PS_NULLFUNC_STACK` 同用；当前采用 mac80211 PS/nullfunc 软件流程）、完整系统级 WoWLAN 唤醒源验证、ARP/IPv6 offload；
 - 完整 P2P GO/client 流程（NoA/OPPPS）、Deauth/Action 帧显式单独验证、`configure_filter` 固件 RX filter 映射；
-- 不能与 legacy `vlsicomm.ko` 同时加载；测试时需通过 `options vlsicomm wifi_init_disable=1` 禁用 legacy WiFi 初始化，再加载 `mac80211` 与 `aml_w1_mac80211.ko`。
+- CoreELEC 的 `PKG_VERSION`/`PKG_SHA256` 需在 `aml_bt_modern` 新提交推送后更新为对应 GitHub archive 哈希。
 
 ---
 
 ## 6. 主要风险与注意事项
 
-1. **不能同时运行两套 MLME**：mac80211 接管后必须完全停用旧 `wifi_mac_scan/connect/assoc`。
+1. **旧 MLME 已移除**：Stage E 已删除旧 `wifi_mac_*`/`wifi_cfg80211.c`，仅 mac80211 接管 MLME。
 2. **TX 帧格式**：W1 固件可能对 TX descriptor 和帧头有私有要求，必须先做 TX/RX PoC。
 3. **RX 状态**：需要正确填充 `ieee80211_rx_status`，否则速率控制、扫描和漫游错误。
 4. **扫描模型**：W1 的 `phy_scan_cmd` 与 mac80211 SW scan 的配合需要实测，不能假设完全透明。
 5. **加密**：需要确认 CAM 是必须参与还是可以绕过；`set_key` 要正确处理 group/unicast、TKIP/CCMP、replay counter。
 6. **BT 共享 SDIO**：W1 BT 依赖 WiFi PMU 握手和 SDIO 访问；重构不能破坏 BT 的启动、唤醒和 suspend/resume。
-7. **接口命名**：mac80211 管理 P2P Device 接口，旧 `vmac1=p2p-dev-wlan0` 的驱动内 hack 应移除。
+7. **接口命名**：mac80211 管理 P2P Device 接口，旧 `vmac1=p2p-dev-wlan0` hack 已在 Stage E 移除。
 8. **无 W2 需求时不要引入 W2 逻辑**：本次目标仅 W1，避免重新引入未验证的 W2 分支。
 9. **硬件验证**：所有阶段都必须在 W1 实机上回归，编译通过不等于协议兼容。
 

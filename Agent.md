@@ -52,7 +52,7 @@
 | `transport/pci/` | W2-only PCIe 侧带 + UART HCI 启动 |
 | `platform/` | 平台识别与配置；不要依赖其虚构 MMIO 模型 |
 | `firmware/` | 固件名称选择、裸头解析、`aml_bt.conf` 与固件文件 |
-| `wifi/w1/` | W1 WiFi 栈：`vmac/` 是可工作的 legacy 驱动（`aml_sdio`/`vlsicomm`），`mac80211/` 是编译通过但未实机验证的 Stage-A 新驱动（`aml_w1_mac80211`）；W2 WiFi 未移植且暂不移植 |
+| `wifi/w1/` | W1 WiFi：`vmac/` 仅保留共享 SDIO/PMU 层（`aml_sdio.ko`）、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 与 RF 配置；`mac80211/` 是实机验证的 `aml_w1_mac80211.ko`（Stage A–E）；旧 `vlsicomm` 栈已删除；W2 WiFi 未移植且暂不移植 |
 | `docs/` | 架构、实现、测试、排障、旧驱动分析与映射文档 |
 | `tools/` | 验证脚本 |
 
@@ -86,19 +86,20 @@ find . -type f \( \
 \) -delete
 ```
 
-WiFi 模块由 CoreELEC `package.mk` 单独在 `wifi/w1/vmac` 下编译；如改动 WiFi 代码需验证该路径。
-
-新 mac80211 驱动（`wifi/w1/mac80211`）尚未纳入 `package.mk`，独立构建需要先编译 `wifi/w1/vmac` 得到 `aml_sdio.ko`/`Module.symvers`，再传入 `KBUILD_EXTRA_SYMBOLS`：
+WiFi 模块由 CoreELEC `package.mk` 在 `wifi/w1/vmac`（`aml_sdio.ko`）和 `wifi/w1/mac80211`（`aml_w1_mac80211.ko`）下编译；`wifi/w1/vmac` 需先构建以生成 `Module.symvers`，mac80211 构建时通过 `KBUILD_EXTRA_SYMBOLS` 引用。Stage E 已删除旧 `vlsicomm` 栈，`modules-load.d`/`modprobe.d` 默认加载 `wifi_dummy`、`aml_sdio`、`aml_w1_mac80211`。
 
 ```bash
+PATH="$B/toolchain/lib/clang/bin:$B/toolchain/bin:$PATH" \
+make -C wifi/w1/vmac M="$PWD/wifi/w1/vmac" \
+  KERNEL_SRC="$K" ARCH=arm64 LLVM=1 \
+  CROSS_COMPILE=aarch64-libreelec-linux-gnu- modules
+
 PATH="$B/toolchain/lib/clang/bin:$B/toolchain/bin:$PATH" \
 make -C wifi/w1/mac80211 M="$PWD/wifi/w1/mac80211" \
   KERNEL_SRC="$K" ARCH=arm64 LLVM=1 \
   CROSS_COMPILE=aarch64-libreelec-linux-gnu- \
   KBUILD_EXTRA_SYMBOLS="$PWD/wifi/w1/vmac/Module.symvers" modules
 ```
-
-注意：`vlsicomm.ko` 与 `aml_w1_mac80211.ko` 都会接管 W1 WiFi PMU/固件，不能同时加载。
 
 ## 6. 调试与排障要点
 

@@ -27,7 +27,7 @@
   - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
   - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee`、`aml_rclist`/`bt_logctrl`；UART `HCI_15P4_PKT` 分帧分流；
   - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，支持 `br_only_addrs` 静态按地址禁用 EDR，以及 `auto_br_only` 自动检测 completion 停顿并原地降级该地址为 BR-only（ECH-E9 音箱自动降级，QCY/Redmi 耳机保持 EDR），实测播放稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
-- **WiFi 栈现状**：`wifi/w1` 已从 `w1-aml` 复制并适配（生成 `aml_sdio.ko`、`vlsicomm.ko`）；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)。
+- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（Stage A–E 完成，STA/AP/P2P/A-MPDU/PS/WoWLAN 已在 W1 实机验证），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已在 Stage E 移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md) 和 [docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md)。
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
   - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
@@ -57,7 +57,7 @@ make clean
 ```
 
 - `Kbuild` 实际编译模块：`core/aml_bt_core.ko`、`core/aml_bt_hci.ko`、`core/aml_bt_data.ko`、`core/aml_bt_dt.ko`、`core/aml_bt_pm.ko`、`transport/usb/aml_bt_usb.ko`、`transport/sdio/aml_bt_sdio.ko`、`transport/uart/aml_bt_uart.ko`、`transport/pci/aml_bt_pcie.ko`、`platform/aml_bt_platform.ko`、`platform/aml_bt_w1.ko`、`platform/aml_bt_w2.ko`、`platform/aml_bt_w2l.ko`、`firmware/aml_bt_firmware.ko`。
-- CoreELEC 打包（`package.mk`）的蓝牙部分使用 `kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；WiFi 部分目前只构建 `wifi/w1/vmac`（`aml_sdio.ko`、`vlsicomm.ko`）。蓝牙固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`btd`、`btiw`）与 W1 WiFi 配置安装到 `/lib/firmware/aml/`。W2 WiFi 尚未移植且暂不移植。
+- CoreELEC 打包（`package.mk`）的蓝牙部分使用 `kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；WiFi 部分先构建 `wifi/w1/vmac`（`aml_sdio.ko` 共享 SDIO/PMU 层），再构建 `wifi/w1/mac80211`（`aml_w1_mac80211.ko`）。蓝牙固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`btd`、`btiw`）与 W1 WiFi RF/配置安装到 `/lib/firmware/aml/`。W2 WiFi 尚未移植且暂不移植。
 
 ### 加载
 
@@ -158,6 +158,11 @@ hcitool scan
 ---
 
 ## 变更日志
+
+### 2026-12-19 W1 WiFi mac80211 Stage A–E
+- 完成 mac80211 W1 WiFi 驱动（`aml_w1_mac80211.ko`）：STA/AP/P2P、HT20/HT40、软件加密、A-MPDU/Block Ack、mac80211 PS、WoWLAN/suspend-resume 映射与共享 SDIO/PMU GPL ops；
+- 实机验证 A-MPDU 双向大流量 MD5、AP/STA、省电与 BT 共存；
+- 移除旧 `vlsicomm` WiFi 栈源码，`aml_sdio.ko` + `aml_w1_mac80211.ko` 成为唯一 W1 WiFi 构建/加载路径。
 
 ### 2026-12-18 第四轮旧驱动核对
 - 核对 W1U/W2/W2L SDIO/USB/UART 与 W2 PCIe：纠正 SDIO/PCIe HCI 架构、功能号/访问路由、USB 顺序与寄存器语义、UART wakeup 参数、PM 弱符号、W1U SDIO RC list 与 ADD patch 顺序
