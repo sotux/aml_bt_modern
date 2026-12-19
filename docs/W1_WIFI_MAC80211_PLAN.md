@@ -3,7 +3,7 @@
 > 记录日期：2026-12-18  
 > 更新日期：2026-12-19
 > 目标：在保留 W1 SDIO/HAL/固件下载/电源与 BT 协作能力的前提下，重新实现一个基于 Linux mac80211 的 W1 WiFi host 驱动。  
-> 当前状态：**阶段 A PoC 已在 W1 实机验证：scan、WPA2-PSK/CCMP（mac80211 软件加解密）、认证/关联、静态 IPv4 与 ping（含 54 Mbps 1400 字节帧）通过；BT `hci0` 保持工作。** 现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线，CoreELEC 默认构建暂不切换。
+> 当前状态：**阶段 A PoC 与阶段 B 已在 W1 实机验证：2.4 GHz HT20（72.2 Mbps）和 5 GHz HT40（150 Mbps）、WPA2-PSK/CCMP 软件加解密、WMM/RTS/CTS/short preamble/retry、TX ACK status 与 1400 字节 ping 0% 丢包均通过；BT `hci0` 保持工作。** 现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线，CoreELEC 默认构建暂不切换。
 
 ---
 
@@ -240,7 +240,7 @@ SDIO RX -> W1 RX descriptor
 
 ---
 
-## 5.1 当前实现状态（阶段 A 骨架）
+## 5.1 当前实现状态（阶段 A/B）
 
 已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建初版驱动，详细能力矩阵见
 [wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
@@ -251,14 +251,22 @@ SDIO RX -> W1 RX descriptor
 - W1 PMU 上电/校准顺序、内嵌 `fwICCM`/`fwDCCM` 固件下载、CPU 启动；
 - host/HAL 初始化、命令 FIFO、EFUSE MAC 地址、RF 校准文件解析与命令发送；
 - GPIO threaded IRQ、RX SRAM ring 读取、TX descriptor 构建与 SDIO func4 发送；
-- mac80211 2.4G/5G 信道、legacy 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
+- mac80211 2.4G/5G 信道、legacy/HT 1x1 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
+- 阶段 B：HT20/HT40（MCS0-7，SGI20/40）、40 MHz 中心信道与 primary offset、W1 RX 中心信道到 primary 信道转换、`REPORTS_TX_ACK_STATUS` 与 ACK/no-ACK/retry 状态、WMM `conf_tx` AC 映射、RTS/CTS、short preamble、slot time、long/short retry limit 映射；
 - `w1_txdesc.c` 过渡复用 legacy `wifi_hal_txdesc.c`。
+
+阶段 B 实机验收（2026-12-19）：
+
+- 5 GHz HT40：channel 40（primary 5200 MHz，center 5190 MHz，40 MHz），WPA2-PSK/CCMP，`iw station dump` 显示 TX/RX MCS7 40 MHz short GI 150 Mbps；1400 字节 ping 30/30，0% 丢包。
+- 2.4 GHz HT20：channel 6（2437 MHz，20 MHz），WPA2-PSK/CCMP，MCS7 short GI 72.2 Mbps，short preamble 生效，ERP CTS protection 发送（TX debug `cts=1`）；1400 字节 ping 30/30，0% 丢包。
+- 配置映射验证：`iw phy set retry short 3 long 7` 触发 `retry limits long=7 short=3`；`iw phy set rts 100` 触发 TX `rts=1`；`short preamble`、`slot time` 日志确认生效；`conf_tx` 实现 mac80211 VO/VI/BE/BK 到 W1 BE/BK/VI/VO 的 AC 映射。
+- 安全性：阶段 B 明确采用 mac80211 软件加密路径（`set_key` 返回 `-EOPNOTSUPP`），WPA2-PSK/CCMP 在 2.4G/5G 均通过；W1 硬件 CAM 映射暂缓。
+- BT 共存：WiFi 活动期间 `hci0` 保持工作。
 
 尚未实现/未验证：
 
-- HT/VHT capability、A-MPDU、AP/P2P、`mgmt_tx`/remain-on-channel、硬件 CAM 加密、省电与 suspend/resume；
-- `iw` scan、WPA2-PSK/CCMP 连接、ping、模块重载回归已实机通过；BT `hci0` 共存检查通过；
-- 仍需补充：HT/VHT 速率、A-MPDU、AP/P2P、`mgmt_tx`/Action/Deauth 显式验证、硬件 CAM、省电与 suspend/resume；
+- VHT capability、HT LDPC/STBC 广告、A-MPDU、AP/P2P、`mgmt_tx`/remain-on-channel、硬件 CAM 加密、省电与 suspend/resume；
+- Deauth/Action 帧显式验证、`configure_filter` 固件 RX filter 映射；
 - 不能与 legacy `vlsicomm.ko` 同时加载；测试时需通过 `options vlsicomm wifi_init_disable=1` 禁用 legacy WiFi 初始化，再加载 `mac80211` 与 `aml_w1_mac80211.ko`。
 
 ---

@@ -177,15 +177,33 @@ static u8 w1_chan_width_to_hw(enum nl80211_chan_width width)
 	}
 }
 
+static u8 w1_pri_channel_offset(u16 primary, u16 center)
+{
+	int diff = (int)primary - (int)center;
+
+	switch (diff) {
+	case 2:
+		return SW_COFF_U10M;
+	case 6:
+		return SW_COFF_U30M;
+	case -2:
+		return SW_COFF_L10M;
+	case -6:
+		return SW_COFF_L30M;
+	default:
+		return SW_COFF_0;
+	}
+}
+
 static int w1_send_channel_switch(struct w1_dev *w1, u16 channel, u8 bw,
-				  u8 flag, u8 vid)
+				  u8 pri_offset, u8 flag, u8 vid)
 {
 	struct PHY_PRIMARY_CHANNEL_BIT primary = { 0 };
 	struct Channel_Switch cs = { 0 };
 
 	primary.ap_bw = bw;
 	primary.rf_fs = RF_SMP_160;
-	primary.def_pri_ch = SW_COFF_0;
+	primary.def_pri_ch = pri_offset;
 
 	cs.Cmd = CHANNEL_SWITCH_CMD;
 	cs.vid = vid;
@@ -197,25 +215,35 @@ static int w1_send_channel_switch(struct w1_dev *w1, u16 channel, u8 bw,
 	return w1_send_cmd(w1, &cs, sizeof(cs));
 }
 
-int w1_set_channel(struct w1_dev *w1, struct ieee80211_channel *chan,
-		   enum nl80211_chan_width width, u8 vid)
+int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
+		   u8 vid)
 {
-	u8 bw = w1_chan_width_to_hw(width);
-	u8 flag = 0;
+	struct ieee80211_channel *chan;
+	u16 primary, center;
+	u8 bw, offset, flag = 0;
 
-	if (!chan)
+	if (!chandef || !chandef->chan)
 		return -EINVAL;
 
-	if (w1->associated && w1->channel == chan->hw_value) {
+	chan = chandef->chan;
+	bw = w1_chan_width_to_hw(chandef->width);
+	primary = chan->hw_value;
+	center = chandef->center_freq1 ?
+		ieee80211_frequency_to_channel(chandef->center_freq1) : primary;
+	offset = w1_pri_channel_offset(primary, center);
+
+	if (w1->associated && w1->channel == primary) {
 		flag = CHANNEL_CONNECT_FLAG | CHANNEL_RESTORE_FLAG;
 		w1_dpd_memory_download(w1);
 	}
 
-	w1->channel = chan->hw_value;
+	w1->channel = primary;
 	w1->channel_bw = bw;
+	w1->center_channel = center;
+	w1->pri_offset = offset;
 	w1->band = chan->band;
 
-	return w1_send_channel_switch(w1, chan->hw_value, bw, flag, vid);
+	return w1_send_channel_switch(w1, center, bw, offset, flag, vid);
 }
 
 void w1_dpd_memory_download(struct w1_dev *w1)
@@ -264,22 +292,26 @@ void w1_dpd_calibration(struct w1_dev *w1)
 
 int w1_connect_channel(struct w1_dev *w1)
 {
+	u16 center = w1->center_channel ?: w1->channel;
+
 	if (!w1->channel)
 		return 0;
 
 	if (w1_debug)
-		pr_info("aml_w1: connect channel %u bw %u\n",
-			w1->channel, w1->channel_bw);
+		pr_info("aml_w1: connect channel %u/%u bw %u\n",
+			w1->channel, center, w1->channel_bw);
 	w1_dpd_memory_download(w1);
 
-	return w1_send_channel_switch(w1, w1->channel, w1->channel_bw,
+	return w1_send_channel_switch(w1, center, w1->channel_bw,
+				      w1->pri_offset,
 				      CHANNEL_CONNECT_FLAG | CHANNEL_RESTORE_FLAG,
 				      0);
 }
 
 void w1_rf_restore_channel(struct w1_dev *w1, u16 channel, u8 bw)
 {
-	w1_send_channel_switch(w1, channel, bw, CHANNEL_RSSI_PWR_FLAG, 0);
+	w1_send_channel_switch(w1, channel, bw, SW_COFF_0,
+			       CHANNEL_RSSI_PWR_FLAG, 0);
 }
 
 int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr)
@@ -343,6 +375,8 @@ int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable)
 
 void w1_set_preamble(struct w1_dev *w1, bool short_preamble)
 {
+	if (w1_debug)
+		pr_info("aml_w1: short preamble %u\n", short_preamble);
 	wifi_conf_mib.dot11PreambleType = short_preamble ?
 		PREAMBLE_SHORT : PREAMBLE_LONG;
 }
@@ -351,12 +385,17 @@ void w1_set_slot_time(struct w1_dev *w1, u32 slot_us)
 {
 	u32 val = w1_read_word(w1, RG_MAC_COUNT2);
 
+	if (w1_debug)
+		pr_info("aml_w1: slot time %u us\n", slot_us);
 	val = (val & ~SLOT_MASK) | (slot_us << 16);
 	w1_write_word(w1, RG_MAC_COUNT2, val);
 }
 
 void w1_set_retry_limits(struct w1_dev *w1, u32 lretry, u32 sretry)
 {
+	if (w1_debug)
+		pr_info("aml_w1: retry limits long=%u short=%u\n",
+			lretry, sretry);
 	w1_set_param_cmd(w1, LongRetryLimit_Cmd, 0, lretry);
 	w1_set_param_cmd(w1, ShortRetryLimit_Cmd, 0, sretry);
 }

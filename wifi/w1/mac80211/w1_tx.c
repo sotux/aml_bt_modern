@@ -160,10 +160,12 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 	hw_rate = w1_tx_rate_to_hw(w1, info, rate, &bw);
 
 	if (w1_debug && (!is_mgmt || w1_debug > 1))
-		pr_info("w1_tx: len=%d fc=0x%04x a1=%pM a2=%pM hw_rate=0x%02x bw=%u tries=%u flags=0x%x tid=%u qid=%u\n",
+		pr_info("w1_tx: len=%d fc=0x%04x a1=%pM a2=%pM hw_rate=0x%02x bw=%u tries=%u flags=0x%x rate_flags=0x%x rts=%u cts=%u tid=%u qid=%u\n",
 			frame_len, fc, skb->data + 4,
 			frame_len >= 16 ? skb->data + 10 : NULL,
-			hw_rate, bw, rate->count, info->flags, tid, qid);
+			hw_rate, bw, rate->count, info->flags, rate->flags,
+			info->control.use_rts, info->control.use_cts_prot,
+			tid, qid);
 
 	flags |= (bw & 0x3) << WIFI_CHANNEL_BW_OFFSET;
 	if (rate->flags & IEEE80211_TX_RC_SHORT_GI)
@@ -176,6 +178,8 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 		flags |= WIFI_IS_RTSEN;
 	if (info->control.use_cts_prot)
 		flags |= WIFI_IS_CTSEN;
+	if (info->flags & IEEE80211_TX_CTL_LDPC)
+		flags2 |= TX_DESCRIPTER_ENABLE_TX_LDPC;
 	/* mac80211 software-encrypts when it owns the key. */
 	if (ieee80211_has_protected(fc))
 		flags |= WIFI_IS_PMF;
@@ -392,13 +396,25 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 					status->txretrynum);
 			ieee80211_tx_info_clear_status(info);
 			info->status.rates[0].count =
-				(status->txretrynum & 0xf) + 1;
+				((status->txretrynum & 0xf) +
+				 (status->txsretrynum & 0xf)) + 1;
 			info->status.rates[1].idx = -1;
-			if (status->txstatus == TX_DESCRIPTOR_STATUS_SUCCESS &&
-			    ack_expected)
-				info->flags |= IEEE80211_TX_STAT_ACK;
-			else
-				info->flags &= ~IEEE80211_TX_STAT_ACK;
+			info->flags &= ~(IEEE80211_TX_STAT_ACK |
+					 IEEE80211_TX_STAT_NOACK_TRANSMITTED);
+			if (status->txstatus == TX_DESCRIPTOR_STATUS_SUCCESS) {
+				if (ack_expected) {
+					info->flags |= IEEE80211_TX_STAT_ACK;
+					if (status->ack_rssi) {
+						info->status.ack_signal =
+							(s8)status->ack_rssi;
+						info->status.is_valid_ack_signal =
+							true;
+					}
+				} else if (info->flags & IEEE80211_TX_CTL_NO_ACK) {
+					info->flags |=
+						IEEE80211_TX_STAT_NOACK_TRANSMITTED;
+				}
+			}
 
 			ieee80211_tx_status_irqsafe(w1->hw, skb);
 		}

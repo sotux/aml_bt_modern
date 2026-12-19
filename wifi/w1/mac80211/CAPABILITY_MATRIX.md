@@ -1,7 +1,7 @@
-# W1 WiFi mac80211 Stage-A Capability Matrix
+# W1 WiFi mac80211 Stage-A/B Capability Matrix
 
 > Date: 2026-12-19
-> Status: Stage-A PoC **verified on W1 hardware**: scan, WPA2-PSK/CCMP association with mac80211 SW crypto, static IPv4 and ping (including 1400-byte frames at 54 Mbps) work; BT `hci0` remains `UP RUNNING PSCAN` while WiFi is associated and scanning.
+> Status: Stage A PoC and Stage B **verified on W1 hardware**: 2.4 GHz HT20 (72.2 Mbps) and 5 GHz HT40 (150 Mbps) links work with WPA2-PSK/CCMP, mac80211 SW crypto, WMM/RTS/CTS/short-preamble/retry config and TX ACK status; 1400-byte pings run at 0% loss and BT `hci0` stays up while WiFi is active.
 
 ## Implemented in `aml_w1_mac80211.ko`
 
@@ -15,13 +15,15 @@
 | DPD calibration | Yes | On connect downloads the 4 KB `MEMDATA` table to `DPD_MEMORY_ADDR` via SDIO func5 and sends a connect channel switch. Required for reliable high-rate TX (without it >=18 Mbps frames fail with `TX_DESCRIPTOR_STATUS_AGED`). The `DPD_CALIBRATION_EVENT` path (re-download + `DPD_MEMORY_CMD`) is implemented for firmware-requested recalibration, but was not emitted during the basic connect test. |
 | WiFi MAC address | Yes | Module parameter `mac_addr=...`, otherwise efuse 0x1/0x2, otherwise random locally-administered address. |
 | GPIO IRQ | Yes | Uses `wifi_irq_num()` + threaded IRQ, matching legacy `USE_GPIO_IRQ=1`; `aml_sdio` wake callback is installed. |
-| mac80211 registration | Yes | 2.4 GHz channels 1-14, 5 GHz channels 36-165, legacy rates 1-54 Mbps; sets wiphy parent via `SET_IEEE80211_DEV()` so ethtool/cfg80211 `get_drvinfo` works. |
+| mac80211 registration | Yes | 2.4 GHz channels 1-14, 5 GHz channels 36-165, legacy rates 1-54 Mbps and HT 1x1 MCS0-7 (HT20/HT40, SGI20/40); sets wiphy parent via `SET_IEEE80211_DEV()` so ethtool/cfg80211 `get_drvinfo` works. |
+| Channel width | Yes | Uses `cfg80211_chan_def` center channel and primary offset (`SW_COFF_*`) for W1 `CHANNEL_SWITCH_CMD`; RX converts W1 center channel back to primary channel for `ieee80211_rx_status`. |
 | STA interface | Yes | `add/change/remove_interface`, `config`, `bss_info_changed`, `sta_state` (register/unregister station ID 1). `sta_state` is used without `sta_add`/`sta_remove` (5.15 rejects both being present). |
 | SW scan | Yes | Uses mac80211 SW scan; channel switches sent to firmware via `CHANNEL_SWITCH_CMD`. Probe Request/beacons/probe responses observed on 2.4 GHz and 5 GHz. Firmware `MAC_SCAN_CMD` is not required. |
-| TX | Yes (basic) | Single-MPDU, non-aggregated; maps mac80211 rate, retry count, NoAck, RTS/CTS, short-GI, fallback-rate slots, protection/PMF flag; waits for free TX pages; completion reports ACK/retry status. |
-| RX | Yes (basic) | Parses W1 RX descriptors into `ieee80211_rx_status` (channel, BW, rate, RSSI, decrypt/MIC/ICV/keymiss flags); passes raw 802.11 frames to `ieee80211_rx_irqsafe()`. |
-| SW crypto | Yes | `set_key` returns `-EOPNOTSUPP`, so mac80211 performs CCMP encryption/decryption. W1 marks protected RX frames `keymiss_err=1` when no CAM key exists; driver passes those raw encrypted frames to mac80211 and only drops `mic_err`/`icv_err` frames. Hardware CAM is not used. |
-| Conf TX / WMM | Yes | `conf_tx` maps mac80211 AC numbering (VO/VI/BE/BK) to W1 AC numbering (BE/BK/VI/VO) and sends `AC_*_Param_Cmd`; fallback rate slots are populated when mac80211 supplies them. |
+| TX | Yes (Stage B) | Single-MPDU, non-aggregated; maps legacy and HT MCS rates, fallback-rate slots, retry count, NoAck, RTS/CTS, short-GI, short-preamble via `wifi_conf_mib`, LDPC flag pass-through, protection/PMF flag; waits for free TX pages. Reports ACK / no-ACK-transmitted / failure and retry counts through `ieee80211_tx_status_irqsafe()` with `REPORTS_TX_ACK_STATUS`. |
+| RX | Yes (Stage B) | Parses W1 RX descriptors into `ieee80211_rx_status` (primary channel/BW, legacy/HT/VHT rate, RSSI, short-GI, decrypt/MIC/ICV/keymiss flags); passes raw 802.11 frames to `ieee80211_rx_irqsafe()`. |
+| SW crypto | Yes (Stage B decision) | `set_key` returns `-EOPNOTSUPP`, so mac80211 performs CCMP encryption/decryption; WPA2-PSK/CCMP verified on 2.4 GHz and 5 GHz. W1 marks protected RX frames `keymiss_err=1` when no CAM key exists; driver passes those raw encrypted frames to mac80211 and only drops `mic_err`/`icv_err` frames. W1 hardware CAM offload remains unimplemented. |
+| Conf TX / WMM | Yes (Stage B) | `conf_tx` maps mac80211 AC numbering (VO/VI/BE/BK) to W1 AC numbering (BE/BK/VI/VO), converts CW exponents and sends `AC_*_Param_Cmd`; RTS threshold, ERP CTS protection, short preamble, slot time and long/short retry limits are mapped and verified via driver configuration logs. |
+| TX status / ACK | Yes (Stage B) | Reports `IEEE80211_TX_STAT_ACK` for acknowledged unicast, `IEEE80211_TX_STAT_NOACK_TRANSMITTED` for successful no-ACK frames, ACK RSSI when valid, and combined long+short retry count. |
 
 ## Stage-A hardware verification (2026-12-19)
 
@@ -42,13 +44,24 @@ Bring-up findings recorded for future work:
 - Without the DPD memory table, high-rate TX (>=18 Mbps) fails with `TX_DESCRIPTOR_STATUS_AGED`; transmitting small frames would hide this. Keep DPD download/connect-event handling.
 - `hal_tx_desc_init()` initializes `wifi_conf_mib` and the legacy rate/power tables; it must run after firmware download and before the first TX descriptor build.
 - mac80211 `conf_tx` uses `IEEE80211_AC_VO/VI/BE/BK` = 0/1/2/3, while W1 uses BE/BK/VI/VO = 0/1/2/3; map ACs explicitly.
+- For 40 MHz the W1 RX descriptor reports the center channel (e.g. 38 for primary channel 40); convert back to the primary channel before filling `ieee80211_rx_status`, otherwise mac80211 drops beacons/probe responses as off-channel.
+- W1 `CHANNEL_SWITCH_CMD` takes the center channel and a primary-channel offset (`SW_COFF_U10M/U30M/L10M/L30M`), not just the primary channel number.
+- HT rates require the DPD table and per-rate short-GI/bandwidth flags; `iw station dump` is a useful end-to-end check for negotiated MCS/BW/SGI.
+
+## Stage-B hardware verification (2026-12-19)
+
+- **5 GHz HT40**: SOTUX-AP at channel 40 (primary 5200 MHz, center 5190 MHz, width 40 MHz), WPA2-PSK/CCMP; negotiated TX/RX MCS7 40 MHz short GI (`iw station dump`: 150.0 MBit/s), 30 x 1400-byte pings at 0.1 s: 0% loss, beacon RX active.
+- **2.4 GHz HT20**: SOTUX-IoT at channel 6 (2437 MHz, width 20 MHz), WPA2-PSK/CCMP; negotiated MCS7 short GI (72.2 MBit/s), short preamble active, ERP CTS protection observed (`cts=1` in TX debug), 30 x 1400-byte pings at 0.1 s: 0% loss.
+- **Control paths**: `iw phy <phy> set retry short 3 long 7` produced `retry limits long=7 short=3`; `iw phy <phy> set rts 100` produced `rts=1` in TX descriptor building; `short preamble 0 -> 1` and `slot time` updates observed; WMM `conf_tx` implements the mac80211 VO/VI/BE/BK to W1 BE/BK/VI/VO AC mapping.
+- **BT coexistence**: `hci0` stayed up during both 2.4 GHz and 5 GHz WiFi runs.
+- **Known scope limits**: HT LDPC/STBC/VHT and A-MPDU are not advertised/implemented; hardware CAM is not used (SW crypto decision above).
 
 ## Not implemented yet
 
 - AP mode (`start_ap`, beacon/probe-response management, DTIM, `set_tim`).
 - P2P Device / remain-on-channel / `mgmt_tx` / action frame injection.
 - Hardware encryption/CAM key offload; RX replay counter tracking; explicit FCS error reporting (firmware strips FCS).
-- HT/VHT capabilities advertising (descriptor mapping exists but 5.15 `ht_cap`/`vht_cap` not filled).
+- VHT capabilities (HT 1x1 HT20/HT40 is implemented; VHT/LDPC/STBC advertising is not).
 - A-MPDU aggregation / Block Ack.
 - Power save / U-APSD / WoW / suspend-resume.
 - `configure_filter` firmware RX filter mapping (`phy_set_rx_filter`), monitor/injection promiscuous modes.

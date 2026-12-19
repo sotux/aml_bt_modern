@@ -61,6 +61,8 @@ struct w1_dev {
 	struct ieee80211_vif *vif;
 	u8 channel;
 	u8 channel_bw;
+	u8 center_channel;
+	u8 pri_offset;
 	u8 band;
 	u8 bssid[ETH_ALEN];
 	bool associated;
@@ -83,8 +85,8 @@ int w1_send_cmd_sync(struct w1_dev *w1, void *cmd, size_t len);
 
 void w1_get_mac_addr(struct w1_dev *w1, u8 *addr);
 
-int w1_set_channel(struct w1_dev *w1, struct ieee80211_channel *chan,
-		   enum nl80211_chan_width width, u8 vid);
+int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
+		   u8 vid);
 int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr);
 int w1_set_bssid(struct w1_dev *w1, const u8 *bssid);
 int w1_register_sta(struct w1_dev *w1, u8 vid, u8 sta_id,

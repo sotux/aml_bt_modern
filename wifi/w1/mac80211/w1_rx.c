@@ -30,6 +30,13 @@ static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 
 	memset(status, 0, sizeof(*status));
 
+	/* W1 reports the center channel for 40 MHz frames; mac80211 expects
+	 * the primary (control) channel in status->freq.
+	 */
+	if (w1->center_channel && w1->channel_bw >= CHAN_BW_40M &&
+	    channel == w1->center_channel)
+		channel = w1->channel;
+
 	if (channel > 14)
 		band = NL80211_BAND_5GHZ;
 	else if (channel)
@@ -50,6 +57,7 @@ static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 
 	if (IS_HT_RATE(rate)) {
 		status->encoding = RX_ENC_HT;
+		status->nss = 1;
 		status->rate_idx = GET_HT_MCS(rate);
 		status->bw = rxd->Channel_BW == CHAN_BW_40M ?
 			RATE_INFO_BW_40 : RATE_INFO_BW_20;
