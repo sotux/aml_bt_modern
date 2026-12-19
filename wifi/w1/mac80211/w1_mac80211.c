@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/etherdevice.h>
+#include <linux/pm_wakeup.h>
 #include <net/mac80211.h>
 #include <asm/unaligned.h>
 
@@ -149,6 +150,18 @@ static const struct ieee80211_iface_combination w1_iface_combinations[] = {
 	},
 };
 
+static const struct wiphy_wowlan_support w1_wowlan_support = {
+	.flags = WIPHY_WOWLAN_ANY |
+		 WIPHY_WOWLAN_MAGIC_PKT |
+		 WIPHY_WOWLAN_DISCONNECT |
+		 WIPHY_WOWLAN_EAP_IDENTITY_REQ |
+		 WIPHY_WOWLAN_4WAY_HANDSHAKE,
+	.n_patterns = WOW_MAX_PATTERNS,
+	.pattern_max_len = WOW_PATTERN_SIZE,
+	.pattern_min_len = 1,
+	.max_pkt_offset = 0,
+};
+
 static bool w1_is_ap_vif(struct ieee80211_vif *vif)
 {
 	return vif->type == NL80211_IFTYPE_AP ||
@@ -180,6 +193,7 @@ static void w1_op_stop(struct ieee80211_hw *hw)
 {
 	struct w1_dev *w1 = hw->priv;
 
+	w1_set_power_save(w1, false);
 	cancel_delayed_work_sync(&w1->roc_work);
 	w1->roc_active = false;
 	w1->roc_saved_valid = false;
@@ -187,6 +201,8 @@ static void w1_op_stop(struct ieee80211_hw *hw)
 		w1_enable_beacon(w1, 0, false);
 		w1->beacon_enabled = false;
 	}
+	w1_clear_sta_table(w1);
+	w1_ba_clear_all(w1);
 	w1_hw_stop(w1);
 }
 
@@ -227,11 +243,13 @@ static void w1_op_remove_interface(struct ieee80211_hw *hw,
 	if (vif->type == NL80211_IFTYPE_P2P_DEVICE)
 		return;
 
+	w1_set_power_save(w1, false);
 	if (w1->beacon_enabled) {
 		w1_enable_beacon(w1, 0, false);
 		w1->beacon_enabled = false;
 	}
 	w1_clear_sta_table(w1);
+	w1_ba_clear_all(w1);
 	w1_interface_enable(w1, 0, false);
 	if (w1->vif == vif)
 		w1->vif = NULL;
@@ -265,6 +283,20 @@ static int w1_op_config(struct ieee80211_hw *hw, u32 changed)
 	if (changed & IEEE80211_CONF_CHANGE_RETRY_LIMITS)
 		w1_set_retry_limits(w1, conf->long_frame_max_tx_count,
 				    conf->short_frame_max_tx_count);
+
+	if (changed & IEEE80211_CONF_CHANGE_PS) {
+		bool enable = (conf->flags & IEEE80211_CONF_PS) &&
+			      !w1->ap_mode && w1->associated;
+		int ret;
+
+		if (w1_debug)
+			pr_info("aml_w1: mac80211 PS %s (apply=%s)\n",
+				(conf->flags & IEEE80211_CONF_PS) ? "on" : "off",
+				enable ? "on" : "off");
+		ret = w1_set_power_save(w1, enable);
+		if (ret)
+			pr_warn("aml_w1: set power save failed: %d\n", ret);
+	}
 
 	return 0;
 }
@@ -383,12 +415,14 @@ static int w1_op_start_ap(struct ieee80211_hw *hw,
 	if (w1_debug)
 		pr_info("aml_w1: start AP %pM\n", vif->addr);
 
+	w1_set_power_save(w1, false);
 	w1->ap_mode = true;
 	w1->associated = false;
 	w1->sta_id = 0;
 	w1->beacon_enabled = false;
 	w1->beacon_interval = vif->bss_conf.beacon_int ?: 100;
 	w1_clear_sta_table(w1);
+	w1_ba_clear_all(w1);
 
 	w1_set_mac_addr(w1, vif->addr);
 	w1_set_bssid(w1, vif->addr);
@@ -417,11 +451,13 @@ static void w1_op_stop_ap(struct ieee80211_hw *hw,
 
 	if (w1_debug)
 		pr_info("aml_w1: stop AP %pM\n", vif->addr);
+	w1_set_power_save(w1, false);
 	if (w1->beacon_enabled) {
 		w1_enable_beacon(w1, 0, false);
 		w1->beacon_enabled = false;
 	}
 	w1_clear_sta_table(w1);
+	w1_ba_clear_all(w1);
 }
 
 static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
@@ -468,6 +504,7 @@ static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
 			if (!was_associated)
 				w1_connect_channel(w1);
 		} else {
+			w1_set_power_save(w1, false);
 			w1->sta_id = 0;
 		}
 	}
@@ -569,8 +606,94 @@ static int w1_op_sta_state(struct ieee80211_hw *hw,
 			w1_del_sta_entry(w1, sta->addr);
 		else
 			w1->sta_id = 0;
+		w1_ba_del_sta(w1, sta->addr);
 	}
 	return 0;
+}
+
+static u8 w1_sta_id_for_mac(struct w1_dev *w1, const u8 *mac)
+{
+	if (!w1->ap_mode)
+		return 1;
+	return w1_lookup_sta_id(w1, mac);
+}
+
+static int w1_op_ampdu_action(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif,
+			      struct ieee80211_ampdu_params *params)
+{
+	struct w1_dev *w1 = hw->priv;
+	struct ieee80211_sta *sta = params->sta;
+	u8 sta_id;
+	u8 tid = params->tid;
+	u16 ssn = params->ssn;
+	u16 buf_size = params->buf_size;
+	int ret = 0;
+
+	if (!READ_ONCE(w1->device_started))
+		return -ENODEV;
+	if (!sta || tid >= 8)
+		return -EINVAL;
+	sta_id = w1_sta_id_for_mac(w1, sta->addr);
+	if (!sta_id)
+		return -ENOENT;
+
+	switch (params->action) {
+	case IEEE80211_AMPDU_TX_START:
+		ret = w1_ba_set_tx(w1, sta->addr, tid, params->ssn, 0);
+		if (ret)
+			return ret;
+		if (w1_debug)
+			pr_info("aml_w1: ampdu tx start sta=%pM tid=%u ssn=%u\n",
+				sta->addr, tid, params->ssn);
+		/* W1 BA setup is issued in TX_OPERATIONAL once the peer
+		 * accepted the ADDBA handshake. */
+		return IEEE80211_AMPDU_TX_START_IMMEDIATE;
+
+	case IEEE80211_AMPDU_TX_OPERATIONAL:
+		if (!w1_ba_get_tx(w1, sta->addr, tid, &ssn, &buf_size))
+			ssn = 0;
+		if (!buf_size)
+			buf_size = params->buf_size;
+		ret = w1_add_ba(w1, 0, sta_id, tid, ssn, buf_size,
+				BA_INITIATOR);
+		if (w1_debug)
+			pr_info("aml_w1: addba tx operational sta=%pM tid=%u ssn=%u size=%u ret=%d\n",
+				sta->addr, tid, ssn, buf_size, ret);
+		if (!ret) {
+			w1_ba_set_tx(w1, sta->addr, tid, ssn, buf_size);
+			msleep(5);
+		}
+		return ret;
+
+	case IEEE80211_AMPDU_TX_STOP_CONT:
+		w1_del_ba(w1, 0, sta_id, tid, BA_INITIATOR);
+		w1_ba_clear(w1, sta->addr, tid);
+		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+		return 0;
+
+	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+		w1_del_ba(w1, 0, sta_id, tid, BA_INITIATOR);
+		w1_ba_clear(w1, sta->addr, tid);
+		return 0;
+
+	case IEEE80211_AMPDU_RX_START:
+		ret = w1_add_ba(w1, 0, sta_id, tid, params->ssn,
+				params->buf_size, BA_RESPONDER);
+		if (w1_debug)
+			pr_info("aml_w1: ampdu rx start sta=%pM tid=%u ssn=%u size=%u ret=%d\n",
+				sta->addr, tid, params->ssn,
+				params->buf_size, ret);
+		return ret;
+
+	case IEEE80211_AMPDU_RX_STOP:
+		w1_del_ba(w1, 0, sta_id, tid, BA_RESPONDER);
+		return 0;
+
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 static void w1_op_sw_scan_start(struct ieee80211_hw *hw,
@@ -597,12 +720,89 @@ static void w1_op_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 {
 	struct w1_dev *w1 = hw->priv;
 
-	if (drop) {
-		struct sk_buff *skb;
+	if (drop)
+		w1_tx_drop_queue(w1);
+}
 
-		while ((skb = skb_dequeue(&w1->tx_queue)) != NULL)
-			dev_kfree_skb_any(skb);
+static int w1_op_suspend(struct ieee80211_hw *hw,
+			 struct cfg80211_wowlan *wow)
+{
+	struct w1_dev *w1 = hw->priv;
+	u32 filters = 0;
+	int i, ret;
+
+	if (w1_debug)
+		pr_info("aml_w1: suspend wow=%s assoc=%d ap=%d\n",
+			wow ? "on" : "off", w1->associated, w1->ap_mode);
+
+	w1_set_power_save(w1, false);
+	if (!wow || !w1->associated || w1->ap_mode)
+		return 1;
+
+	w1_tx_drop_queue(w1);
+
+	if (wow->any)
+		filters |= WOW_FILTER_OPTION_ANY;
+	if (wow->magic_pkt)
+		filters |= WOW_FILTER_OPTION_MAGIC_PACKET;
+	if (wow->disconnect)
+		filters |= WOW_FILTER_OPTION_DISCONNECT;
+	if (wow->gtk_rekey_failure)
+		filters |= WOW_FILTER_OPTION_GTK_ERROR;
+	if (wow->eap_identity_req)
+		filters |= WOW_FILTER_OPTION_EAP_REQ;
+	if (wow->four_way_handshake)
+		filters |= WOW_FILTER_OPTION_4WAYHS;
+
+	for (i = 0; i < wow->n_patterns && i < WOW_MAX_PATTERNS; i++) {
+		int len = min_t(int, wow->patterns[i].pattern_len,
+				WOW_PATTERN_SIZE);
+
+		ret = w1_add_wow_pattern(w1, 0, i,
+					 wow->patterns[i].pkt_offset,
+					 wow->patterns[i].pattern,
+					 wow->patterns[i].mask, len);
+		if (ret) {
+			pr_warn("aml_w1: wow pattern %d failed: %d\n", i, ret);
+			return ret;
+		}
 	}
+
+	ret = w1_set_suspend(w1, true, 1, filters);
+	if (ret) {
+		pr_warn("aml_w1: wow suspend failed: %d\n", ret);
+		return ret;
+	}
+	w1->suspended = true;
+	return 0;
+}
+
+static int w1_op_resume(struct ieee80211_hw *hw)
+{
+	struct w1_dev *w1 = hw->priv;
+	int ret;
+
+	if (w1_debug)
+		pr_info("aml_w1: resume suspended=%d\n", w1->suspended);
+	if (!w1->suspended)
+		return 0;
+
+	ret = w1_set_suspend(w1, false, 0, 0);
+	if (ret)
+		pr_warn("aml_w1: wow resume failed: %d\n", ret);
+	w1->suspended = false;
+	w1_tx_resume_sync(w1);
+	return 0;
+}
+
+static void w1_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
+{
+	struct w1_dev *w1 = hw->priv;
+
+	if (w1_debug)
+		pr_info("aml_w1: set_wakeup %d\n", enabled);
+	if (w1->dev)
+		device_set_wakeup_enable(w1->dev, enabled);
 }
 
 static const struct ieee80211_ops w1_ops = {
@@ -627,6 +827,10 @@ static const struct ieee80211_ops w1_ops = {
 	.sw_scan_start = w1_op_sw_scan_start,
 	.sw_scan_complete = w1_op_sw_scan_complete,
 	.flush = w1_op_flush,
+	.ampdu_action = w1_op_ampdu_action,
+	.suspend = w1_op_suspend,
+	.resume = w1_op_resume,
+	.set_wakeup = w1_op_set_wakeup,
 };
 
 static int __init w1_init(void)
@@ -654,6 +858,7 @@ static int __init w1_init(void)
 	hw->wiphy->iface_combinations = w1_iface_combinations;
 	hw->wiphy->n_iface_combinations = ARRAY_SIZE(w1_iface_combinations);
 	hw->wiphy->max_remain_on_channel_duration = 5000;
+	hw->wiphy->wowlan = &w1_wowlan_support;
 	hw->wiphy->flags |= WIPHY_FLAG_NETNS_OK;
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &w1_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &w1_band_5ghz;
@@ -663,6 +868,9 @@ static int __init w1_init(void)
 	hw->wiphy->max_scan_ie_len = 512;
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
+	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	ieee80211_hw_set(hw, SUPPORTS_PS);
+	ieee80211_hw_set(hw, PS_NULLFUNC_STACK);
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;
 

@@ -7,6 +7,7 @@
 #include "wifi_drv_reg_ops.h"
 #include "rf_d_top_reg.h"
 #include "wifi_coex_addr.h"
+#include "w1_sdio_bus_ops.h"
 
 struct amlw1_hwif_sdio w1_g_w1_hwif_sdio;
 struct amlw1_hif_ops w1_g_w1_hif_ops;
@@ -1503,6 +1504,144 @@ void w1_set_wifi_bt_sdio_driver_bit(bool is_register, int shift)
 EXPORT_SYMBOL_GPL(w1_set_wifi_bt_sdio_driver_bit);
 EXPORT_SYMBOL_GPL(w1_g_w1_hwif_sdio);
 EXPORT_SYMBOL_GPL(w1_g_w1_hif_ops);
+
+/*
+ * Explicit GPL ops interface for consumers that do not own aml_sdio
+ * state (currently the mac80211 W1 driver).  The legacy vlsicomm driver
+ * continues to use the historical exported globals until Stage E.
+ */
+static int w1_sdio_ops_wake_w1(void)
+{
+	if (w1_host_wake_w1_req)
+		return w1_host_wake_w1_req();
+	return 1;
+}
+
+static int w1_sdio_ops_host_suspend(struct device *dev)
+{
+	if (w1_host_suspend_req)
+		return w1_host_suspend_req(dev);
+	return aml_w1_sdio_suspend(1);
+}
+
+static int w1_sdio_ops_host_resume(struct device *dev)
+{
+	if (w1_host_resume_req)
+		return w1_host_resume_req(dev);
+	return aml_w1_sdio_suspend(0);
+}
+
+static void w1_sdio_ops_power_lock(void)
+{
+	w1_aml_wifi_sdio_power_lock();
+}
+
+static void w1_sdio_ops_power_unlock(void)
+{
+	w1_aml_wifi_sdio_power_unlock();
+}
+
+static void *w1_sdio_ops_mem_prealloc(int section, unsigned long size)
+{
+	return w1_aml_mem_prealloc(section, size);
+}
+
+static int w1_sdio_ops_irq_num(void)
+{
+	return wifi_irq_num();
+}
+
+static bool w1_sdio_ops_driver_loaded(void)
+{
+	return w1_w1_sdio_driver_insmoded != 0;
+}
+
+static bool w1_sdio_ops_after_probe(void)
+{
+	return w1_w1_sdio_after_porbe != 0;
+}
+
+static bool w1_sdio_ops_wifi_sdio_access(void)
+{
+	return w1_wifi_sdio_access != 0;
+}
+
+static void w1_sdio_ops_set_in_insmod(bool value)
+{
+	w1_wifi_in_insmod = value ? 1 : 0;
+}
+
+static void w1_sdio_ops_set_probe_done(bool value)
+{
+	w1_wifi_hal_probe_done = value ? 1 : 0;
+}
+
+static void w1_sdio_ops_set_irq_enable(bool value)
+{
+	w1_wifi_irq_enable = value ? 1 : 0;
+}
+
+static void w1_sdio_ops_set_wake_cb(unsigned char (*fn)(void))
+{
+	w1_host_wake_w1_req = fn;
+}
+
+static void w1_sdio_ops_clear_wake_cb(unsigned char (*fn)(void))
+{
+	if (w1_host_wake_w1_req == fn)
+		w1_host_wake_w1_req = NULL;
+}
+
+static void w1_sdio_ops_set_suspend_resume_cb(
+	int (*suspend)(struct device *dev),
+	int (*resume)(struct device *dev))
+{
+	w1_host_suspend_req = suspend;
+	w1_host_resume_req = resume;
+}
+
+static struct sdio_func *w1_sdio_ops_get_func(int func_num)
+{
+	if (func_num < 0 || func_num >= SDIO_FUNCNUM_MAX)
+		return NULL;
+	return w1_g_w1_hwif_sdio.sdio_func_if[func_num];
+}
+
+static void w1_sdio_ops_copy_hif_ops(void *dst, size_t size)
+{
+	if (size > sizeof(w1_g_w1_hif_ops))
+		size = sizeof(w1_g_w1_hif_ops);
+	memcpy(dst, &w1_g_w1_hif_ops, size);
+}
+
+static const struct w1_sdio_bus_ops w1_sdio_bus_ops = {
+	.wake_w1 = w1_sdio_ops_wake_w1,
+	.host_suspend = w1_sdio_ops_host_suspend,
+	.host_resume = w1_sdio_ops_host_resume,
+	.set_driver_bit = w1_set_wifi_bt_sdio_driver_bit,
+	.power_lock = w1_sdio_ops_power_lock,
+	.power_unlock = w1_sdio_ops_power_unlock,
+	.init_sdio = w1_aml_w1_sdio_init,
+	.mem_prealloc = w1_sdio_ops_mem_prealloc,
+	.irq_num = w1_sdio_ops_irq_num,
+	.driver_loaded = w1_sdio_ops_driver_loaded,
+	.after_probe = w1_sdio_ops_after_probe,
+	.wifi_sdio_access = w1_sdio_ops_wifi_sdio_access,
+	.set_in_insmod = w1_sdio_ops_set_in_insmod,
+	.set_probe_done = w1_sdio_ops_set_probe_done,
+	.set_irq_enable = w1_sdio_ops_set_irq_enable,
+	.set_wake_cb = w1_sdio_ops_set_wake_cb,
+	.clear_wake_cb = w1_sdio_ops_clear_wake_cb,
+	.set_suspend_resume_cb = w1_sdio_ops_set_suspend_resume_cb,
+	.get_func = w1_sdio_ops_get_func,
+	.copy_hif_ops = w1_sdio_ops_copy_hif_ops,
+};
+
+const struct w1_sdio_bus_ops *w1_get_sdio_bus_ops(void)
+{
+	return &w1_sdio_bus_ops;
+}
+EXPORT_SYMBOL_GPL(w1_get_sdio_bus_ops);
 
 static int aml_w1_sdio_insmod(void)
 {

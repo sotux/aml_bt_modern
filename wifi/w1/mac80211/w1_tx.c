@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/skbuff.h>
 #include <linux/ieee80211.h>
+#include <asm/unaligned.h>
 
 #include "w1_internal.h"
 #include "wifi_hal_com.h"
@@ -19,6 +20,38 @@
 static const u8 w1_tid_to_ac[8] = {
 	0, 1, 1, 0, 2, 2, 3, 3,
 };
+
+struct w1_tx_frame_info {
+	u8 sta_id;
+	u8 tid;
+	u8 qid;
+	u8 hw_rate;
+	u8 bw;
+	u8 tid_ac;
+	u8 rate_count;
+	u8 band;
+	u16 fc;
+	u16 seq;
+	u32 rate_flags;
+	u16 flags;
+	u16 flags2;
+	bool group;
+	bool ampdu;
+	bool ack_expected;
+	bool assign_seq;
+	bool use_rts;
+	bool use_cts;
+	int frame_len;
+	int page_num;
+};
+
+static u8 w1_aggr_ndelim(int packetlen)
+{
+	if (packetlen + W1_AGGR_DELIM_SZ < W1_AMPDU_MINPLEN)
+		return (W1_AMPDU_MINPLEN - packetlen - W1_AGGR_DELIM_SZ) /
+		       W1_AGGR_DELIM_SZ;
+	return 0;
+}
 
 static u8 w1_tx_rate_to_hw(struct w1_dev *w1, struct ieee80211_tx_info *info,
 			   struct ieee80211_tx_rate *rate, u8 *bw)
@@ -82,6 +115,114 @@ static void w1_tx_fill_rates(struct w1_dev *w1, struct ieee80211_tx_info *info,
 	agg->TxTryNum3 = tries[3];
 }
 
+static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
+			     struct w1_tx_frame_info *fi)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_tx_rate *rate = &info->control.rates[0];
+	int frame_len = skb->len;
+	u16 fc;
+	bool is_mgmt, is_data, is_qos;
+
+	if (frame_len < 10 || frame_len > 2304 + 64)
+		return -EINVAL;
+
+	fc = get_unaligned_le16(skb->data);
+	is_mgmt = ieee80211_is_mgmt(fc);
+	is_data = ieee80211_is_data(fc);
+	is_qos = is_data && ieee80211_is_data_qos(fc);
+
+	memset(fi, 0, sizeof(*fi));
+	fi->frame_len = frame_len;
+	fi->page_num = hal_calc_mpdu_page(frame_len);
+	fi->fc = fc;
+	fi->group = is_multicast_ether_addr(skb->data + 4);
+	fi->use_rts = info->control.use_rts;
+	fi->use_cts = info->control.use_cts_prot;
+	fi->band = info->band;
+	fi->rate_count = max_t(u8, rate->count, 1);
+
+	if (!w1->ap_mode)
+		fi->sta_id = 1;
+	else if (fi->group)
+		fi->sta_id = 0;
+	else
+		fi->sta_id = w1_lookup_sta_id(w1, skb->data + 4);
+
+	if (is_mgmt || !is_data) {
+		fi->tid = QUEUE_MANAGE;
+		fi->qid = HAL_WME_MGT;
+	} else if (is_qos && (skb->priority < 8)) {
+		fi->tid = skb->priority & 0x7;
+		fi->qid = w1_tid_to_ac[fi->tid];
+	} else {
+		fi->tid = QUEUE_NO_QOS;
+		fi->qid = HAL_WME_NOQOS;
+	}
+	fi->tid_ac = is_qos && (fi->tid < 8) ? w1_tid_to_ac[fi->tid] : 0;
+
+	fi->hw_rate = w1_tx_rate_to_hw(w1, info, rate, &fi->bw);
+	fi->rate_flags = rate->flags;
+
+	fi->flags |= (fi->bw & 0x3) << WIFI_CHANNEL_BW_OFFSET;
+	if (rate->flags & IEEE80211_TX_RC_SHORT_GI)
+		fi->flags |= WIFI_IS_SHORTGI;
+	if (info->flags & IEEE80211_TX_CTL_NO_ACK)
+		fi->flags |= WIFI_IS_NOACK;
+	if (fi->group)
+		fi->flags |= WIFI_IS_Group;
+	if (info->control.use_rts)
+		fi->flags |= WIFI_IS_RTSEN;
+	if (info->control.use_cts_prot)
+		fi->flags |= WIFI_IS_CTSEN;
+	if (info->flags & IEEE80211_TX_CTL_LDPC)
+		fi->flags2 |= TX_DESCRIPTER_ENABLE_TX_LDPC;
+	if (ieee80211_has_protected(fc))
+		fi->flags |= WIFI_IS_PMF;
+
+	fi->seq = frame_len >= 24 ? get_unaligned_le16(skb->data + 22) : 0;
+	fi->assign_seq = !!(info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ);
+	fi->ack_expected = !(info->flags & IEEE80211_TX_CTL_NO_ACK) &&
+		!fi->group;
+
+	fi->ampdu = !!(info->flags & IEEE80211_TX_CTL_AMPDU) &&
+		is_qos && !fi->group &&
+		!(fi->flags & WIFI_IS_NOACK) &&
+		w1_ba_is_tx_active(w1, skb->data + 4, fi->tid);
+
+	return 0;
+}
+
+static bool w1_tx_ampdu_compatible(const struct w1_tx_frame_info *a,
+				   const struct w1_tx_frame_info *b)
+{
+	return a->sta_id == b->sta_id &&
+	       a->tid == b->tid &&
+	       a->qid == b->qid &&
+	       a->hw_rate == b->hw_rate &&
+	       a->bw == b->bw &&
+	       a->flags == b->flags &&
+	       a->flags2 == b->flags2 &&
+	       a->rate_flags == b->rate_flags &&
+	       a->rate_count == b->rate_count &&
+	       a->band == b->band &&
+	       a->use_rts == b->use_rts &&
+	       a->use_cts == b->use_cts;
+}
+
+static void w1_tx_assign_seq(struct w1_dev *w1, struct sk_buff *skb,
+			     struct w1_tx_frame_info *fi)
+{
+	u16 sn;
+
+	if (!fi->assign_seq || fi->frame_len < 24)
+		return;
+
+	sn = w1->tx_seq[fi->tid & 0x7]++;
+	fi->seq = (sn & 0xfff) << 4;
+	put_unaligned_le16(fi->seq, skb->data + 22);
+}
+
 static void w1_tx_free_slot(struct w1_dev *w1, int slot)
 {
 	w1->tx_slots[slot].skb = NULL;
@@ -115,134 +256,137 @@ static void w1_tx_failed(struct w1_dev *w1, struct sk_buff *skb)
 	ieee80211_tx_status_irqsafe(w1->hw, skb);
 }
 
-static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
-			  int slot_id)
+static int w1_tx_calc_aggr_len(struct w1_tx_frame_info *infos, int n)
 {
-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-	struct ieee80211_tx_rate *rate = &info->control.rates[0];
+	int al = 0;
+	int bpad = 0;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		int packetlen = infos[i].frame_len + FCS_LEN;
+		int al_delta = W1_AGGR_DELIM_SZ + packetlen;
+		int ndelim = w1_aggr_ndelim(packetlen);
+
+		al += bpad + al_delta;
+		bpad = ((4 - (al_delta % 4)) % 4) + ndelim * W1_AGGR_DELIM_SZ;
+	}
+	return al;
+}
+
+static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
+			     struct w1_tx_frame_info *infos, int *slots,
+			     int n, bool ampdu)
+{
 	struct hw_interface *hif = w1->hif;
-	struct hi_agg_tx_desc agg = { 0 };
-	struct hi_tx_priv_hdr priv = { 0 };
-	struct hi_tx_desc *desc;
+	int total_pages = 0;
+	int total_aggr_len = 0;
+	int total_bytes;
+	int offset = 0;
 	u8 *buf;
-	size_t head, total;
-	int frame_len = skb->len;
-	int page_num;
-	u16 fc, seq;
-	u8 hw_rate, bw, flags = 0, flags2 = 0;
-	u8 tid, qid, sta_id;
-	bool is_mgmt, is_data, is_qos;
-	bool group;
+	struct hi_tx_desc *first_desc = NULL;
+	int i;
 	int ret;
 
-	if (frame_len < 10 || frame_len > 2304 + 64) {
-		pr_warn_ratelimited("aml_w1: invalid tx len %d\n", frame_len);
-		return -EINVAL;
-	}
-
-	fc = get_unaligned_le16(skb->data);
-	is_mgmt = ieee80211_is_mgmt(fc);
-	is_data = ieee80211_is_data(fc);
-	is_qos = is_data && ieee80211_is_data_qos(fc);
-	group = is_multicast_ether_addr(skb->data + 4);
-	if (!w1->ap_mode)
-		sta_id = 1;
-	else if (group)
-		sta_id = 0;
+	for (i = 0; i < n; i++)
+		total_pages += infos[i].page_num;
+	if (ampdu)
+		total_aggr_len = w1_tx_calc_aggr_len(infos, n);
 	else
-		sta_id = w1_lookup_sta_id(w1, skb->data + 4);
+		total_aggr_len = infos[0].frame_len + FCS_LEN;
 
-	if (is_mgmt || !is_data) {
-		tid = QUEUE_MANAGE;
-		qid = HAL_WME_MGT;
-	} else if (is_qos && (skb->priority < 8)) {
-		tid = skb->priority & 0x7;
-		qid = w1_tid_to_ac[tid];
-	} else {
-		tid = QUEUE_NO_QOS;
-		qid = HAL_WME_NOQOS;
-	}
-
-	hw_rate = w1_tx_rate_to_hw(w1, info, rate, &bw);
-
-	if (w1_debug && (!is_mgmt || w1_debug > 1))
-		pr_info("w1_tx: len=%d fc=0x%04x a1=%pM a2=%pM sta=%u hw_rate=0x%02x bw=%u tries=%u flags=0x%x rate_flags=0x%x rts=%u cts=%u tid=%u qid=%u\n",
-			frame_len, fc, skb->data + 4,
-			frame_len >= 16 ? skb->data + 10 : NULL,
-			sta_id, hw_rate, bw, rate->count, info->flags, rate->flags,
-			info->control.use_rts, info->control.use_cts_prot,
-			tid, qid);
-
-	flags |= (bw & 0x3) << WIFI_CHANNEL_BW_OFFSET;
-	if (rate->flags & IEEE80211_TX_RC_SHORT_GI)
-		flags |= WIFI_IS_SHORTGI;
-	if (info->flags & IEEE80211_TX_CTL_NO_ACK)
-		flags |= WIFI_IS_NOACK;
-	if (group)
-		flags |= WIFI_IS_Group;
-	if (info->control.use_rts)
-		flags |= WIFI_IS_RTSEN;
-	if (info->control.use_cts_prot)
-		flags |= WIFI_IS_CTSEN;
-	if (info->flags & IEEE80211_TX_CTL_LDPC)
-		flags2 |= TX_DESCRIPTER_ENABLE_TX_LDPC;
-	/* mac80211 software-encrypts when it owns the key. */
-	if (ieee80211_has_protected(fc))
-		flags |= WIFI_IS_PMF;
-
-	seq = frame_len >= 24 ? get_unaligned_le16(skb->data + 22) : 0;
-	if ((info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) && frame_len >= 24) {
-		u16 sn = w1->tx_seq[tid & 0x7]++;
-
-		seq = (sn & 0xfff) << 4;
-		put_unaligned_le16(seq, skb->data + 22);
-	}
-
-	page_num = hal_calc_mpdu_page(frame_len);
-
-	agg.StaId = sta_id;
-	w1_tx_fill_rates(w1, info, &agg, hw_rate);
-	agg.EncryptType = WIFI_NO_WEP;
-	agg.KeyId = 0;
-	agg.TID = tid;
-	agg.queue_id = qid;
-	agg.vid = 0;
-	agg.MpduNum = 1;
-	agg.AGGR_len = frame_len + FCS_LEN;
-	agg.aggr_page_num = page_num;
-	agg.FLAG = flags;
-	agg.FLAG2 = flags2;
-
-	priv.TX_STATUS = TX_DESCRIPTOR_STATUS_NEW;
-	priv.MPDULEN = frame_len;
-	priv.Delimiter = 0;
-	priv.Flag = WIFI_FIRST_BUFFER;
-	priv.Seqnum = (seq >> 4) & 0xfff;
-	priv.FrameControl = fc;
-	priv.EncryptType = WIFI_NO_WEP;
-
-	head = ALIGN(HI_TXDESC_DATAOFFSET, W1_TX_DESC_OFFSET_ALIGN);
-	total = ALIGN(head + frame_len, FUNC4_BLKSIZE);
-	buf = kzalloc(total, GFP_KERNEL);
+	total_bytes = total_pages * PAGE_LEN;
+	buf = kzalloc(total_bytes, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
-	desc = (struct hi_tx_desc *)buf;
-	memcpy(desc->txdata, skb->data, frame_len);
-	desc->TxPriv.PageNum = page_num;
-	desc->MPDUBufFlag = HW_FIRST_MPDUBUF_FLAG | HW_FIRST_AGG_FLAG |
-		HW_LAST_MPDUBUF_FLAG | HW_LAST_AGG_FLAG |
-		HW_MPDU_LEN_SET(frame_len) | HW_BUFFER_LEN_SET(0);
+	for (i = 0; i < n; i++) {
+		struct sk_buff *skb = frames[i];
+		struct w1_tx_frame_info *fi = &infos[i];
+		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+		struct hi_agg_tx_desc agg = { 0 };
+		struct hi_tx_priv_hdr priv = { 0 };
+		struct hi_tx_desc *desc = (struct hi_tx_desc *)(buf + offset);
+		u8 ndelim = ampdu ? w1_aggr_ndelim(fi->frame_len + FCS_LEN) : 0;
 
-	hal_tx_desc_build(&agg, &priv, desc);
-	desc->TxOption.pkt_position = AML_PKT_IN_HAL;
-	desc->TxPriv.hostcallbackid = slot_id;
+		w1_tx_assign_seq(w1, skb, fi);
+
+		agg.StaId = fi->sta_id;
+		w1_tx_fill_rates(w1, info, &agg, fi->hw_rate);
+		agg.EncryptType = WIFI_NO_WEP;
+		agg.KeyId = 0;
+		agg.TID = fi->tid;
+		agg.queue_id = fi->qid;
+		agg.vid = 0;
+		agg.MpduNum = ampdu ? n : 1;
+		agg.AGGR_len = ampdu ? total_aggr_len :
+			fi->frame_len + FCS_LEN;
+		agg.aggr_page_num = ampdu ? total_pages : fi->page_num;
+		agg.FLAG = fi->flags;
+		if (ampdu)
+			agg.FLAG |= WIFI_IS_BLOCKACK | WIFI_IS_AGGR |
+				WIFI_IS_BURST;
+		agg.FLAG2 = fi->flags2;
+
+		priv.TX_STATUS = TX_DESCRIPTOR_STATUS_NEW;
+		priv.MPDULEN = fi->frame_len;
+		priv.Delimiter = ndelim;
+		priv.Flag = WIFI_FIRST_BUFFER;
+		if (ampdu && i < n - 1)
+			priv.Flag |= WIFI_MORE_AGG;
+		priv.Seqnum = (fi->seq >> 4) & 0xfff;
+		priv.FrameControl = fi->fc;
+		priv.EncryptType = WIFI_NO_WEP;
+
+		memcpy(desc->txdata, skb->data, fi->frame_len);
+		desc->TxPriv.PageNum = fi->page_num;
+		desc->MPDUBufFlag = HW_FIRST_MPDUBUF_FLAG |
+			HW_LAST_MPDUBUF_FLAG |
+			HW_MPDU_LEN_SET(fi->frame_len) |
+			HW_BUFFER_LEN_SET(ndelim);
+		if (ampdu && i == 0) {
+			desc->MPDUBufFlag |= HW_FIRST_AGG_FLAG;
+			if (i == n - 1)
+				desc->MPDUBufFlag |= HW_LAST_AGG_FLAG;
+		} else if (ampdu) {
+			if (i == n - 1)
+				desc->MPDUBufFlag |= HW_LAST_AGG_FLAG;
+		} else {
+			desc->MPDUBufFlag |= HW_FIRST_AGG_FLAG |
+				HW_LAST_AGG_FLAG;
+		}
+
+		if (ampdu && i > 0) {
+			hal_tx_desc_build_sub(&priv, desc, first_desc);
+			desc->MPDUBufFlag = HW_FIRST_MPDUBUF_FLAG |
+				HW_LAST_MPDUBUF_FLAG |
+				HW_MPDU_LEN_SET(fi->frame_len) |
+				HW_BUFFER_LEN_SET(ndelim);
+			if (i == n - 1)
+				desc->MPDUBufFlag |= HW_LAST_AGG_FLAG;
+			desc->TxPriv.SN = priv.Seqnum;
+		} else {
+			hal_tx_desc_build(&agg, &priv, desc);
+			if (i == 0)
+				first_desc = desc;
+		}
+		desc->TxOption.pkt_position = AML_PKT_IN_HAL;
+		desc->TxPriv.hostcallbackid = slots[i];
+
+		if (w1_debug)
+			pr_info("w1_tx: %s n=%d idx=%d len=%d seq=%u fc=0x%04x a1=%pM sta=%u tid=%u qid=%u rate=0x%02x bw=%u pages=%d total_pages=%d\n",
+				ampdu ? "ampdu" : "single", n, i,
+				fi->frame_len, (fi->seq >> 4) & 0xfff, fi->fc,
+				skb->data + 4, fi->sta_id, fi->tid, fi->qid,
+				fi->hw_rate, fi->bw, fi->page_num, total_pages);
+
+		offset += fi->page_num * PAGE_LEN;
+	}
 
 	mutex_lock(&w1->io_lock);
-	ret = hif->hif_ops.hi_bottom_write(SDIO_FUNC4, 0, buf, total,
+	ret = hif->hif_ops.hi_bottom_write(SDIO_FUNC4, 0, buf, total_bytes,
 					   SDIO_OPMODE_FIXED);
 	if (!ret) {
-		w1->tx_page_offset = CIRCLE_Addition2(page_num,
+		w1->tx_page_offset = CIRCLE_Addition2(total_pages,
 						      w1->tx_page_offset,
 						      TX_ADDRESSTABLE_NUM);
 		hif->hif_ops.hi_write_word(RG_WIFI_IF_MAC_TXTABLE_RD_ID,
@@ -265,45 +409,122 @@ static void w1_tx_work(struct work_struct *work)
 		return;
 
 	while (!skb_queue_empty(&w1->tx_queue)) {
-		struct sk_buff *skb = skb_peek(&w1->tx_queue);
-		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-		int page_num = hal_calc_mpdu_page(skb->len);
-		bool ack_expected = !(info->flags & IEEE80211_TX_CTL_NO_ACK) &&
-			!is_multicast_ether_addr(skb->data + 4);
-		int slot_id;
+		struct sk_buff *frames[W1_MAX_AMPDU_FRAMES];
+		struct w1_tx_frame_info infos[W1_MAX_AMPDU_FRAMES];
+		int slots[W1_MAX_AMPDU_FRAMES];
+		struct sk_buff *first = skb_peek(&w1->tx_queue);
+		int n = 1, total_pages;
+		int avail_pages, max_frames;
+		bool ampdu;
+		int i;
 		int ret;
 
+		if (!first)
+			return;
+		if (w1_tx_parse_frame(w1, first, &infos[0])) {
+			skb_dequeue(&w1->tx_queue);
+			w1_tx_failed(w1, first);
+			continue;
+		}
+
+		frames[0] = first;
+		ampdu = infos[0].ampdu;
+
 		spin_lock_bh(&w1->tx_slot_lock);
-		if (w1->tx_page_free < page_num ||
-		    !w1->tx_page_free) {
+		avail_pages = w1->tx_page_free;
+		max_frames = W1_TX_MAX_INFLIGHT;
+		if (w1->tx_inflight >= max_frames) {
 			spin_unlock_bh(&w1->tx_slot_lock);
 			ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
 						     msecs_to_jiffies(2));
 			return;
 		}
-		slot_id = w1_tx_alloc_slot(w1, skb, ack_expected);
-		if (slot_id < 0) {
+		max_frames -= w1->tx_inflight;
+		spin_unlock_bh(&w1->tx_slot_lock);
+		if (max_frames > W1_MAX_AMPDU_FRAMES)
+			max_frames = W1_MAX_AMPDU_FRAMES;
+		if (avail_pages > W1_MAX_AMPDU_FRAMES * 5)
+			avail_pages = W1_MAX_AMPDU_FRAMES * 5;
+		total_pages = infos[0].page_num;
+
+		if (ampdu) {
+			struct sk_buff *it;
+			int idx = 0;
+
+			skb_queue_walk(&w1->tx_queue, it) {
+				struct w1_tx_frame_info tmp;
+
+				if (idx++ == 0)
+					continue;
+				if (n >= max_frames)
+					break;
+				if (total_pages >= avail_pages)
+					break;
+				if (w1_tx_parse_frame(w1, it, &tmp))
+					break;
+				if (!tmp.ampdu ||
+				    !w1_tx_ampdu_compatible(&infos[0], &tmp))
+					break;
+				if (total_pages + tmp.page_num > avail_pages)
+					break;
+				frames[n] = it;
+				infos[n] = tmp;
+				total_pages += tmp.page_num;
+				n++;
+			}
+		}
+
+		spin_lock_bh(&w1->tx_slot_lock);
+		if (w1->tx_page_free < total_pages || !w1->tx_page_free ||
+		    w1->tx_inflight + n > W1_TX_MAX_INFLIGHT) {
 			spin_unlock_bh(&w1->tx_slot_lock);
 			ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
 						     msecs_to_jiffies(2));
 			return;
 		}
-		w1->tx_page_free -= page_num;
+		for (i = 0; i < n; i++) {
+			int slot_id = w1_tx_alloc_slot(w1, frames[i],
+						      infos[i].ack_expected);
+
+			if (slot_id < 0) {
+				int j;
+
+				for (j = 0; j < i; j++)
+					w1_tx_free_slot(w1, slots[j]);
+				spin_unlock_bh(&w1->tx_slot_lock);
+				ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
+							     msecs_to_jiffies(2));
+				return;
+			}
+			slots[i] = slot_id;
+		}
+		w1->tx_page_free -= total_pages;
+		w1->tx_inflight += n;
 		spin_unlock_bh(&w1->tx_slot_lock);
 
-		skb_dequeue(&w1->tx_queue);
-		ret = w1_tx_send_one(w1, skb, slot_id);
+		for (i = 0; i < n; i++) {
+			struct sk_buff *skb = skb_dequeue(&w1->tx_queue);
+
+			if (skb != frames[i])
+				pr_warn_ratelimited("aml_w1: tx queue order changed\n");
+			frames[i] = skb;
+		}
+
+		ret = w1_tx_send_frames(w1, frames, infos, slots, n, ampdu);
 		if (ret) {
 			spin_lock_bh(&w1->tx_slot_lock);
-			w1_tx_free_slot(w1, slot_id);
-			w1->tx_page_free += page_num;
+			for (i = 0; i < n; i++)
+				w1_tx_free_slot(w1, slots[i]);
+			w1->tx_page_free += total_pages;
+			w1->tx_inflight -= n;
 			spin_unlock_bh(&w1->tx_slot_lock);
-			w1_tx_failed(w1, skb);
+			for (i = 0; i < n; i++)
+				w1_tx_failed(w1, frames[i]);
 		}
 	}
 }
 
-static void w1_tx_drop_queue(struct w1_dev *w1)
+void w1_tx_drop_queue(struct w1_dev *w1)
 {
 	struct sk_buff *skb;
 	int i;
@@ -321,6 +542,26 @@ static void w1_tx_drop_queue(struct w1_dev *w1)
 				dev_kfree_skb_any(skb);
 		}
 	}
+	w1->tx_inflight = 0;
+	spin_unlock_bh(&w1->tx_slot_lock);
+}
+
+void w1_tx_resume_sync(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	struct tx_complete_status *txc = w1->tx_status_buf;
+
+	if (!txc || !hif)
+		return;
+	hif->hif_ops.hi_read_sram((unsigned char *)txc,
+				  (unsigned char *)(SYS_TYPE)
+				  hif->hw_config.txcompleteaddress,
+				  sizeof(*txc));
+	spin_lock_bh(&w1->tx_slot_lock);
+	w1->tx_page_free = hif->hw_config.txpagenum;
+	w1->tx_inflight = 0;
+	w1->tx_done_counter = txc->txdoneframecounter;
+	w1->tx_page_done_counter = txc->txpagecounter;
 	spin_unlock_bh(&w1->tx_slot_lock);
 }
 
@@ -387,6 +628,8 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 			skb = slot->skb;
 			ack_expected = slot->cookie;
 			w1_tx_free_slot(w1, id);
+			if (w1->tx_inflight)
+				w1->tx_inflight--;
 		}
 		spin_unlock_bh(&w1->tx_slot_lock);
 

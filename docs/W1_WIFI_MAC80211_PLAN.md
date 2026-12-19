@@ -240,7 +240,7 @@ SDIO RX -> W1 RX descriptor
 
 ---
 
-## 5.1 当前实现状态（阶段 A/B/C）
+## 5.1 当前实现状态（阶段 A/B/C/D）
 
 已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建初版驱动，详细能力矩阵见
 [wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
@@ -254,6 +254,7 @@ SDIO RX -> W1 RX descriptor
 - mac80211 2.4G/5G 信道、legacy/HT 1x1 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
 - 阶段 B：HT20/HT40（MCS0-7，SGI20/40）、40 MHz 中心信道与 primary offset、W1 RX 中心信道到 primary 信道转换、`REPORTS_TX_ACK_STATUS` 与 ACK/no-ACK/retry 状态、WMM `conf_tx` AC 映射、RTS/CTS、short preamble、slot time、long/short retry limit 映射；
 - 阶段 C：AP 模式（`start_ap`/`stop_ap`、`bss_info_changed` 驱动 beacon buffer/interval/enable、`ieee80211_beacon_get()` 模板更新、W1 `TxDescPage`/`OtherTxPage` 构造）；STA/AP station AID 生命周期映射到 `sta_state` 与 `RegStaID_CMD`/`UnRegStaID_CMD`，AP TX 使用 AID、组播使用 0；`remain_on_channel`/`cancel_remain_on_channel`（ROC ready/expired、通道恢复）；`ieee80211_iface_combination`（STA/AP/P2P-client/P2P-GO + P2P-device 单通道）；管理/动作帧通过 mac80211 正常 TX 路径发送并返回 TX status；
+- 阶段 D：A-MPDU/Block Ack 映射（`.ampdu_action` TX/RX 会话、`ADDBA_OK_CMD`/`Del_BA_CMD`、64 项 BA 表、最多 6 MPDU A-MPDU、legacy `AGGR_len`/delimiter/padding、子描述符和组合 SDIO FUNC4 写）；mac80211 PS 流程（`SUPPORTS_PS`/`PS_NULLFUNC_STACK`、`IEEE80211_CONF_CHANGE_PS` -> W1 `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE`、PMU `HOST_SLEEP_REQ`、固件唤醒状态机）；WoWLAN/suspend-resume 映射（`WIPHY_WOWLAN_*`、`Add_Pattern_Cmd`、`WoW_Enable_Cmd`、`GET_SDIO_PTR_CMD` 指针恢复、`.set_wakeup`、共享 SDIO PM 回调）；共享 SDIO/PMU 接口收敛为 `w1_get_sdio_bus_ops()` GPL ops；
 - `w1_txdesc.c` 过渡复用 legacy `wifi_hal_txdesc.c`。
 
 阶段 B 实机验收（2026-12-19）：
@@ -271,9 +272,17 @@ SDIO RX -> W1 RX descriptor
 - ROC/P2P：`iw dev wlan0 offchannel 2437 1000` 触发 ROC start/expired；5000 ms ROC 中 `ip link set wlan0 down` 触发 ROC cancelled；P2P-device 接口可创建；P2P-client/P2P-GO/P2P-device 接口模式已广告；管理帧（auth/assoc/probe response/deauth）经 mac80211 TX 路径发送并返回 TX status。
 - BT 共存：AP 活动期间 `hci0` 保持 UP RUNNING PSCAN。
 
+阶段 D 实机验收（2026-12-19）：
+
+- A-MPDU/BA：STA/AP 双向建立 TX/RX BA 会话；`n=1..4` A-MPDU 完成状态为 `status=1`；AP（2.4 GHz HT20，WPA2-PSK/CCMP）与 host 之间 4 MB/16 MB 双向 TCP 传输 MD5 一致，ping 0% 丢包；单次聚合限制为 6 MPDU 后高吞吐稳定，避免更大突发导致 W1 固件挂起。
+- 省电：STA 连接 `SOTUX-IoT`（2.4 GHz WPA2-PSK/CCMP），`iw dev wlan0 set power_save on` 触发 `Power_Save_Cmd`/PMU host sleep 状态切换；省电开启期间 host ping 设备 10/10，0% 丢包。
+- WoWLAN/PM：`iw phy phyX wowlan enable magic-packet disconnect` 配置成功并触发 `.set_wakeup`；WoW 命令、pattern、指针恢复和共享 SDIO PM 回调已实现；完整系统 suspend/wake 源未在自动测试中触发。
+- BT 共存：AP 高吞吐与 STA 省电测试期间 `hci0` 保持 `UP RUNNING PSCAN`。
+
 尚未实现/未验证：
 
-- VHT capability、HT LDPC/STBC 广告、A-MPDU、硬件 CAM 加密、省电与 suspend/resume；
+- VHT capability、HT LDPC/STBC 广告、硬件 CAM 加密；
+- U-APSD client（mac80211 5.15 不允许与 `PS_NULLFUNC_STACK` 同用；当前采用 mac80211 PS/nullfunc 软件流程）、完整系统级 WoWLAN 唤醒源验证、ARP/IPv6 offload；
 - 完整 P2P GO/client 流程（NoA/OPPPS）、Deauth/Action 帧显式单独验证、`configure_filter` 固件 RX filter 映射；
 - 不能与 legacy `vlsicomm.ko` 同时加载；测试时需通过 `options vlsicomm wifi_init_disable=1` 禁用 legacy WiFi 初始化，再加载 `mac80211` 与 `aml_w1_mac80211.ko`。
 

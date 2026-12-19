@@ -365,6 +365,151 @@ int w1_unregister_sta(struct w1_dev *w1, u8 vid, u16 sta_id)
 	return w1_set_param_cmd(w1, UnRegStaID_CMD, vid, sta_id);
 }
 
+int w1_add_ba(struct w1_dev *w1, u8 vid, u16 sta_id, u8 tid, u16 ssn,
+	      u8 buf_size, u8 role)
+{
+	Add_BA_Struct ba = { 0 };
+
+	ba.Cmd = ADDBA_OK_CMD;
+	ba.vid = vid;
+	ba.TID = tid;
+	ba.BA_TYPE = BA_IMMIDIATE;
+	ba.AuthRole = role;
+	ba.BA_Size = buf_size;
+	ba.STA_ID = sta_id & 0xff;
+	ba.SeqNumStart = ssn;
+
+	if (w1_debug)
+		pr_info("aml_w1: addba vid=%u sta=%u tid=%u ssn=%u size=%u role=%u\n",
+			vid, sta_id & 0xff, tid, ssn, buf_size, role);
+	return w1_send_cmd(w1, &ba, sizeof(ba));
+}
+
+int w1_del_ba(struct w1_dev *w1, u8 vid, u16 sta_id, u8 tid, u8 role)
+{
+	Delete_TxBA_Struct ba = { 0 };
+
+	ba.Cmd = Del_BA_CMD;
+	ba.vid = vid;
+	ba.STA_ID = sta_id & 0xff;
+	ba.TID = tid;
+	ba.AuthRole = role;
+
+	if (w1_debug)
+		pr_info("aml_w1: delba vid=%u sta=%u tid=%u role=%u\n",
+			vid, sta_id & 0xff, tid, role);
+	return w1_send_cmd(w1, &ba, sizeof(ba));
+}
+
+int w1_ba_set_tx(struct w1_dev *w1, const u8 *mac, u8 tid, u16 ssn,
+		 u16 buf_size)
+{
+	unsigned long flags;
+	struct w1_ba_entry *free_entry = NULL;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_BA_ENTRIES; i++) {
+		struct w1_ba_entry *e = &w1->ba_table[i];
+
+		if (!e->used) {
+			if (!free_entry)
+				free_entry = e;
+			continue;
+		}
+		if (e->tid == tid && ether_addr_equal(e->mac, mac)) {
+			e->ssn = ssn;
+			if (buf_size)
+				e->buf_size = buf_size;
+			spin_unlock_irqrestore(&w1->sta_lock, flags);
+			return 0;
+		}
+	}
+	if (!free_entry) {
+		spin_unlock_irqrestore(&w1->sta_lock, flags);
+		return -ENOSPC;
+	}
+	ether_addr_copy(free_entry->mac, mac);
+	free_entry->tid = tid;
+	free_entry->ssn = ssn;
+	free_entry->buf_size = buf_size;
+	free_entry->used = true;
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+	return 0;
+}
+
+bool w1_ba_get_tx(struct w1_dev *w1, const u8 *mac, u8 tid, u16 *ssn,
+		  u16 *buf_size)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_BA_ENTRIES; i++) {
+		struct w1_ba_entry *e = &w1->ba_table[i];
+
+		if (e->used && e->tid == tid &&
+		    ether_addr_equal(e->mac, mac)) {
+			if (ssn)
+				*ssn = e->ssn;
+			if (buf_size)
+				*buf_size = e->buf_size;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+	return found;
+}
+
+bool w1_ba_is_tx_active(struct w1_dev *w1, const u8 *mac, u8 tid)
+{
+	return w1_ba_get_tx(w1, mac, tid, NULL, NULL);
+}
+
+void w1_ba_clear(struct w1_dev *w1, const u8 *mac, u8 tid)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_BA_ENTRIES; i++) {
+		struct w1_ba_entry *e = &w1->ba_table[i];
+
+		if (e->used && e->tid == tid &&
+		    ether_addr_equal(e->mac, mac)) {
+			e->used = false;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+}
+
+void w1_ba_del_sta(struct w1_dev *w1, const u8 *mac)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	for (i = 0; i < W1_MAX_BA_ENTRIES; i++) {
+		struct w1_ba_entry *e = &w1->ba_table[i];
+
+		if (e->used && ether_addr_equal(e->mac, mac))
+			e->used = false;
+	}
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+}
+
+void w1_ba_clear_all(struct w1_dev *w1)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&w1->sta_lock, flags);
+	memset(w1->ba_table, 0, sizeof(w1->ba_table));
+	spin_unlock_irqrestore(&w1->sta_lock, flags);
+}
+
 void w1_add_sta_entry(struct w1_dev *w1, const u8 *mac, u16 aid)
 {
 	struct w1_sta_entry *free_entry = NULL;
@@ -651,6 +796,113 @@ int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable)
 	p.vid = vid;
 	p.interface_enable = enable ? 1 : 0;
 	return w1_send_cmd(w1, &p, sizeof(p));
+}
+
+static void w1_set_host_sleep_req(struct w1_dev *w1, bool enable)
+{
+	struct hw_interface *hif = w1->hif;
+	u8 req;
+
+	req = hif->hif_ops.hi_bottom_read8(SDIO_FUNC1,
+					   RG_SDIO_PMU_HOST_REQ);
+	if (enable)
+		req |= HOST_SLEEP_REQ;
+	else
+		req &= ~HOST_SLEEP_REQ;
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, RG_SDIO_PMU_HOST_REQ, req);
+}
+
+u32 w1_get_rw_ptr(struct w1_dev *w1, u8 vid)
+{
+	u8 buf[8] = { 0 };
+
+	buf[0] = GET_SDIO_PTR_CMD;
+	buf[3] = vid;
+	if (w1_send_cmd_sync(w1, buf, sizeof(buf)))
+		return 0;
+	return buf[0] | ((u32)buf[1] << 8) | ((u32)buf[2] << 16) |
+	       ((u32)buf[3] << 24);
+}
+
+int w1_set_power_save(struct w1_dev *w1, bool enable)
+{
+	u8 cmd[8] = { 0 };
+	int ret;
+
+	if (w1->ps_enabled == enable)
+		return 0;
+	if (w1_debug)
+		pr_info("aml_w1: power save %s\n", enable ? "on" : "off");
+
+	cmd[0] = Power_Save_Cmd;
+	cmd[3] = 0;
+	cmd[4] = enable ? PS_DOZE : PS_ACTIVE;
+	ret = w1_send_cmd(w1, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+
+	if (enable) {
+		w1_set_host_sleep_req(w1, true);
+		w1->fw_ps_status = HAL_FW_IN_SLEEP;
+	} else {
+		w1_set_host_sleep_req(w1, false);
+		w1->fw_ps_status = HAL_FW_IN_ACTIVE;
+	}
+	w1->ps_enabled = enable;
+	return 0;
+}
+
+int w1_add_wow_pattern(struct w1_dev *w1, u8 vid, u8 id, u8 offset,
+		       const u8 *pattern, const u8 *mask, u8 len)
+{
+	struct AddPatternCmd cmd = { 0 };
+	int mask_len;
+
+	if (!len || len > WOW_PATTERN_SIZE || id >= WOW_MAX_PATTERNS)
+		return -EINVAL;
+	mask_len = ALIGN(len, WOW_PATTERN_MASK_SIZE) / WOW_PATTERN_MASK_SIZE;
+	cmd.Cmd = Add_Pattern_Cmd;
+	cmd.vid = vid;
+	cmd.pattern_offset = offset;
+	cmd.pattern_len = len;
+	cmd.pattern_id = id;
+	memcpy(cmd.mask, mask, min_t(int, mask_len, WOW_PATTERN_MASK_SIZE));
+	memcpy(cmd.pattern, pattern, len);
+	return w1_send_cmd(w1, &cmd, sizeof(cmd));
+}
+
+int w1_set_suspend(struct w1_dev *w1, bool enable, u8 mode, u32 filters)
+{
+	struct SuspendCmd cmd = { 0 };
+	u32 ptr;
+	int ret;
+
+	cmd.Cmd = WoW_Enable_Cmd;
+	cmd.vid = 0;
+	cmd.enable = enable ? 1 : 0;
+	if (enable) {
+		cmd.wow = (mode == 1);
+		cmd.deepsleep = (mode == 2);
+	}
+	cmd.filters = filters;
+	if (w1_debug)
+		pr_info("aml_w1: %s mode=%u filters=0x%x\n",
+			enable ? "suspend" : "resume", mode, filters);
+	ret = w1_send_cmd(w1, &cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+
+	if (enable) {
+		w1_set_host_sleep_req(w1, true);
+		w1->fw_ps_status = HAL_FW_IN_SLEEP;
+	} else {
+		w1_set_host_sleep_req(w1, false);
+		w1->fw_ps_status = HAL_FW_IN_ACTIVE;
+		ptr = w1_get_rw_ptr(w1, 0);
+		w1->rx_host_offset = ((ptr >> 16) & 0xffff) * 4;
+		w1->tx_page_offset = ptr & 0xffff;
+	}
+	return 0;
 }
 
 void w1_set_preamble(struct w1_dev *w1, bool short_preamble)

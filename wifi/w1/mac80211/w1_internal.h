@@ -19,6 +19,11 @@
 #define W1_RX_FIFO_EXTRA		(2 * 512)
 #define W1_TX_DESC_OFFSET_ALIGN		8
 #define W1_MAX_STA			32
+#define W1_MAX_BA_ENTRIES		64
+#define W1_MAX_AMPDU_FRAMES		6
+#define W1_TX_MAX_INFLIGHT		16
+#define W1_AMPDU_MINPLEN		256
+#define W1_AGGR_DELIM_SZ		4
 
 struct hw_interface;
 
@@ -31,6 +36,14 @@ struct w1_tx_slot {
 struct w1_sta_entry {
 	u8 mac[ETH_ALEN];
 	u16 aid;
+	bool used;
+};
+
+struct w1_ba_entry {
+	u8 mac[ETH_ALEN];
+	u8 tid;
+	u16 ssn;
+	u16 buf_size;
 	bool used;
 };
 
@@ -48,6 +61,7 @@ struct w1_dev {
 	struct w1_tx_slot tx_slots[W1_TX_SLOTS];
 	unsigned long tx_cookie;
 	struct w1_sta_entry sta_table[W1_MAX_STA];
+	struct w1_ba_entry ba_table[W1_MAX_BA_ENTRIES];
 
 	void *rx_buf;
 	u32 rx_buf_size;
@@ -56,10 +70,13 @@ struct w1_dev {
 	u32 rx_host_offset;
 	u32 tx_page_offset;
 	u16 tx_page_free;
+	u16 tx_inflight;
 	u8 tx_done_counter;
 	u16 tx_page_done_counter;
 	u8 fw_event_counter;
 	u8 fw_ps_status;
+	bool ps_enabled;
+	bool suspended;
 
 	unsigned int irq;
 	bool irq_registered;
@@ -110,7 +127,18 @@ int w1_set_bssid(struct w1_dev *w1, const u8 *bssid);
 int w1_register_sta(struct w1_dev *w1, u8 vid, u16 sta_id,
 		    const u8 *mac, bool encrypt);
 int w1_unregister_sta(struct w1_dev *w1, u8 vid, u16 sta_id);
+int w1_add_ba(struct w1_dev *w1, u8 vid, u16 sta_id, u8 tid, u16 ssn,
+	      u8 buf_size, u8 role);
+int w1_del_ba(struct w1_dev *w1, u8 vid, u16 sta_id, u8 tid, u8 role);
 u8 w1_lookup_sta_id(struct w1_dev *w1, const u8 *mac);
+int w1_ba_set_tx(struct w1_dev *w1, const u8 *mac, u8 tid, u16 ssn,
+		 u16 buf_size);
+bool w1_ba_get_tx(struct w1_dev *w1, const u8 *mac, u8 tid, u16 *ssn,
+		  u16 *buf_size);
+bool w1_ba_is_tx_active(struct w1_dev *w1, const u8 *mac, u8 tid);
+void w1_ba_clear(struct w1_dev *w1, const u8 *mac, u8 tid);
+void w1_ba_del_sta(struct w1_dev *w1, const u8 *mac);
+void w1_ba_clear_all(struct w1_dev *w1);
 void w1_add_sta_entry(struct w1_dev *w1, const u8 *mac, u16 aid);
 void w1_del_sta_entry(struct w1_dev *w1, const u8 *mac);
 void w1_clear_sta_table(struct w1_dev *w1);
@@ -119,6 +147,11 @@ int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval);
 int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable);
 int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode);
 int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable);
+int w1_set_power_save(struct w1_dev *w1, bool enable);
+int w1_set_suspend(struct w1_dev *w1, bool enable, u8 mode, u32 filters);
+int w1_add_wow_pattern(struct w1_dev *w1, u8 vid, u8 id, u8 offset,
+		       const u8 *pattern, const u8 *mask, u8 len);
+u32 w1_get_rw_ptr(struct w1_dev *w1, u8 vid);
 void w1_set_preamble(struct w1_dev *w1, bool short_preamble);
 void w1_set_slot_time(struct w1_dev *w1, u32 slot_us);
 void w1_set_retry_limits(struct w1_dev *w1, u32 lretry, u32 sretry);
@@ -137,6 +170,8 @@ void w1_tx_deinit(struct w1_dev *w1);
 void w1_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
 	   struct sk_buff *skb);
 void w1_tx_complete_irq(struct w1_dev *w1);
+void w1_tx_drop_queue(struct w1_dev *w1);
+void w1_tx_resume_sync(struct w1_dev *w1);
 
 void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr);
 void w1_rx_flush(struct w1_dev *w1);

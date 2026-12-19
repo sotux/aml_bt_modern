@@ -1,13 +1,13 @@
-# W1 WiFi mac80211 Stage-A/B/C Capability Matrix
+# W1 WiFi mac80211 Stage-A/B/C/D Capability Matrix
 
 > Date: 2026-12-19
-> Status: Stage A PoC, Stage B and Stage C **verified on W1 hardware**: STA on 2.4 GHz HT20/5 GHz HT40 and AP on 2.4 GHz HT20 work with WPA2-PSK/CCMP, mac80211 SW crypto, WMM/RTS/CTS/short-preamble/retry config and TX ACK status; 1400-byte pings run at 0% loss; AP/P2P remain-on-channel and P2P device interface are verified; BT `hci0` stays up while WiFi is active.
+> Status: Stage A PoC, Stage B, Stage C and Stage D **verified on W1 hardware**: STA/AP on 2.4 GHz/5 GHz HT20/HT40 with WPA2-PSK/CCMP, mac80211 SW crypto, WMM/RTS/CTS/short-preamble/retry config, TX ACK status, AP/P2P ROC and P2P device; Stage D adds A-MPDU/Block Ack (TX and RX), mac80211 PS and WoWLAN mapping with shared SDIO GPL bus ops; BT `hci0` stays up while WiFi is active.
 
 ## Implemented in `aml_w1_mac80211.ko`
 
 | Area | Implemented | Notes |
 |---|---|---|
-| SDIO shared core | Yes | Consumes `aml_sdio.ko` (`w1_g_w1_hif_ops`, `w1_g_w1_hwif_sdio`); never registers a second SDIO driver. |
+| SDIO shared core | Yes (Stage D) | Consumes the immutable `aml_sdio.ko` GPL ops table `w1_get_sdio_bus_ops()` (`wake_w1`, PM suspend/resume, power lock, EFUSE/firmware helpers, IRQ number, SDIO func access); never registers a second SDIO driver or touches legacy global state directly. |
 | W1 PMU power-on | Yes | Ported from legacy `config_pmu_reg(true)` sequence; calibration then PMU power-on matches legacy probe order. |
 | Firmware download | Yes | Embedded `fwICCM` (160K = 96K ROM + 64K RAM) and `fwDCCM` (48K); RISC-V boot sequence matches legacy `hal_download_wifi_fw_img()`. |
 | Host/HAL init | Yes | Command FIFO, `HW_CONFIG`, RX SRAM base, SDIO misc control, IRQ enable; also sets `RG_WIFI_IF_FW2HST_MASK=0xffffffff`, `MAC_CONTROL|BIT(20)`, and enables `COEXIST_CMD`. |
@@ -19,12 +19,15 @@
 | Channel width | Yes | Uses `cfg80211_chan_def` center channel and primary offset (`SW_COFF_*`) for W1 `CHANNEL_SWITCH_CMD`; RX converts W1 center channel back to primary channel for `ieee80211_rx_status`. |
 | STA interface | Yes | `add/change/remove_interface`, `config`, `bss_info_changed`, `sta_state` (register/unregister station ID 1). `sta_state` is used without `sta_add`/`sta_remove` (5.15 rejects both being present). |
 | SW scan | Yes | Uses mac80211 SW scan; channel switches sent to firmware via `CHANNEL_SWITCH_CMD`. Probe Request/beacons/probe responses observed on 2.4 GHz and 5 GHz. Firmware `MAC_SCAN_CMD` is not required. |
-| TX | Yes (Stage B) | Single-MPDU, non-aggregated; maps legacy and HT MCS rates, fallback-rate slots, retry count, NoAck, RTS/CTS, short-GI, short-preamble via `wifi_conf_mib`, LDPC flag pass-through, protection/PMF flag; waits for free TX pages. Reports ACK / no-ACK-transmitted / failure and retry counts through `ieee80211_tx_status_irqsafe()` with `REPORTS_TX_ACK_STATUS`. |
-| RX | Yes (Stage B) | Parses W1 RX descriptors into `ieee80211_rx_status` (primary channel/BW, legacy/HT/VHT rate, RSSI, short-GI, decrypt/MIC/ICV/keymiss flags); passes raw 802.11 frames to `ieee80211_rx_irqsafe()`. |
+| TX | Yes (Stage B/D) | Maps legacy and HT MCS rates, fallback-rate slots, retry count, NoAck, RTS/CTS, short-GI, short-preamble via `wifi_conf_mib`, LDPC flag pass-through, protection/PMF flag; waits for free TX pages and caps in-flight MPDUs (16). Supports single-MPDU and A-MPDU aggregate transmission (up to 6 MPDUs per aggregate, matching W1/BT coexist capability) with legacy delimiter/padding `AGGR_len`, sub-descriptors, `MpduNum`/`aggr_page_num` and composite SDIO FUNC4 write. Reports ACK / no-ACK-transmitted / failure and retry counts through `ieee80211_tx_status_irqsafe()` with `REPORTS_TX_ACK_STATUS`. |
+| RX | Yes (Stage B/D) | Parses W1 RX descriptors into `ieee80211_rx_status` (primary channel/BW, legacy/HT/VHT rate, RSSI, short-GI, decrypt/MIC/ICV/keymiss flags); passes raw 802.11 frames (including A-MPDU MPDUs) to `ieee80211_rx_irqsafe()` where mac80211 performs Block Ack reordering. |
 | SW crypto | Yes (Stage B decision) | `set_key` returns `-EOPNOTSUPP`, so mac80211 performs CCMP encryption/decryption; WPA2-PSK/CCMP verified on 2.4 GHz and 5 GHz. W1 marks protected RX frames `keymiss_err=1` when no CAM key exists; driver passes those raw encrypted frames to mac80211 and only drops `mic_err`/`icv_err` frames. W1 hardware CAM offload remains unimplemented. |
 | Conf TX / WMM | Yes (Stage B) | `conf_tx` maps mac80211 AC numbering (VO/VI/BE/BK) to W1 AC numbering (BE/BK/VI/VO), converts CW exponents and sends `AC_*_Param_Cmd`; RTS threshold, ERP CTS protection, short preamble, slot time and long/short retry limits are mapped and verified via driver configuration logs. |
 | TX status / ACK | Yes (Stage B) | Reports `IEEE80211_TX_STAT_ACK` for acknowledged unicast, `IEEE80211_TX_STAT_NOACK_TRANSMITTED` for successful no-ACK frames, ACK RSSI when valid, and combined long+short retry count. |
 | Interface modes / combinations | Yes (Stage C) | Advertises managed, AP, monitor, P2P-client, P2P-GO and P2P-device; declares `ieee80211_iface_combination` with one STA/AP/P2P-client/P2P-GO interface plus one P2P-device on a single channel. P2P-device creation was verified with `iw dev wlan0 interface add ... type __p2pdev`. |
+| A-MPDU / Block Ack | Yes (Stage D) | Implements `.ampdu_action` TX_START/TX_OPERATIONAL/TX_STOP and RX_START/RX_STOP, maps `Add_BA_Struct` (`ADDBA_OK_CMD`, initiator/responder roles) and `Delete_TxBA_Struct` (`Del_BA_CMD`), keeps a 64-entry BA table keyed by station MAC/TID, and cleans sessions on station removal/interface stop. TX aggregates QoS frames only when mac80211 marks `IEEE80211_TX_CTL_AMPDU` and a TX BA session is active; non-aggregated fallback remains unchanged. |
+| Power save | Yes (Stage D) | Advertises `SUPPORTS_PS`/`PS_NULLFUNC_STACK`; maps `IEEE80211_CONF_CHANGE_PS` to W1 `Power_Save_Cmd` (`PS_DOZE`/`PS_ACTIVE`), W1 PMU `HOST_SLEEP_REQ` and firmware wake callback state machine. mac80211 handles nullfunc/PS-Poll/TIM in software; U-APSD client is not advertised because mac80211 5.15 rejects U-APSD with `PS_NULLFUNC_STACK`. |
+| WoWLAN / suspend-resume | Yes (Stage D) | Registers `WIPHY_WOWLAN_ANY/MAGIC_PKT/DISCONNECT/EAP_IDENTITY_REQ/4WAY_HANDSHAKE` with up to 4 patterns of 52 bytes; `.suspend` maps configured associated-STA WoW to `WoW_Enable_Cmd` + `Add_Pattern_Cmd`, `.resume` disables WoW, resyncs W1 RX/TX SDIO pointers via `GET_SDIO_PTR_CMD` and TX done counters; `.set_wakeup` propagates `device_set_wakeup_enable()`. Non-WoW suspend returns 1 so mac80211 performs normal interface deconfigure/restart. SDIO PM suspend/resume callbacks call shared `hif_suspend` and preserve shared BT/PMU sequencing. |
 | AP mode | Yes (Stage C) | `start_ap`, `stop_ap`, and `bss_info_changed` (`BSS_CHANGED_BEACON`, `BSS_CHANGED_BEACON_ENABLED`, `BSS_CHANGED_BEACON_INT`, ERP preamble/slot) map to W1 `Bcn_Frm_Addr_Cmd`, `BCNInterval_Cmd` and `Beacon_Enable_Cmd`, plus W1 `TxDescPage`/`OtherTxPage` beacon buffer construction. mac80211 5.15 has no driver `set_beacon`/`change_beacon` callbacks; beacon updates arrive through `BSS_CHANGED_BEACON` and are rebuilt with `ieee80211_beacon_get()`. Verified WPA2-PSK/CCMP AP with wpa_supplicant AP mode: beacon, probe response, auth/assoc, EAPOL/data and 1400-byte ping. |
 | P2P / remain-on-channel | Yes (Stage C) | `remain_on_channel` switches the W1 channel and signals `ieee80211_ready_on_channel()`; delayed work signals `ieee80211_remain_on_channel_expired()` and restores the operating channel when associated/AP. `cancel_remain_on_channel` cancels the work and restores the channel without an expiry event. Verified ROC start/expiry and cancellation via `iw dev wlan0 offchannel` and interface-down cancellation. Management/action frames use the normal mac80211 TX path (`w1_tx`); mac80211 5.15 has no separate driver `mgmt_tx` callback. TX status for management frames was verified via wpa_supplicant AP auth/assoc/deauth. |
 | AP station/AID lifecycle | Yes (Stage C) | `sta_state` registers/unregisters AP stations using `sta->aid` with `RegStaID_CMD`/`UnRegStaID_CMD`, keeps a MAC-to-AID table, and TX uses the station AID (low byte) for AP unicast, 0 for group/unknown AP frames, and 1 for STA mode. Verified AID 1 on the first client; station unregister on client disconnect and beacon/TIM update were observed. |
@@ -58,7 +61,7 @@ Bring-up findings recorded for future work:
 - **2.4 GHz HT20**: SOTUX-IoT at channel 6 (2437 MHz, width 20 MHz), WPA2-PSK/CCMP; negotiated MCS7 short GI (72.2 MBit/s), short preamble active, ERP CTS protection observed (`cts=1` in TX debug), 30 x 1400-byte pings at 0.1 s: 0% loss.
 - **Control paths**: `iw phy <phy> set retry short 3 long 7` produced `retry limits long=7 short=3`; `iw phy <phy> set rts 100` produced `rts=1` in TX descriptor building; `short preamble 0 -> 1` and `slot time` updates observed; WMM `conf_tx` implements the mac80211 VO/VI/BE/BK to W1 BE/BK/VI/VO AC mapping.
 - **BT coexistence**: `hci0` stayed up during both 2.4 GHz and 5 GHz WiFi runs.
-- **Known scope limits**: HT LDPC/STBC/VHT and A-MPDU are not advertised/implemented; hardware CAM is not used (SW crypto decision above).
+- **Known scope limits at Stage B**: HT LDPC/STBC/VHT and A-MPDU were not advertised yet (A-MPDU was added in Stage D); hardware CAM is not used (SW crypto decision above).
 
 ## Stage-C hardware verification (2026-12-19)
 
@@ -70,12 +73,19 @@ Bring-up findings recorded for future work:
 - **BT coexistence**: `hci0` remained `UP RUNNING PSCAN` while the W1 AP was active.
 - **Important AP bring-up finding**: W1 `CHANNEL_SWITCH_CMD` requires `Channel_Switch.res[0] = 1` (soft-AP mode bit) when starting AP; without it the firmware did not transmit beacons. The driver now sets this bit based on `w1->ap_mode`. Also note that `iw ap start` only programs the beacon; authentication/association needs a userspace MLME (wpa_supplicant AP mode or hostapd). Background wpa_supplicant/connman scans temporarily pause AP beacons via mac80211 `BSS_CHANGED_BEACON_ENABLED`; stop/disable WiFi management during beacon-only tests.
 
+## Stage-D hardware verification (2026-12-19)
+
+- **A-MPDU / Block Ack**: mac80211 TX BA and RX BA sessions were established (`ampdu tx start`, `ampdu rx start`, `addba` logs), and A-MPDU aggregates with `n=1..4` returned `TX_DESCRIPTOR_STATUS_OK` (`status=1`) in debug runs. A 4 MB and 16 MB TCP transfer in each direction between W1 AP (`W1TEST`, 2.4 GHz HT20, WPA2-PSK/CCMP) and a Linux host produced identical MD5 checksums (`device→host` and `host→device`), with ping continuing at 0% loss. Limiting aggregates to 6 MPDUs avoids a W1 firmware hang observed with larger aggregate bursts under sustained high-throughput traffic.
+- **STA power save**: W1 STA on `SOTUX-IoT` (2.4 GHz, WPA2-PSK/CCMP); `iw dev wlan0 set power_save on` logged `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE` transitions and host pings to the device completed 10/10 with 0% loss while power save was enabled; beacons and reboot/assoc traffic stayed functional.
+- **WoWLAN**: `iw phy phyX wowlan enable magic-packet disconnect` succeeded and showed the enabled triggers; `.set_wakeup` was invoked. The full system suspend/resume wake-source path was not exercised in the automated session (requires a real suspend/wake event), but the WoW command, pattern, pointer-resync and shared SDIO PM callbacks are implemented.
+- **Regression**: W1 AP with `w1_debug=0` remained associated and beaconing during bidirectional bulk traffic; BT `hci0` stayed `UP RUNNING PSCAN` with no BT errors; module unload/reload succeeded cleanly.
+
 ## Not implemented yet
 
 - Hardware encryption/CAM key offload; RX replay counter tracking; explicit FCS error reporting (firmware strips FCS).
 - VHT capabilities (HT 1x1 HT20/HT40 is implemented; VHT/LDPC/STBC advertising is not).
-- A-MPDU aggregation / Block Ack.
-- Power save / U-APSD / WoW / suspend-resume.
+- U-APSD client mode: mac80211 5.15 rejects U-APSD with `PS_NULLFUNC_STACK`; W1 power save is exposed through the mac80211 PS/nullfunc stack path. Legacy W1 software U-APSD trigger logic is not ported.
+- Full system-level WoWLAN wake-source validation (real suspend/wake event), ARP offload and IPv6 neighbor offload.
 - `configure_filter` firmware RX filter mapping (`phy_set_rx_filter`), monitor/injection promiscuous modes.
 - Deauth/Action frame explicit TX verification beyond AP management status; full P2P GO/client workflow and Wi-Fi Display/NoA firmware commands.
 - Firmware download from `/lib/firmware`; `fucode_em4.h` remains embedded like the legacy driver.
