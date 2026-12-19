@@ -33,6 +33,9 @@ struct w1_tx_frame_info {
 	u16 fc;
 	u16 seq;
 	u32 rate_flags;
+	u16 crypto_len;
+	u8 encrypt_type;
+	u8 key_id;
 	u16 flags;
 	u16 flags2;
 	bool group;
@@ -120,6 +123,7 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	struct ieee80211_tx_rate *rate = &info->control.rates[0];
+	struct ieee80211_key_conf *hw_key = info->control.hw_key;
 	int frame_len = skb->len;
 	u16 fc;
 	bool is_mgmt, is_data, is_qos;
@@ -141,6 +145,17 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 	fi->use_cts = info->control.use_cts_prot;
 	fi->band = info->band;
 	fi->rate_count = max_t(u8, rate->count, 1);
+	fi->encrypt_type = WIFI_NO_WEP;
+	fi->key_id = 0;
+	fi->crypto_len = 0;
+	if (hw_key) {
+		fi->encrypt_type = w1_cipher_to_encrypt_type(hw_key->cipher);
+		if (fi->encrypt_type == WIFI_NO_WEP)
+			return -EOPNOTSUPP;
+		fi->key_id = hw_key->keyidx >= 0 ?
+			(u8)hw_key->keyidx : 0;
+		fi->crypto_len = w1_cipher_crypto_ext_len(hw_key->cipher);
+	}
 
 	if (!w1->ap_mode)
 		fi->sta_id = 1;
@@ -177,7 +192,7 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 		fi->flags |= WIFI_IS_CTSEN;
 	if (info->flags & IEEE80211_TX_CTL_LDPC)
 		fi->flags2 |= TX_DESCRIPTER_ENABLE_TX_LDPC;
-	if (ieee80211_has_protected(fc))
+	if (ieee80211_has_protected(fc) && !hw_key)
 		fi->flags |= WIFI_IS_PMF;
 
 	fi->seq = frame_len >= 24 ? get_unaligned_le16(skb->data + 22) : 0;
@@ -207,7 +222,10 @@ static bool w1_tx_ampdu_compatible(const struct w1_tx_frame_info *a,
 	       a->rate_count == b->rate_count &&
 	       a->band == b->band &&
 	       a->use_rts == b->use_rts &&
-	       a->use_cts == b->use_cts;
+	       a->use_cts == b->use_cts &&
+	       a->encrypt_type == b->encrypt_type &&
+	       a->key_id == b->key_id &&
+	       a->crypto_len == b->crypto_len;
 }
 
 static void w1_tx_assign_seq(struct w1_dev *w1, struct sk_buff *skb,
@@ -263,7 +281,8 @@ static int w1_tx_calc_aggr_len(struct w1_tx_frame_info *infos, int n)
 	int i;
 
 	for (i = 0; i < n; i++) {
-		int packetlen = infos[i].frame_len + FCS_LEN;
+		int packetlen = infos[i].frame_len + infos[i].crypto_len +
+				FCS_LEN;
 		int al_delta = W1_AGGR_DELIM_SZ + packetlen;
 		int ndelim = w1_aggr_ndelim(packetlen);
 
@@ -292,7 +311,8 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 	if (ampdu)
 		total_aggr_len = w1_tx_calc_aggr_len(infos, n);
 	else
-		total_aggr_len = infos[0].frame_len + FCS_LEN;
+		total_aggr_len = infos[0].frame_len + infos[0].crypto_len +
+				FCS_LEN;
 
 	total_bytes = total_pages * PAGE_LEN;
 	buf = kzalloc(total_bytes, GFP_KERNEL);
@@ -306,20 +326,22 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 		struct hi_agg_tx_desc agg = { 0 };
 		struct hi_tx_priv_hdr priv = { 0 };
 		struct hi_tx_desc *desc = (struct hi_tx_desc *)(buf + offset);
-		u8 ndelim = ampdu ? w1_aggr_ndelim(fi->frame_len + FCS_LEN) : 0;
+		u8 ndelim = ampdu ?
+			w1_aggr_ndelim(fi->frame_len + fi->crypto_len +
+				       FCS_LEN) : 0;
 
 		w1_tx_assign_seq(w1, skb, fi);
 
 		agg.StaId = fi->sta_id;
 		w1_tx_fill_rates(w1, info, &agg, fi->hw_rate);
-		agg.EncryptType = WIFI_NO_WEP;
-		agg.KeyId = 0;
+		agg.EncryptType = fi->encrypt_type;
+		agg.KeyId = fi->key_id;
 		agg.TID = fi->tid;
 		agg.queue_id = fi->qid;
 		agg.vid = 0;
 		agg.MpduNum = ampdu ? n : 1;
 		agg.AGGR_len = ampdu ? total_aggr_len :
-			fi->frame_len + FCS_LEN;
+			fi->frame_len + fi->crypto_len + FCS_LEN;
 		agg.aggr_page_num = ampdu ? total_pages : fi->page_num;
 		agg.FLAG = fi->flags;
 		if (ampdu)
@@ -335,7 +357,7 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 			priv.Flag |= WIFI_MORE_AGG;
 		priv.Seqnum = (fi->seq >> 4) & 0xfff;
 		priv.FrameControl = fi->fc;
-		priv.EncryptType = WIFI_NO_WEP;
+		priv.EncryptType = fi->encrypt_type;
 
 		memcpy(desc->txdata, skb->data, fi->frame_len);
 		desc->TxPriv.PageNum = fi->page_num;
@@ -369,15 +391,25 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 			if (i == 0)
 				first_desc = desc;
 		}
+		if (fi->encrypt_type != WIFI_NO_WEP) {
+			u8 pn_sta = desc->TxPriv.StaId;
+
+			if (!desc->TxOption.is_bc && pn_sta >= WIFI_MAX_STA)
+				pn_sta %= WIFI_MAX_STA;
+			assign_tx_desc_pn(desc->TxOption.is_bc,
+					  desc->TxPriv.vid, pn_sta, desc,
+					  desc->TxOption.key_type);
+		}
 		desc->TxOption.pkt_position = AML_PKT_IN_HAL;
 		desc->TxPriv.hostcallbackid = slots[i];
 
 		if (w1_debug)
-			pr_info("w1_tx: %s n=%d idx=%d len=%d seq=%u fc=0x%04x a1=%pM sta=%u tid=%u qid=%u rate=0x%02x bw=%u pages=%d total_pages=%d\n",
+			pr_info("w1_tx: %s n=%d idx=%d len=%d seq=%u fc=0x%04x a1=%pM sta=%u tid=%u qid=%u rate=0x%02x bw=%u enc=%u kid=%u pages=%d total_pages=%d\n",
 				ampdu ? "ampdu" : "single", n, i,
 				fi->frame_len, (fi->seq >> 4) & 0xfff, fi->fc,
 				skb->data + 4, fi->sta_id, fi->tid, fi->qid,
-				fi->hw_rate, fi->bw, fi->page_num, total_pages);
+				fi->hw_rate, fi->bw, fi->encrypt_type, fi->key_id,
+				fi->page_num, total_pages);
 
 		offset += fi->page_num * PAGE_LEN;
 	}

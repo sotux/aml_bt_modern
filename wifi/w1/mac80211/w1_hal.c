@@ -35,6 +35,11 @@ struct hal_private *hal_get_priv(void)
 	return &g_hal_priv;
 }
 
+void w1_hal_init(void)
+{
+	spin_lock_init(&g_hal_priv.pn_spinlock);
+}
+
 int hal_calc_mpdu_page(int mpdulen)
 {
 	return howmanypage(mpdulen + FW_TXDESC_DATAOFFSET, PAGE_LEN);
@@ -363,6 +368,172 @@ int w1_unregister_sta(struct w1_dev *w1, u8 vid, u16 sta_id)
 	if (w1_debug)
 		pr_info("aml_w1: unregister sta vid=%u aid=%u\n", vid, sta_id);
 	return w1_set_param_cmd(w1, UnRegStaID_CMD, vid, sta_id);
+}
+
+static u8 w1_replay_sta_index(u16 sta_id)
+{
+	return sta_id % WIFI_MAX_STA;
+}
+
+static void w1_replay_init(u8 vid, u16 sta_id, bool group, u8 cipher)
+{
+	struct hal_private *hal_priv = hal_get_priv();
+	unsigned long flags;
+	u8 idx;
+
+	if (vid >= WIFI_MAX_VID)
+		return;
+
+	spin_lock_irqsave(&hal_priv->pn_spinlock, flags);
+	if (group) {
+		memset(&hal_priv->mRepCnt[vid], 0,
+		       sizeof(hal_priv->mRepCnt[vid]));
+		hal_priv->mRepCnt[vid].txPN[0] = 1;
+	} else {
+		idx = w1_replay_sta_index(sta_id);
+		memset(&hal_priv->uRepCnt[vid][idx], 0,
+		       sizeof(hal_priv->uRepCnt[vid][idx]));
+		hal_priv->uRepCnt[vid][idx].txPN[0][0] = 1;
+	}
+	spin_unlock_irqrestore(&hal_priv->pn_spinlock, flags);
+	(void)cipher;
+}
+
+static void w1_replay_clear(u8 vid, u16 sta_id, bool group)
+{
+	struct hal_private *hal_priv = hal_get_priv();
+	unsigned long flags;
+	u8 idx;
+
+	if (vid >= WIFI_MAX_VID)
+		return;
+
+	spin_lock_irqsave(&hal_priv->pn_spinlock, flags);
+	if (group)
+		memset(&hal_priv->mRepCnt[vid], 0,
+		       sizeof(hal_priv->mRepCnt[vid]));
+	else {
+		idx = w1_replay_sta_index(sta_id);
+		memset(&hal_priv->uRepCnt[vid][idx], 0,
+		       sizeof(hal_priv->uRepCnt[vid][idx]));
+	}
+	spin_unlock_irqrestore(&hal_priv->pn_spinlock, flags);
+}
+
+int w1_set_unicast_key(struct w1_dev *w1, u8 vid, u16 sta_id, u8 cipher,
+		       u8 keyidx, const u8 key[32])
+{
+	struct hal_private *hal_priv = hal_get_priv();
+	struct UniCastKeyCmd cmd = { 0 };
+	int ret;
+
+	if (vid >= WIFI_MAX_VID)
+		return -EINVAL;
+
+	cmd.Cmd = UniCast_Key_Set_Cmd;
+	cmd.vid = vid;
+	cmd.StaId = sta_id & 0xff;
+	cmd.KeyType = cipher;
+	cmd.KeyLen = 32;
+	cmd.KeyId = keyidx;
+	cmd.PNStep = (cipher == WIFI_WPI) ? 2 : 1;
+	memcpy(cmd.Key, key, sizeof(cmd.Key));
+
+	ret = w1_send_cmd(w1, &cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+
+	memcpy(&hal_priv->sta_con_msg.unitikey, &cmd, sizeof(cmd));
+	w1_replay_init(vid, sta_id, false, cipher);
+	hal_priv->bhalUKeySet[vid] = 1;
+	if (w1_debug)
+		pr_info("aml_w1: ucast key vid=%u sta=%u type=%u idx=%u\n",
+			vid, cmd.StaId, cipher, keyidx);
+	return 0;
+}
+
+int w1_set_multicast_key(struct w1_dev *w1, u8 vid, u8 cipher, u8 keyidx,
+			 const u8 key[32], u8 key_len)
+{
+	struct hal_private *hal_priv = hal_get_priv();
+	struct MultiCastKeyCmd cmd = { 0 };
+	int ret;
+
+	if (vid >= WIFI_MAX_VID)
+		return -EINVAL;
+
+	cmd.Cmd = Multicast_Key_Set_Cmd;
+	cmd.vid = vid;
+	cmd.KeyId = keyidx;
+	cmd.KeyType = cipher;
+	cmd.KeyLen = key_len;
+	cmd.AuthRole = 1;
+	cmd.PNStep = 1;
+	memcpy(cmd.Key, key, sizeof(cmd.Key));
+
+	ret = w1_send_cmd(w1, &cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+
+	memcpy(&hal_priv->sta_con_msg.multikey, &cmd, sizeof(cmd));
+	w1_replay_init(vid, 0, true, cipher);
+	hal_priv->bhalMKeySet[vid] = 1;
+	if (w1_debug)
+		pr_info("aml_w1: mcast key vid=%u type=%u idx=%u len=%u\n",
+			vid, cipher, keyidx, key_len);
+	return 0;
+}
+
+int w1_clear_sta_key(struct w1_dev *w1, u8 vid, u16 sta_id)
+{
+	int ret;
+
+	ret = w1_set_param_cmd(w1, Reset_Key_Cmd, vid, sta_id);
+	if (w1_debug)
+		pr_info("aml_w1: clear sta key vid=%u sta=%u ret=%d\n",
+			vid, sta_id, ret);
+	w1_replay_clear(vid, sta_id, false);
+	return ret;
+}
+
+int w1_reset_mcast_key(struct w1_dev *w1, u8 vid)
+{
+	struct hal_private *hal_priv = hal_get_priv();
+	int ret = 0;
+
+	if (vid >= WIFI_MAX_VID)
+		return -EINVAL;
+
+	if (hal_priv->bhalMKeySet[vid])
+		ret = w1_set_param_cmd(w1, Reset_Key_Cmd, vid, MULTI_KEY_RST);
+	hal_priv->bhalMKeySet[vid] = 0;
+	w1_replay_clear(vid, 0, true);
+	if (w1_debug)
+		pr_info("aml_w1: reset mcast key vid=%u ret=%d\n", vid, ret);
+	return ret;
+}
+
+int w1_reset_all_keys(struct w1_dev *w1, u8 vid)
+{
+	struct hal_private *hal_priv = hal_get_priv();
+	unsigned long flags;
+	int ret = 0;
+
+	if (vid >= WIFI_MAX_VID)
+		return -EINVAL;
+
+	if (hal_priv->bhalUKeySet[vid] || hal_priv->bhalMKeySet[vid])
+		ret = w1_set_param_cmd(w1, Reset_Key_Cmd, vid, ALL_KEY_RST);
+	hal_priv->bhalUKeySet[vid] = 0;
+	hal_priv->bhalMKeySet[vid] = 0;
+	spin_lock_irqsave(&hal_priv->pn_spinlock, flags);
+	memset(hal_priv->uRepCnt[vid], 0, sizeof(hal_priv->uRepCnt[vid]));
+	memset(&hal_priv->mRepCnt[vid], 0,
+	       sizeof(hal_priv->mRepCnt[vid]));
+	spin_unlock_irqrestore(&hal_priv->pn_spinlock, flags);
+	if (w1_debug)
+		pr_info("aml_w1: reset all keys vid=%u ret=%d\n", vid, ret);
+	return ret;
 }
 
 int w1_add_ba(struct w1_dev *w1, u8 vid, u16 sta_id, u8 tid, u16 ssn,

@@ -3,7 +3,7 @@
 > 记录日期：2026-12-18  
 > 更新日期：2026-12-19
 > 目标：在保留 W1 SDIO/HAL/固件下载/电源与 BT 协作能力的前提下，重新实现一个基于 Linux mac80211 的 W1 WiFi host 驱动。  
-> 当前状态：**阶段 A PoC 与阶段 B 已在 W1 实机验证：2.4 GHz HT20（72.2 Mbps）和 5 GHz HT40（150 Mbps）、WPA2-PSK/CCMP 软件加解密、WMM/RTS/CTS/short preamble/retry、TX ACK status 与 1400 字节 ping 0% 丢包均通过；BT `hci0` 保持工作。** 现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线，CoreELEC 默认构建暂不切换。
+> 当前状态：**阶段 A/B/C/D/E 以及 VHT 能力、HT LDPC/RX STBC 广告、W1 硬件 CAM 加密已在 W1 实机验证：2.4 GHz/5 GHz HT/VHT80、WPA2-PSK/CCMP 硬件 CAM 双向 4 MB TCP MD5 一致、AP 2.4 GHz CCMP 双向 4 MB MD5 一致；BT `hci0` 保持工作。** CoreELEC `package.mk` 已切换并构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`。
 
 ---
 
@@ -80,8 +80,8 @@ wifi/w1/
 
 - **帧格式**：固件接受完整 802.11 帧；mac80211 生成的 Probe Request/Auth/Assoc/EAPOL/data 帧均可通过 W1 TX descriptor 发送，RX 返回原始 802.11 帧。固件负责 ACK/重传与 FCS 处理。
 - **扫描**：不需要固件扫描；host 切信道（`CHANNEL_SWITCH_CMD`）后发送 Probe Request 即可，RX 收到 2.4/5 GHz beacon/probe response。`MAC_SCAN_CMD` 未使用。
-- **STA 注册**：关联时通过 `sta_state` 映射到 `RegStaID_CMD`（STA ID 1）；使用软件加密时没有 CAM key，硬件对受保护 RX 帧标 `keymiss_err=1`，把原始密文帧交给 mac80211 软件解密即可（只丢弃 `mic_err`/`icv_err`）。
-- **TX descriptor**：支持 legacy 速率、重试次数、NoAck、RTS/CTS、fallback rate 槽位及 PMF/软件加密标志；A-MPDU/Block Ack 与硬件 CAM 未实现；HT/VHT 仅保留字段映射，未广告能力。
+- **STA 注册**：关联时通过 `sta_state` 映射到 `RegStaID_CMD`（STA ID 1）；CAM key 未匹配时硬件对受保护 RX 帧标 `keymiss_err=1`，驱动保留原始密文帧交给 mac80211 软件回退解密（只丢弃 `mic_err`/`icv_err`）。
+- **TX descriptor**：支持 legacy/HT/VHT rate、重试、NoAck、RTS/CTS、fallback rate、short GI、LDPC、PMF/软件加密标志、A-MPDU/Block Ack，以及硬件 CAM（`EncryptType`/`KeyId`/`TxOption.PN`，按 station/组播维护 replay counter 和聚合加密扩展长度）；HT RX LDPC/RX STBC 1-stream 与 1x1 VHT80（MCS0-9）能力已广告；未广告 TX STBC、VHT160/80+80、beamforming。
 - **RX descriptor**：提供 RSSI、rate、channel、bandwidth、decrypt/MIC/ICV/keymiss 状态；可填充 `ieee80211_rx_status`。
 - **关键实机陷阱**：连接时必须下载 DPD `MEMDATA` 表（4 KB，SDIO func5），否则 >=18 Mbps 的高速率帧会以 `TX_DESCRIPTOR_STATUS_AGED` 失败；`DPD_CALIBRATION_EVENT` 的重下载 + `DPD_MEMORY_CMD` 路径已实现（基本连接测试中未观察到该事件）。另外必须调用 `SET_IEEE80211_DEV()` 设置 wiphy 父设备，且不能同时注册 `.sta_state` 与 `.sta_add/.sta_remove`；固件事件处理回写 4 字节 ACK，与 legacy `hi_soft_fw_event()` 保持一致。
 - **BT 共存**：WiFi 关联与扫描期间 `hci0` 保持 `UP RUNNING PSCAN`，BT scan 正常；`COEXIST_CMD` 使能已加入初始化。
@@ -163,13 +163,9 @@ SDIO RX -> W1 RX descriptor
 
 #### 密钥与 STA
 
-- 如果 W1 CAM/HW 要求 host 下 key 和 STA ID：
-  - `sta_add/sta_state` 映射到 `phy_register_sta_id` / `phy_unregister_sta_id`；
-  - `set_key` 映射到 W1 CAM key 写入/清除命令；
-  - 注意 mac80211 的 key 生命周期与旧 `wifi_mac_encrypt.c` 不同，需要重新设计。
-- 如果 W1 硬件允许直接发送已由 mac80211 软件加密的帧：
-  - 优先验证软件加密路径；
-  - 需确认 RX 解密、replay 检查、TKIP MIC 是否由硬件或 mac80211 完成。
+- `sta_state` 映射到 `RegStaID_CMD` / `UnRegStaID_CMD`（STA 模式 STA ID 1，AP 使用 AID）。
+- `set_key` 映射到 W1 CAM 命令：`w1_keys.c` 维护 48 项 key 表和 `hw_key_idx`，将 WEP40/WEP104/TKIP/CCMP 写入 `UniCast_Key_Set_Cmd`/`Multicast_Key_Set_Cmd`/`Reset_Key_Cmd`；WEP 走 multicast key table，TKIP key 按 W1 的 temporal/RX MIC/TX MIC 布局重排。
+- MFP (`RX_MGMT`) 或不支持的 cipher 返回 `-EOPNOTSUPP`，由 mac80211 软件加密；CAM 未匹配的 RX `keymiss_err` 帧也交给 mac80211 软件回退。TX 侧在 descriptor 填 `EncryptType`/`KeyId`/`TxOption.PN`，并按 cipher 计入 WEP 8 / TKIP 20 / CCMP 16 字节聚合扩展长度。
 
 #### 扫描与连接
 
@@ -240,7 +236,7 @@ SDIO RX -> W1 RX descriptor
 
 ---
 
-## 5.1 当前实现状态（阶段 A/B/C/D/E）
+## 5.1 当前实现状态（阶段 A/B/C/D/E 与 VHT/CAM 阶段）
 
 已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建初版驱动，详细能力矩阵见
 [wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
@@ -251,11 +247,12 @@ SDIO RX -> W1 RX descriptor
 - W1 PMU 上电/校准顺序、`request_firmware("aml/w1_wifi_fw.bin")` 文件化固件下载（160K ICCM + 48K DCCM，通用 SDIO SRAM 分块写入）、CPU 启动；
 - host/HAL 初始化、命令 FIFO、EFUSE MAC 地址、RF 校准文件解析与命令发送；
 - GPIO threaded IRQ、RX SRAM ring 读取、TX descriptor 构建与 SDIO func4 发送；
-- mac80211 2.4G/5G 信道、legacy/HT 1x1 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
+- mac80211 2.4G/5G 信道、legacy/HT/VHT 1x1 速率、STA + monitor 接口、SW scan、硬件 CAM（CCMP 实机验证，WEP/TKIP 已实现）、MFP/不支持 cipher 的软件回退；
 - 阶段 B：HT20/HT40（MCS0-7，SGI20/40）、40 MHz 中心信道与 primary offset、W1 RX 中心信道到 primary 信道转换、`REPORTS_TX_ACK_STATUS` 与 ACK/no-ACK/retry 状态、WMM `conf_tx` AC 映射、RTS/CTS、short preamble、slot time、long/short retry limit 映射；
 - 阶段 C：AP 模式（`start_ap`/`stop_ap`、`bss_info_changed` 驱动 beacon buffer/interval/enable、`ieee80211_beacon_get()` 模板更新、W1 `TxDescPage`/`OtherTxPage` 构造）；STA/AP station AID 生命周期映射到 `sta_state` 与 `RegStaID_CMD`/`UnRegStaID_CMD`，AP TX 使用 AID、组播使用 0；`remain_on_channel`/`cancel_remain_on_channel`（ROC ready/expired、通道恢复）；`ieee80211_iface_combination`（STA/AP/P2P-client/P2P-GO + P2P-device 单通道）；管理/动作帧通过 mac80211 正常 TX 路径发送并返回 TX status；
 - 阶段 D：A-MPDU/Block Ack 映射（`.ampdu_action` TX/RX 会话、`ADDBA_OK_CMD`/`Del_BA_CMD`、64 项 BA 表、最多 6 MPDU A-MPDU、legacy `AGGR_len`/delimiter/padding、子描述符和组合 SDIO FUNC4 写）；mac80211 PS 流程（`SUPPORTS_PS`/`PS_NULLFUNC_STACK`、`IEEE80211_CONF_CHANGE_PS` -> W1 `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE`、PMU `HOST_SLEEP_REQ`、固件唤醒状态机）；WoWLAN/suspend-resume 映射（`WIPHY_WOWLAN_*`、`Add_Pattern_Cmd`、`WoW_Enable_Cmd`、`GET_SDIO_PTR_CMD` 指针恢复、`.set_wakeup`、共享 SDIO PM 回调）；共享 SDIO/PMU 接口收敛为 `w1_get_sdio_bus_ops()` GPL ops；
 - 阶段 E：删除旧 `vlsicomm` WiFi 栈源码（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`wifi_crypto`、Android/旧内核兼容代码、旧 `vmac1` 命名 hack）；保留 `aml_sdio.ko` 共享 SDIO/PMU 层、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 和 RF/配置文件；CoreELEC `package.mk` 改为构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`，`modules-load.d`/`modprobe.d` 切换为新模块；
+- VHT/CAM 阶段：HT LDPC/RX STBC 与 1x1 VHT80 MCS0-9 能力广告；`w1_keys.c` 的 48 项 CAM key 表、cipher 映射、WEP multicast key table 规则和 TKIP key 布局重排；`w1_hal.c` 的 `UniCast_Key_Set_Cmd`/`Multicast_Key_Set_Cmd`/`Reset_Key_Cmd` 封装与 replay counter 初始化；TX descriptor 的 `EncryptType`/`KeyId`/`TxOption.PN`、按 station/组播更新 PN、聚合加密扩展长度；RX 硬件解密帧 `RX_FLAG_DECRYPTED|RX_FLAG_IV_STRIPPED|RX_FLAG_MIC_STRIPPED` 标记与 `keymiss_err` 软件回退；接口/AP/STA 生命周期 key 清理；
 - `w1_txdesc.c` 复用保持下来的共享 `wifi_hal_txdesc.c`；
 - 固件文件化：将原 `fucode_em4.h` 的 `fwICCM`/`fwDCCM` 提取为 `firmware/w1_wifi_fw.bin`（208 KiB 原始布局），驱动通过标准 `request_firmware()` 读取并用通用 SDIO SRAM 分块写入路径下载，删除内嵌数组头文件。
 
@@ -287,9 +284,18 @@ SDIO RX -> W1 RX descriptor
 - 新的 `wifi/w1/vmac/Makefile` 只构建 `aml_sdio.ko`，`wifi/w1/mac80211/Makefile` 构建 `aml_w1_mac80211.ko`；两个模块在 CoreELEC 构建树通过 `kernel_make` 路径构建成功；
 - CoreELEC `package.mk`、`modules-load.d`、`modprobe.d` 已切换为加载 `aml_sdio` + `aml_w1_mac80211`，不再构建/加载 `vlsicomm`。
 
+阶段 F（VHT/CAM）实机验收（2026-12-19）：
+
+- 能力广告：`iw phy phy1 info` 显示 2.4/5 GHz HT RX LDPC、RX STBC 1-stream，VHT Capabilities `0x00000131`（max MPDU 7991、RX LDPC、short GI 80、RX STBC 1），1x1 MCS0-9，最高 390 Mbps；未广告 TX STBC、VHT160/80+80、80+80 和 beamforming。
+- STA 5 GHz VHT80：连接 `SOTUX-AP`（5200 MHz），`rx bitrate 390.0 MBit/s VHT-MCS 9 80MHz`；CCMP CAM key 安装日志 `ucast key ... type=4 idx=0`、`mcast key ... type=4 idx=1`，RX `decrypt=4`、TX `enc=4 kid=0`；host 与盒子之间 4 MB TCP GET/PUT 双向 MD5 一致；断连/重连后 key 正确清除并重装，ping 0% 丢包，`keymiss/mic/icv` 错误计数为 0。
+- AP 2.4 GHz HT20：wpa_supplicant AP mode（WPA2-PSK/CCMP，channel 6，10.42.0.1/24）与 host STA；单播/组播 CAM key（单播 `sta=1`，组播 `kid=0/2`）；4 MB HTTP GET/PUT 双向 MD5 一致（盒子→host 和 host→盒子）；ping 0% 丢包；断连清除 pairwise/multicast key，stop AP 执行 reset all keys。
+- 未硬件验证：WEP40/WEP104/TKIP CAM 路径（已实现，测试 AP 未提供这些 cipher）、MFP/PMF（有意走 mac80211 软件回退）、AP 5 GHz VHT80。
+- 驱动注意：`w1_hal_init()` 必须在 key 安装/TX PN 更新前初始化 CAM replay counter 的自旋锁 `pn_spinlock`。
+
 尚未实现/未验证：
 
-- VHT capability、HT LDPC/STBC 广告、硬件 CAM 加密；
+- 显式 FCS 错误报告（firmware 剥离 FCS）、CAM replay counter 溢出处理以及 WEP/TKIP key 的实机验证；
+- TX STBC/DCM、VHT160/80+80、beamforming、2x2 MIMO（硬件为 1x1）；
 - U-APSD client（mac80211 5.15 不允许与 `PS_NULLFUNC_STACK` 同用；当前采用 mac80211 PS/nullfunc 软件流程）、完整系统级 WoWLAN 唤醒源验证、ARP/IPv6 offload；
 - 完整 P2P GO/client 流程（NoA/OPPPS）、Deauth/Action 帧显式单独验证、`configure_filter` 固件 RX filter 映射；
 - CoreELEC 的 `PKG_VERSION`/`PKG_SHA256` 需在 `aml_bt_modern` 新提交推送后更新为对应 GitHub archive 哈希。
@@ -302,7 +308,7 @@ SDIO RX -> W1 RX descriptor
 2. **TX 帧格式**：W1 固件可能对 TX descriptor 和帧头有私有要求，必须先做 TX/RX PoC。
 3. **RX 状态**：需要正确填充 `ieee80211_rx_status`，否则速率控制、扫描和漫游错误。
 4. **扫描模型**：W1 的 `phy_scan_cmd` 与 mac80211 SW scan 的配合需要实测，不能假设完全透明。
-5. **加密**：需要确认 CAM 是必须参与还是可以绕过；`set_key` 要正确处理 group/unicast、TKIP/CCMP、replay counter。
+5. **加密**：W1 CAM 已被实测可用于 CCMP；WEP/TKIP 路径已实现但未硬件验证；`set_key` 对 MFP/不支持的 cipher 保留 mac80211 软件回退，RX `keymiss_err` 帧也回退到软件解密；TX descriptor 加密扩展长度与 CAM replay counter 必须与硬件状态一致。
 6. **BT 共享 SDIO**：W1 BT 依赖 WiFi PMU 握手和 SDIO 访问；重构不能破坏 BT 的启动、唤醒和 suspend/resume。
 7. **接口命名**：mac80211 管理 P2P Device 接口，旧 `vmac1=p2p-dev-wlan0` hack 已在 Stage E 移除。
 8. **无 W2 需求时不要引入 W2 逻辑**：本次目标仅 W1，避免重新引入未验证的 W2 分支。

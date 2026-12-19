@@ -95,13 +95,28 @@ static struct ieee80211_supported_band w1_band_2ghz = {
 		.ht_supported = true,
 		.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		       IEEE80211_HT_CAP_SGI_20 |
-		       IEEE80211_HT_CAP_SGI_40,
+		       IEEE80211_HT_CAP_SGI_40 |
+		       IEEE80211_HT_CAP_LDPC_CODING |
+		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
 		.mcs = {
 			.rx_mask = { 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
 			.rx_highest = cpu_to_le16(72),
 			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
+		},
+	},
+	.vht_cap = {
+		.vht_supported = true,
+		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
+		       IEEE80211_VHT_CAP_RXLDPC |
+		       IEEE80211_VHT_CAP_SHORT_GI_80 |
+		       IEEE80211_VHT_CAP_RXSTBC_1,
+		.vht_mcs = {
+			.rx_mcs_map = cpu_to_le16(0xfffe),
+			.rx_highest = cpu_to_le16(390),
+			.tx_mcs_map = cpu_to_le16(0xfffe),
+			.tx_highest = cpu_to_le16(390),
 		},
 	},
 };
@@ -116,13 +131,28 @@ static struct ieee80211_supported_band w1_band_5ghz = {
 		.ht_supported = true,
 		.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		       IEEE80211_HT_CAP_SGI_20 |
-		       IEEE80211_HT_CAP_SGI_40,
+		       IEEE80211_HT_CAP_SGI_40 |
+		       IEEE80211_HT_CAP_LDPC_CODING |
+		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
 		.mcs = {
 			.rx_mask = { 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
 			.rx_highest = cpu_to_le16(150),
 			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
+		},
+	},
+	.vht_cap = {
+		.vht_supported = true,
+		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
+		       IEEE80211_VHT_CAP_RXLDPC |
+		       IEEE80211_VHT_CAP_SHORT_GI_80 |
+		       IEEE80211_VHT_CAP_RXSTBC_1,
+		.vht_mcs = {
+			.rx_mcs_map = cpu_to_le16(0xfffe),
+			.rx_highest = cpu_to_le16(390),
+			.tx_mcs_map = cpu_to_le16(0xfffe),
+			.tx_highest = cpu_to_le16(390),
 		},
 	},
 };
@@ -184,6 +214,7 @@ static int w1_op_start(struct ieee80211_hw *hw)
 	if (ret)
 		return ret;
 
+	w1_remove_all_keys(w1);
 	if (!w1->ap_mode)
 		w1_set_cam_mode(w1, 0, MODE_STA);
 	return 0;
@@ -203,6 +234,7 @@ static void w1_op_stop(struct ieee80211_hw *hw)
 	}
 	w1_clear_sta_table(w1);
 	w1_ba_clear_all(w1);
+	w1_remove_all_keys(w1);
 	w1_hw_stop(w1);
 }
 
@@ -222,6 +254,7 @@ static int w1_op_add_interface(struct ieee80211_hw *hw,
 		return -EOPNOTSUPP;
 
 	w1->vif = vif;
+	w1_remove_all_keys(w1);
 	w1_set_mac_addr(w1, vif->addr);
 	w1->ap_mode = w1_is_ap_vif(vif);
 	if (w1->ap_mode) {
@@ -250,6 +283,7 @@ static void w1_op_remove_interface(struct ieee80211_hw *hw,
 	}
 	w1_clear_sta_table(w1);
 	w1_ba_clear_all(w1);
+	w1_remove_all_keys(w1);
 	w1_interface_enable(w1, 0, false);
 	if (w1->vif == vif)
 		w1->vif = NULL;
@@ -423,6 +457,7 @@ static int w1_op_start_ap(struct ieee80211_hw *hw,
 	w1->beacon_interval = vif->bss_conf.beacon_int ?: 100;
 	w1_clear_sta_table(w1);
 	w1_ba_clear_all(w1);
+	w1_remove_all_keys(w1);
 
 	w1_set_mac_addr(w1, vif->addr);
 	w1_set_bssid(w1, vif->addr);
@@ -458,6 +493,7 @@ static void w1_op_stop_ap(struct ieee80211_hw *hw,
 	}
 	w1_clear_sta_table(w1);
 	w1_ba_clear_all(w1);
+	w1_remove_all_keys(w1);
 }
 
 static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
@@ -567,12 +603,14 @@ static int w1_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			 struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 			 struct ieee80211_key_conf *key)
 {
-	/*
-	 * Stage-B keeps encryption in mac80211 software crypto.  Returning
-	 * -EOPNOTSUPP makes mac80211 keep the key in software and hand us
-	 * already protected frames; W1 hardware CAM offload remains future work.
-	 */
-	return -EOPNOTSUPP;
+	struct w1_dev *w1 = hw->priv;
+
+	if (cmd == SET_KEY)
+		return w1_install_key(w1, sta, key);
+
+	if (cmd == DISABLE_KEY)
+		w1_remove_key(w1, key);
+	return 0;
 }
 
 static int w1_op_sta_state(struct ieee80211_hw *hw,
@@ -588,6 +626,7 @@ static int w1_op_sta_state(struct ieee80211_hw *hw,
 	    new_state >= IEEE80211_STA_ASSOC) {
 		u16 aid = ap ? sta->aid : 1;
 
+		w1_remove_sta_keys(w1, sta->addr, 0);
 		if (ap) {
 			if (!aid)
 				aid = 1;
@@ -600,6 +639,7 @@ static int w1_op_sta_state(struct ieee80211_hw *hw,
 		   new_state < IEEE80211_STA_ASSOC) {
 		u16 aid = ap ? (u16)(sta->aid & 0xff) : w1->sta_id;
 
+		w1_remove_sta_keys(w1, sta->addr, aid);
 		if (aid)
 			w1_unregister_sta(w1, 0, aid);
 		if (ap)

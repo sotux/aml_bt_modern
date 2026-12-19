@@ -30,6 +30,14 @@ static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 
 	memset(status, 0, sizeof(*status));
 
+	/* W1 hardware CAM decrypts and strips IV/MIC/ICV for frames matching an
+	 * installed key.  Frames reported with keymiss_err are still raw and
+	 * are handed to mac80211 for software crypto fallback.
+	 */
+	if (rxd->RxDecryptType != RX_PHY_NOWEP && !rxd->keymiss_err)
+		status->flag |= RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED |
+				RX_FLAG_MIC_STRIPPED;
+
 	/* W1 reports the center channel for 40 MHz frames; mac80211 expects
 	 * the primary (control) channel in status->freq.
 	 */
@@ -105,11 +113,9 @@ static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
 				rxd->Channel_BW, rxd->aggregation);
 	}
 	/*
-	 * Stage-A uses mac80211 software crypto, so no CAM key is installed.
-	 * The W1 hardware therefore marks protected RX frames with
-	 * keymiss_err=1 but still uploads the raw encrypted 802.11 frame;
-	 * pass those to mac80211 for software decryption.  MIC/ICV errors
-	 * reported by the hardware remain dropped.
+	 * If the W1 CAM has no matching key, hardware sets keymiss_err=1 and
+	 * uploads the raw encrypted frame; pass that to mac80211 for software
+	 * decryption fallback.  MIC/ICV errors reported by hardware are dropped.
 	 */
 	if (rxd->mic_err || rxd->icv_err) {
 		dev_kfree_skb_any(skb);

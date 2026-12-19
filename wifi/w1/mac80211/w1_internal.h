@@ -19,6 +19,7 @@
 #define W1_RX_FIFO_EXTRA		(2 * 512)
 #define W1_TX_DESC_OFFSET_ALIGN		8
 #define W1_MAX_STA			32
+#define W1_MAX_KEYS			48
 #define W1_MAX_BA_ENTRIES		64
 #define W1_MAX_AMPDU_FRAMES		6
 #define W1_TX_MAX_INFLIGHT		16
@@ -47,6 +48,16 @@ struct w1_ba_entry {
 	bool used;
 };
 
+struct w1_key_entry {
+	u8 mac[ETH_ALEN];
+	u8 sta_id;
+	u8 keyidx;
+	u8 enc_type;
+	u8 hw_idx;
+	bool pairwise;
+	bool used;
+};
+
 struct w1_dev {
 	struct ieee80211_hw *hw;
 	struct device *dev;
@@ -62,6 +73,7 @@ struct w1_dev {
 	unsigned long tx_cookie;
 	struct w1_sta_entry sta_table[W1_MAX_STA];
 	struct w1_ba_entry ba_table[W1_MAX_BA_ENTRIES];
+	struct w1_key_entry key_table[W1_MAX_KEYS];
 
 	void *rx_buf;
 	u32 rx_buf_size;
@@ -146,6 +158,21 @@ int w1_set_beacon_buf(struct w1_dev *w1, u8 vid, const u8 *beacon, size_t len);
 int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval);
 int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable);
 int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode);
+void w1_hal_init(void);
+int w1_set_unicast_key(struct w1_dev *w1, u8 vid, u16 sta_id, u8 cipher,
+		       u8 keyidx, const u8 key[32]);
+int w1_set_multicast_key(struct w1_dev *w1, u8 vid, u8 cipher, u8 keyidx,
+			 const u8 key[32], u8 key_len);
+int w1_clear_sta_key(struct w1_dev *w1, u8 vid, u16 sta_id);
+int w1_reset_mcast_key(struct w1_dev *w1, u8 vid);
+int w1_reset_all_keys(struct w1_dev *w1, u8 vid);
+u8 w1_cipher_to_encrypt_type(u32 cipher);
+u16 w1_cipher_crypto_ext_len(u32 cipher);
+int w1_install_key(struct w1_dev *w1, struct ieee80211_sta *sta,
+		   struct ieee80211_key_conf *key);
+void w1_remove_key(struct w1_dev *w1, struct ieee80211_key_conf *key);
+void w1_remove_sta_keys(struct w1_dev *w1, const u8 *mac, u16 sta_id);
+void w1_remove_all_keys(struct w1_dev *w1);
 int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable);
 int w1_set_power_save(struct w1_dev *w1, bool enable);
 int w1_set_suspend(struct w1_dev *w1, bool enable, u8 mode, u32 filters);

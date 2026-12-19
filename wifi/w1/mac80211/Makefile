@@ -17,7 +17,7 @@ endif
 ifneq ($(KERNELRELEASE),)
 
 obj-m += aml_w1_mac80211.o
-aml_w1_mac80211-objs := w1_mac80211.o w1_sdio.o w1_hal.o w1_tx.o w1_rx.o w1_txdesc.o
+aml_w1_mac80211-objs := w1_mac80211.o w1_sdio.o w1_hal.o w1_tx.o w1_rx.o w1_txdesc.o w1_keys.o
 
 ccflags-y += -I$(src) -I$(src)/../vmac -I$(src)/../common
 ccflags-y += -D$(SYSTEM_TYPE)

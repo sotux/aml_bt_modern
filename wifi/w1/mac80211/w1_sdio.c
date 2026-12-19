@@ -752,6 +752,7 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 
 	w1->dev = dev;
 	w1_global = w1;
+	w1_hal_init();
 
 	if (!bus) {
 		pr_err("aml_w1: aml_sdio bus ops unavailable\n");
