@@ -17,6 +17,10 @@ static char *mac_addr;
 module_param(mac_addr, charp, 0444);
 MODULE_PARM_DESC(mac_addr, "Override W1 WiFi MAC address (xx:xx:xx:xx:xx:xx)");
 
+unsigned int w1_debug;
+module_param(w1_debug, uint, 0644);
+MODULE_PARM_DESC(w1_debug, "Enable verbose TX/RX debug logging");
+
 static struct ieee80211_channel w1_2ghz_channels[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1, .max_power = 20 },
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2, .max_power = 20 },
@@ -189,11 +193,16 @@ static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
 	}
 
 	if (changed & BSS_CHANGED_ASSOC) {
+		bool was_associated = w1->associated;
+
 		w1->associated = info->assoc;
-		if (info->assoc)
+		if (info->assoc) {
 			w1->sta_id = 1;
-		else
+			if (!was_associated)
+				w1_connect_channel(w1);
+		} else {
 			w1->sta_id = 0;
+		}
 	}
 
 	if (changed & BSS_CHANGED_ERP_PREAMBLE)
@@ -227,6 +236,7 @@ static int w1_op_conf_tx(struct ieee80211_hw *hw,
 			 struct ieee80211_vif *vif, u16 ac,
 			 const struct ieee80211_tx_queue_params *params)
 {
+	static const u8 w1_ac_map[4] = { 3, 2, 0, 1 };
 	struct w1_dev *w1 = hw->priv;
 	u8 cwmin, cwmax;
 
@@ -236,7 +246,8 @@ static int w1_op_conf_tx(struct ieee80211_hw *hw,
 	cwmin = params->cw_min ? __ilog2_u32(params->cw_min + 1) : 0;
 	cwmax = params->cw_max ? __ilog2_u32(params->cw_max + 1) : 0;
 
-	w1_set_ac_param(w1, 0, ac, params->aifs, cwmin, cwmax, params->txop);
+	w1_set_ac_param(w1, 0, w1_ac_map[ac], params->aifs, cwmin, cwmax,
+			params->txop);
 	return 0;
 }
 
@@ -250,24 +261,6 @@ static int w1_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	 * the key in software and hand us already protected frames.
 	 */
 	return -EOPNOTSUPP;
-}
-
-static int w1_op_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			 struct ieee80211_sta *sta)
-{
-	return 0;
-}
-
-static int w1_op_sta_remove(struct ieee80211_hw *hw,
-			    struct ieee80211_vif *vif,
-			    struct ieee80211_sta *sta)
-{
-	struct w1_dev *w1 = hw->priv;
-
-	if (w1->sta_id)
-		w1_unregister_sta(w1, 0, w1->sta_id);
-	w1->sta_id = 0;
-	return 0;
 }
 
 static int w1_op_sta_state(struct ieee80211_hw *hw,
@@ -338,8 +331,6 @@ static const struct ieee80211_ops w1_ops = {
 	.set_frag_threshold = w1_op_set_frag_threshold,
 	.conf_tx = w1_op_conf_tx,
 	.set_key = w1_op_set_key,
-	.sta_add = w1_op_sta_add,
-	.sta_remove = w1_op_sta_remove,
 	.sta_state = w1_op_sta_state,
 	.sw_scan_start = w1_op_sw_scan_start,
 	.sw_scan_complete = w1_op_sw_scan_complete,
@@ -387,6 +378,8 @@ static int __init w1_init(void)
 	ret = w1_hw_probe(w1, NULL);
 	if (ret)
 		goto err_free;
+
+	SET_IEEE80211_DEV(hw, w1->dev);
 
 	if (is_zero_ether_addr(w1->mac_addr))
 		w1_get_mac_addr(w1, w1->mac_addr);

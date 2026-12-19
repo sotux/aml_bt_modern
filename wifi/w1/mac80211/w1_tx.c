@@ -20,11 +20,9 @@ static const u8 w1_tid_to_ac[8] = {
 	0, 1, 1, 0, 2, 2, 3, 3,
 };
 
-static int w1_rate_to_hw(struct w1_dev *w1, struct ieee80211_tx_info *info,
-			 u8 *bw)
+static u8 w1_tx_rate_to_hw(struct w1_dev *w1, struct ieee80211_tx_info *info,
+			   struct ieee80211_tx_rate *rate, u8 *bw)
 {
-	struct ieee80211_tx_rate *rate = &info->control.rates[0];
-
 	*bw = w1->channel_bw;
 
 	if (rate->idx >= 0 && (rate->flags & IEEE80211_TX_RC_MCS)) {
@@ -55,6 +53,33 @@ static int w1_rate_to_hw(struct w1_dev *w1, struct ieee80211_tx_info *info,
 		return WIFI_11G_6M + min_t(int, rate->idx, 7);
 
 	return min_t(int, rate->idx, 11);
+}
+
+static void w1_tx_fill_rates(struct w1_dev *w1, struct ieee80211_tx_info *info,
+			     struct hi_agg_tx_desc *agg, u8 hw_rate)
+{
+	u8 rates[4] = { hw_rate, hw_rate, hw_rate, hw_rate };
+	u8 tries[4] = { max_t(u8, info->control.rates[0].count, 1) };
+	int i;
+
+	for (i = 1; i < 4; i++) {
+		struct ieee80211_tx_rate *r = &info->control.rates[i];
+		u8 bw;
+
+		if (r->idx < 0 || !r->count)
+			break;
+		rates[i] = w1_tx_rate_to_hw(w1, info, r, &bw);
+		tries[i] = r->count;
+	}
+
+	agg->CurrentRate = rates[0];
+	agg->TxTryRate1 = rates[1];
+	agg->TxTryRate2 = rates[2];
+	agg->TxTryRate3 = rates[3];
+	agg->TxTryNum0 = tries[0];
+	agg->TxTryNum1 = tries[1];
+	agg->TxTryNum2 = tries[2];
+	agg->TxTryNum3 = tries[3];
 }
 
 static void w1_tx_free_slot(struct w1_dev *w1, int slot)
@@ -132,7 +157,13 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 		qid = HAL_WME_NOQOS;
 	}
 
-	hw_rate = w1_rate_to_hw(w1, info, &bw);
+	hw_rate = w1_tx_rate_to_hw(w1, info, rate, &bw);
+
+	if (w1_debug && (!is_mgmt || w1_debug > 1))
+		pr_info("w1_tx: len=%d fc=0x%04x a1=%pM a2=%pM hw_rate=0x%02x bw=%u tries=%u flags=0x%x tid=%u qid=%u\n",
+			frame_len, fc, skb->data + 4,
+			frame_len >= 16 ? skb->data + 10 : NULL,
+			hw_rate, bw, rate->count, info->flags, tid, qid);
 
 	flags |= (bw & 0x3) << WIFI_CHANNEL_BW_OFFSET;
 	if (rate->flags & IEEE80211_TX_RC_SHORT_GI)
@@ -160,14 +191,7 @@ static int w1_tx_send_one(struct w1_dev *w1, struct sk_buff *skb,
 	page_num = hal_calc_mpdu_page(frame_len);
 
 	agg.StaId = 1;
-	agg.CurrentRate = hw_rate;
-	agg.TxTryRate1 = hw_rate;
-	agg.TxTryRate2 = hw_rate;
-	agg.TxTryRate3 = hw_rate;
-	agg.TxTryNum0 = max_t(u8, rate->count, 1);
-	agg.TxTryNum1 = 0;
-	agg.TxTryNum2 = 0;
-	agg.TxTryNum3 = 0;
+	w1_tx_fill_rates(w1, info, &agg, hw_rate);
 	agg.EncryptType = WIFI_NO_WEP;
 	agg.KeyId = 0;
 	agg.TID = tid;
@@ -362,6 +386,10 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 		if (skb) {
 			struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 
+			if (w1_debug)
+				pr_info("w1_tx: done id=%u status=%u retry=%u\n",
+					id, status->txstatus,
+					status->txretrynum);
 			ieee80211_tx_info_clear_status(info);
 			info->status.rates[0].count =
 				(status->txretrynum & 0xf) + 1;

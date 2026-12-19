@@ -1,9 +1,9 @@
 # W1 WiFi mac80211 重构方案
 
 > 记录日期：2026-12-18  
-> 更新日期：2026-12-18  
+> 更新日期：2026-12-19
 > 目标：在保留 W1 SDIO/HAL/固件下载/电源与 BT 协作能力的前提下，重新实现一个基于 Linux mac80211 的 W1 WiFi host 驱动。  
-> 当前状态：**阶段 A 最小骨架已实现并交叉编译成功（`wifi/w1/mac80211/aml_w1_mac80211.ko`），尚未 W1 实机验证。** 现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线，CoreELEC 默认构建暂不切换。
+> 当前状态：**阶段 A PoC 已在 W1 实机验证：scan、WPA2-PSK/CCMP（mac80211 软件加解密）、认证/关联、静态 IPv4 与 ping（含 54 Mbps 1400 字节帧）通过；BT `hci0` 保持工作。** 现有 `wifi/w1/vmac` 继续作为可工作的 legacy 基线，CoreELEC 默认构建暂不切换。
 
 ---
 
@@ -75,6 +75,16 @@ wifi/w1/
 7. `phy_register_sta_id`、`phy_set_cam_mode`、`phy_clr_key`、`phy_set_rx_filter` 等如何映射到 `sta_add/sta_state/set_key/configure_filter`？
 
 建议在 `wifi/w1/mac80211/` 同时维护一份 `CAPABILITY_MATRIX.md`，经实测确认后再决定哪些 mac80211 特性可以声明。
+
+### 3.1 实机审计结论（2026-12-19）
+
+- **帧格式**：固件接受完整 802.11 帧；mac80211 生成的 Probe Request/Auth/Assoc/EAPOL/data 帧均可通过 W1 TX descriptor 发送，RX 返回原始 802.11 帧。固件负责 ACK/重传与 FCS 处理。
+- **扫描**：不需要固件扫描；host 切信道（`CHANNEL_SWITCH_CMD`）后发送 Probe Request 即可，RX 收到 2.4/5 GHz beacon/probe response。`MAC_SCAN_CMD` 未使用。
+- **STA 注册**：关联时通过 `sta_state` 映射到 `RegStaID_CMD`（STA ID 1）；使用软件加密时没有 CAM key，硬件对受保护 RX 帧标 `keymiss_err=1`，把原始密文帧交给 mac80211 软件解密即可（只丢弃 `mic_err`/`icv_err`）。
+- **TX descriptor**：支持 legacy 速率、重试次数、NoAck、RTS/CTS、fallback rate 槽位及 PMF/软件加密标志；A-MPDU/Block Ack 与硬件 CAM 未实现；HT/VHT 仅保留字段映射，未广告能力。
+- **RX descriptor**：提供 RSSI、rate、channel、bandwidth、decrypt/MIC/ICV/keymiss 状态；可填充 `ieee80211_rx_status`。
+- **关键实机陷阱**：连接时必须下载 DPD `MEMDATA` 表（4 KB，SDIO func5），否则 >=18 Mbps 的高速率帧会以 `TX_DESCRIPTOR_STATUS_AGED` 失败；`DPD_CALIBRATION_EVENT` 的重下载 + `DPD_MEMORY_CMD` 路径已实现（基本连接测试中未观察到该事件）。另外必须调用 `SET_IEEE80211_DEV()` 设置 wiphy 父设备，且不能同时注册 `.sta_state` 与 `.sta_add/.sta_remove`；固件事件处理回写 4 字节 ACK，与 legacy `hi_soft_fw_event()` 保持一致。
+- **BT 共存**：WiFi 关联与扫描期间 `hci0` 保持 `UP RUNNING PSCAN`，BT scan 正常；`COEXIST_CMD` 使能已加入初始化。
 
 ---
 
@@ -247,8 +257,9 @@ SDIO RX -> W1 RX descriptor
 尚未实现/未验证：
 
 - HT/VHT capability、A-MPDU、AP/P2P、`mgmt_tx`/remain-on-channel、硬件 CAM 加密、省电与 suspend/resume；
-- GUI/`iw` 扫描、连接、ping、卸载回归、BT 共存等实机验收均未执行；
-- 不能与 legacy `vlsicomm.ko` 同时加载。
+- `iw` scan、WPA2-PSK/CCMP 连接、ping、模块重载回归已实机通过；BT `hci0` 共存检查通过；
+- 仍需补充：HT/VHT 速率、A-MPDU、AP/P2P、`mgmt_tx`/Action/Deauth 显式验证、硬件 CAM、省电与 suspend/resume；
+- 不能与 legacy `vlsicomm.ko` 同时加载；测试时需通过 `options vlsicomm wifi_init_disable=1` 禁用 legacy WiFi 初始化，再加载 `mac80211` 与 `aml_w1_mac80211.ko`。
 
 ---
 

@@ -75,13 +75,20 @@ static void w1_fw_event_process(struct w1_dev *w1)
 		u8 counter = w1->fw_event_counter;
 
 		normal = &event->event_data[counter % WIFI_MAX_FW_EVENT].normal_event;
+		if (w1_debug > 1)
+			pr_info("aml_w1: fw event %u vid %u\n",
+				normal->basic_info.event,
+				normal->basic_info.vid);
 		if (normal->basic_info.event == TBTT_EVENT) {
 			/* Beacons are delivered through the normal RX path. */
+		} else if (normal->basic_info.event == DPD_CALIBRATION_EVENT) {
+			w1_dpd_calibration(w1);
 		}
 
-		hif->hif_ops.hi_write_sram(&counter,
+		event->event_data[0].data[28] = counter;
+		hif->hif_ops.hi_write_sram(&event->event_data[0].data[28],
 					   (unsigned char *)(SYS_TYPE)(addr + 32),
-					   sizeof(counter));
+					   sizeof(u32));
 		w1->fw_event_counter++;
 	}
 
@@ -518,6 +525,9 @@ static void w1_host_init(struct w1_dev *w1)
 	reg_tmp |= BIT(6);
 #endif
 	hif->hif_ops.hi_write_word(RG_SDIO_IF_MISC_CTRL2, reg_tmp);
+
+	/* Match legacy hal_host_init(): unmask all FW-to-host interrupts. */
+	hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_MASK, 0xffffffff);
 }
 
 static void w1_fifo_circle_add_one(unsigned int *idx, unsigned int size)
@@ -725,6 +735,7 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 	}
 
 	w1_host_init(w1);
+	w1_set_mac_control_default(w1);
 	w1_fill_rx_fifo(w1);
 	if (!w1->rx_buf) {
 		ret = -ENOMEM;
@@ -740,6 +751,7 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 	/* RF calibration / firmware configuration commands are sent after
 	 * host init and before the first data frame. */
 	w1_rf_init(w1);
+	w1_set_coexist_en(w1, 1);
 
 	/* Wake callback used by aml_sdio.ko for every shared SDIO access. */
 	w1_host_wake_w1_req = w1_wake_fw_req;

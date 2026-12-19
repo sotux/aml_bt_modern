@@ -1,7 +1,7 @@
 # W1 WiFi mac80211 Stage-A Capability Matrix
 
-> Date: 2026-12-18  
-> Status: initial Stage-A skeleton, cross-compiled only; **not hardware verified**.
+> Date: 2026-12-19
+> Status: Stage-A PoC **verified on W1 hardware**: scan, WPA2-PSK/CCMP association with mac80211 SW crypto, static IPv4 and ping (including 1400-byte frames at 54 Mbps) work; BT `hci0` remains `UP RUNNING PSCAN` while WiFi is associated and scanning.
 
 ## Implemented in `aml_w1_mac80211.ko`
 
@@ -10,29 +10,51 @@
 | SDIO shared core | Yes | Consumes `aml_sdio.ko` (`w1_g_w1_hif_ops`, `w1_g_w1_hwif_sdio`); never registers a second SDIO driver. |
 | W1 PMU power-on | Yes | Ported from legacy `config_pmu_reg(true)` sequence; calibration then PMU power-on matches legacy probe order. |
 | Firmware download | Yes | Embedded `fwICCM` (160K = 96K ROM + 64K RAM) and `fwDCCM` (48K); RISC-V boot sequence matches legacy `hal_download_wifi_fw_img()`. |
-| Host/HAL init | Yes | Command FIFO, `HW_CONFIG`, RX SRAM base, SDIO misc control, IRQ enable. |
+| Host/HAL init | Yes | Command FIFO, `HW_CONFIG`, RX SRAM base, SDIO misc control, IRQ enable; also sets `RG_WIFI_IF_FW2HST_MASK=0xffffffff`, `MAC_CONTROL|BIT(20)`, and enables `COEXIST_CMD`. |
 | RF calibration | Yes | Loads `aml/aml_wifi_rf_<chip_id>.txt`, fallback `aml/aml_wifi_rf.txt`; sends `Cali_Param`, `WF2G_Txpwr_Param`, `WF5G_Txpwr_Param`, `Txpwr_Cffc_Cfg_Param`. |
+| DPD calibration | Yes | On connect downloads the 4 KB `MEMDATA` table to `DPD_MEMORY_ADDR` via SDIO func5 and sends a connect channel switch. Required for reliable high-rate TX (without it >=18 Mbps frames fail with `TX_DESCRIPTOR_STATUS_AGED`). The `DPD_CALIBRATION_EVENT` path (re-download + `DPD_MEMORY_CMD`) is implemented for firmware-requested recalibration, but was not emitted during the basic connect test. |
 | WiFi MAC address | Yes | Module parameter `mac_addr=...`, otherwise efuse 0x1/0x2, otherwise random locally-administered address. |
 | GPIO IRQ | Yes | Uses `wifi_irq_num()` + threaded IRQ, matching legacy `USE_GPIO_IRQ=1`; `aml_sdio` wake callback is installed. |
-| mac80211 registration | Yes | 2.4 GHz channels 1-14, 5 GHz channels 36-165, legacy rates 1-54 Mbps. |
-| STA interface | Partial | `add/change/remove_interface`, `config`, `bss_info_changed`, `sta_state` register station ID 1. |
-| SW scan | Partial | Uses mac80211 SW scan; channel switches are sent to firmware via `CHANNEL_SWITCH_CMD`. |
-| TX | Partial | Single-MPDU, non-aggregated; TX ring waits for free pages; completion reports ACK/retry status. |
-| RX | Partial | Parses W1 RX descriptors into `ieee80211_rx_status`; passes raw 802.11 frames to `ieee80211_rx_irqsafe()`. |
-| SW crypto | Partial | `set_key` returns `-EOPNOTSUPP`, so mac80211 performs software encryption/decryption. Hardware CAM is not used. |
-| Conf TX / WMM | Partial | `conf_tx` maps mac80211 AC parameters to W1 `AC_*_Param_Cmd`. |
+| mac80211 registration | Yes | 2.4 GHz channels 1-14, 5 GHz channels 36-165, legacy rates 1-54 Mbps; sets wiphy parent via `SET_IEEE80211_DEV()` so ethtool/cfg80211 `get_drvinfo` works. |
+| STA interface | Yes | `add/change/remove_interface`, `config`, `bss_info_changed`, `sta_state` (register/unregister station ID 1). `sta_state` is used without `sta_add`/`sta_remove` (5.15 rejects both being present). |
+| SW scan | Yes | Uses mac80211 SW scan; channel switches sent to firmware via `CHANNEL_SWITCH_CMD`. Probe Request/beacons/probe responses observed on 2.4 GHz and 5 GHz. Firmware `MAC_SCAN_CMD` is not required. |
+| TX | Yes (basic) | Single-MPDU, non-aggregated; maps mac80211 rate, retry count, NoAck, RTS/CTS, short-GI, fallback-rate slots, protection/PMF flag; waits for free TX pages; completion reports ACK/retry status. |
+| RX | Yes (basic) | Parses W1 RX descriptors into `ieee80211_rx_status` (channel, BW, rate, RSSI, decrypt/MIC/ICV/keymiss flags); passes raw 802.11 frames to `ieee80211_rx_irqsafe()`. |
+| SW crypto | Yes | `set_key` returns `-EOPNOTSUPP`, so mac80211 performs CCMP encryption/decryption. W1 marks protected RX frames `keymiss_err=1` when no CAM key exists; driver passes those raw encrypted frames to mac80211 and only drops `mic_err`/`icv_err` frames. Hardware CAM is not used. |
+| Conf TX / WMM | Yes | `conf_tx` maps mac80211 AC numbering (VO/VI/BE/BK) to W1 AC numbering (BE/BK/VI/VO) and sends `AC_*_Param_Cmd`; fallback rate slots are populated when mac80211 supplies them. |
+
+## Stage-A hardware verification (2026-12-19)
+
+Tested on CoreELEC 22 (kernel 5.15, W1 combo), with legacy `vlsicomm` disabled via `options vlsicomm wifi_init_disable=1` and only `mac80211` + `aml_w1_mac80211.ko` driving W1 WiFi:
+
+- `iw dev wlan0 scan`: SOTUX-AP on 5 GHz (channels 40/60) and beacons across 2.4/5 GHz received.
+- `wpa_supplicant` WPA2-PSK/CCMP: auth, assoc, EAPOL key negotiation, `authorized: yes`, `associated: yes`.
+- Static IPv4 + `ping`: 20 pings @0.1 s: 0% loss; 50 x 1400-byte pings @0.1 s at 54 Mbps: 0% loss, 4 tx retries, 0 tx failed; signal about -57 dBm.
+- BT coexistence: `hci0` stayed `UP RUNNING PSCAN` during WiFi association/scan; `hcitool scan --flush` worked; no BT errors observed.
+- Module unload/reload (`wlan0` down, `rmmod aml_w1_mac80211`) repeated cleanly.
+- Driver diagnostics: module parameter `w1_debug=1` logs TX/RX frames, rates, and TX completion status.
+
+Bring-up findings recorded for future work:
+
+- Loading both `vlsicomm.ko` and `aml_w1_mac80211.ko` is unsupported; use the legacy module's `wifi_init_disable=1` option (or remove legacy init) when testing the new module.
+- `cfg80211_get_drvinfo` panics from ethtool if `wiphy->dev.parent` is NULL; `SET_IEEE80211_DEV(hw, w1->dev)` is required before registration.
+- W1 RX reports protected unicast/multicast frames with `keymiss_err=1` and `decrypt=0` when no CAM key is installed; these frames must reach mac80211 software decryption. Dropping only `mic_err || icv_err` works for CCMP data.
+- Without the DPD memory table, high-rate TX (>=18 Mbps) fails with `TX_DESCRIPTOR_STATUS_AGED`; transmitting small frames would hide this. Keep DPD download/connect-event handling.
+- `hal_tx_desc_init()` initializes `wifi_conf_mib` and the legacy rate/power tables; it must run after firmware download and before the first TX descriptor build.
+- mac80211 `conf_tx` uses `IEEE80211_AC_VO/VI/BE/BK` = 0/1/2/3, while W1 uses BE/BK/VI/VO = 0/1/2/3; map ACs explicitly.
 
 ## Not implemented yet
 
 - AP mode (`start_ap`, beacon/probe-response management, DTIM, `set_tim`).
 - P2P Device / remain-on-channel / `mgmt_tx` / action frame injection.
-- Hardware encryption/CAM key offload; RX replay/FCS/ICV validation beyond dropping MIC/keymiss/ICV errors.
+- Hardware encryption/CAM key offload; RX replay counter tracking; explicit FCS error reporting (firmware strips FCS).
 - HT/VHT capabilities advertising (descriptor mapping exists but 5.15 `ht_cap`/`vht_cap` not filled).
 - A-MPDU aggregation / Block Ack.
 - Power save / U-APSD / WoW / suspend-resume.
-- Broadcast/multicast and packet-injection handling outside the basic TX path.
+- `configure_filter` firmware RX filter mapping (`phy_set_rx_filter`), monitor/injection promiscuous modes.
+- Deauth/Action frame explicit TX verification; only mac80211 local deauth path exercised indirectly.
 - Firmware download from `/lib/firmware`; `fucode_em4.h` remains embedded like the legacy driver.
-- BT coexistence tuning beyond preserving the shared SDIO/PMU wake callback.
+- BT coexistence tuning beyond preserving the shared SDIO/PMU wake callback and enabling `COEXIST_CMD`.
 
 ## Build
 

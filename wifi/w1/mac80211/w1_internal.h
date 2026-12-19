@@ -71,6 +71,7 @@ struct w1_dev {
 };
 
 extern struct w1_dev *w1_global;
+extern unsigned int w1_debug;
 
 int w1_hw_probe(struct w1_dev *w1, struct device *dev);
 void w1_hw_remove(struct w1_dev *w1);
@@ -97,7 +98,12 @@ void w1_set_retry_limits(struct w1_dev *w1, u32 lretry, u32 sretry);
 void w1_set_ac_param(struct w1_dev *w1, u8 vid, u8 ac, u8 aifsn,
 		     u8 cwmin, u8 cwmax, u16 txop);
 void w1_rf_restore_channel(struct w1_dev *w1, u16 channel, u8 bw);
+void w1_dpd_memory_download(struct w1_dev *w1);
+void w1_dpd_calibration(struct w1_dev *w1);
+int w1_connect_channel(struct w1_dev *w1);
 void w1_rf_init(struct w1_dev *w1);
+int w1_set_coexist_en(struct w1_dev *w1, u8 enable);
+void w1_set_mac_control_default(struct w1_dev *w1);
 
 int w1_tx_init(struct w1_dev *w1);
 void w1_tx_deinit(struct w1_dev *w1);

@@ -17,6 +17,8 @@
 #include "wifi_hif.h"
 #include "wifi_hal_cmd.h"
 #include "patch_fi_cmd.h"
+#include "wifi_mac_main_reg.h"
+#include "dpd_memory_packet.h"
 
 /*
  * The legacy descriptor builder refers to these symbols even when only the
@@ -175,19 +177,11 @@ static u8 w1_chan_width_to_hw(enum nl80211_chan_width width)
 	}
 }
 
-int w1_set_channel(struct w1_dev *w1, struct ieee80211_channel *chan,
-		   enum nl80211_chan_width width, u8 vid)
+static int w1_send_channel_switch(struct w1_dev *w1, u16 channel, u8 bw,
+				  u8 flag, u8 vid)
 {
 	struct PHY_PRIMARY_CHANNEL_BIT primary = { 0 };
 	struct Channel_Switch cs = { 0 };
-	u8 bw = w1_chan_width_to_hw(width);
-	u8 flag = 0;
-
-	if (!chan)
-		return -EINVAL;
-
-	if (w1->associated && w1->channel == chan->hw_value)
-		flag = CHANNEL_CONNECT_FLAG | CHANNEL_RESTORE_FLAG;
 
 	primary.ap_bw = bw;
 	primary.rf_fs = RF_SMP_160;
@@ -197,32 +191,95 @@ int w1_set_channel(struct w1_dev *w1, struct ieee80211_channel *chan,
 	cs.vid = vid;
 	cs.flag = flag;
 	cs.bw = bw;
-	cs.channel = chan->hw_value;
+	cs.channel = channel;
 	cs.pri_chan = *(u32 *)&primary;
+
+	return w1_send_cmd(w1, &cs, sizeof(cs));
+}
+
+int w1_set_channel(struct w1_dev *w1, struct ieee80211_channel *chan,
+		   enum nl80211_chan_width width, u8 vid)
+{
+	u8 bw = w1_chan_width_to_hw(width);
+	u8 flag = 0;
+
+	if (!chan)
+		return -EINVAL;
+
+	if (w1->associated && w1->channel == chan->hw_value) {
+		flag = CHANNEL_CONNECT_FLAG | CHANNEL_RESTORE_FLAG;
+		w1_dpd_memory_download(w1);
+	}
 
 	w1->channel = chan->hw_value;
 	w1->channel_bw = bw;
 	w1->band = chan->band;
 
-	return w1_send_cmd(w1, &cs, sizeof(cs));
+	return w1_send_channel_switch(w1, chan->hw_value, bw, flag, vid);
+}
+
+void w1_dpd_memory_download(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	unsigned int addr = DPD_MEMORY_ADDR;
+	const unsigned char *src = (const unsigned char *)MEMDATA;
+	unsigned int reg;
+	int len = sizeof(MEMDATA);
+	int offset = 0;
+
+	if (len > DPD_MEMORY_LEN)
+		len = DPD_MEMORY_LEN;
+
+	hif->hif_ops.hi_write_word(0x00a0d0e4, 0x8000007f);
+
+	reg = hif->hif_ops.hi_read_word(RG_SDIO_IF_MISC_CTRL);
+	if (!(reg & BIT(23))) {
+		reg |= BIT(23);
+		hif->hif_ops.hi_write_word(RG_SDIO_IF_MISC_CTRL, reg);
+	}
+	hif->hif_ops.hi_write_reg32(RG_SCFG_FUNC5_BADDR_A, addr & 0xfffe0000);
+
+	while (len > 0) {
+		int databyte = min(len, SRAM_MAX_LEN);
+
+		hif->hif_ops.bt_hi_write_sram(
+			(unsigned char *)(src + offset),
+			(unsigned char *)(SYS_TYPE)((addr & 0x1ffff) + offset),
+			databyte);
+		len -= databyte;
+		offset += databyte;
+	}
+}
+
+void w1_dpd_calibration(struct w1_dev *w1)
+{
+	struct DPD_Memory_Download cmd = { 0 };
+
+	if (w1_debug)
+		pr_info("aml_w1: DPD calibration event\n");
+	w1_dpd_memory_download(w1);
+	cmd.Cmd = DPD_MEMORY_CMD;
+	w1_send_cmd(w1, &cmd, sizeof(cmd));
+}
+
+int w1_connect_channel(struct w1_dev *w1)
+{
+	if (!w1->channel)
+		return 0;
+
+	if (w1_debug)
+		pr_info("aml_w1: connect channel %u bw %u\n",
+			w1->channel, w1->channel_bw);
+	w1_dpd_memory_download(w1);
+
+	return w1_send_channel_switch(w1, w1->channel, w1->channel_bw,
+				      CHANNEL_CONNECT_FLAG | CHANNEL_RESTORE_FLAG,
+				      0);
 }
 
 void w1_rf_restore_channel(struct w1_dev *w1, u16 channel, u8 bw)
 {
-	struct PHY_PRIMARY_CHANNEL_BIT primary = { 0 };
-	struct Channel_Switch cs = { 0 };
-
-	primary.ap_bw = bw;
-	primary.rf_fs = RF_SMP_160;
-	primary.def_pri_ch = SW_COFF_0;
-
-	cs.Cmd = CHANNEL_SWITCH_CMD;
-	cs.flag = CHANNEL_RSSI_PWR_FLAG;
-	cs.bw = bw;
-	cs.channel = channel;
-	cs.pri_chan = *(u32 *)&primary;
-
-	w1_send_cmd(w1, &cs, sizeof(cs));
+	w1_send_channel_switch(w1, channel, bw, CHANNEL_RSSI_PWR_FLAG, 0);
 }
 
 int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr)
@@ -387,6 +444,23 @@ static void w1_set_default_power_tables(struct WF2G_Txpwr_Param *wf2g,
 
 	memcpy(wf2g->wf2g_pwr_tbl, pwr2g, sizeof(wf2g->wf2g_pwr_tbl));
 	memcpy(wf5g->wf5g_pwr_tbl, pwr5g, sizeof(wf5g->wf5g_pwr_tbl));
+}
+
+void w1_set_mac_control_default(struct w1_dev *w1)
+{
+	u32 v = w1->hif->hif_ops.hi_read_word(MAC_CONTROL);
+
+	w1->hif->hif_ops.hi_write_word(MAC_CONTROL, v | BIT(20));
+}
+
+int w1_set_coexist_en(struct w1_dev *w1, u8 enable)
+{
+	struct Coexist_Cmd cmd = { 0 };
+
+	cmd.Cmd = COEXIST_CMD;
+	cmd.coexist_id_bitmap = COEXIST_EN_CMD;
+	cmd.coexist_enable = enable;
+	return w1_send_cmd(w1, &cmd, sizeof(cmd));
 }
 
 void w1_rf_init(struct w1_dev *w1)

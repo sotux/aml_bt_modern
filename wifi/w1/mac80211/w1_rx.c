@@ -82,7 +82,28 @@ static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
 			  const HW_RxDescripter_bit *rxd)
 {
-	if (rxd->mic_err || rxd->keymiss_err || rxd->icv_err) {
+	if (w1_debug && skb->len >= 10) {
+		u16 fc = get_unaligned_le16(skb->data);
+		bool is_mgmt = ieee80211_is_mgmt(fc);
+
+		if (!is_mgmt || w1_debug > 1 ||
+		    rxd->mic_err || rxd->keymiss_err || rxd->icv_err)
+			pr_info("w1_rx: len=%u fc=0x%04x a1=%pM decrypt=%u mic=%u keymiss=%u icv=%u upload=%u ch=%u rate=0x%02x rssi=%d bw=%u agg=%u\n",
+				skb->len, fc, skb->data + 4,
+				rxd->RxDecryptType, rxd->mic_err,
+				rxd->keymiss_err, rxd->icv_err,
+				rxd->upload2host_flag, rxd->RxChannel,
+				rxd->RxRate, (s8)rxd->RxRSSI_ant0,
+				rxd->Channel_BW, rxd->aggregation);
+	}
+	/*
+	 * Stage-A uses mac80211 software crypto, so no CAM key is installed.
+	 * The W1 hardware therefore marks protected RX frames with
+	 * keymiss_err=1 but still uploads the raw encrypted 802.11 frame;
+	 * pass those to mac80211 for software decryption.  MIC/ICV errors
+	 * reported by the hardware remain dropped.
+	 */
+	if (rxd->mic_err || rxd->icv_err) {
 		dev_kfree_skb_any(skb);
 		return;
 	}
