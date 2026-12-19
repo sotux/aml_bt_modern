@@ -759,13 +759,14 @@ unsigned char hal_mac_frame_type( unsigned int frame_control, unsigned int type 
     return (( frame_control & ( FRAME_TYPE_MASK | FRAME_SUBTYPE_MASK ) ) == type);
 }
 
-void assign_tx_desc_pn(unsigned char is_bc, unsigned char vid,
+int assign_tx_desc_pn(unsigned char is_bc, unsigned char vid,
     unsigned char sta_id, struct hi_tx_desc *tx_page, unsigned char encrypt_type) {
     struct hal_private *hal_priv = hal_get_priv();
     unsigned long long *PN = NULL;
+    int ret = 0;
 
     if (encrypt_type == WIFI_NO_WEP) {
-        return;
+        return 0;
     }
 
     PN_LOCK();
@@ -774,15 +775,17 @@ void assign_tx_desc_pn(unsigned char is_bc, unsigned char vid,
     } else {
         PN = (unsigned long long *)hal_priv->uRepCnt[vid][sta_id].txPN[TX_UNICAST_REPCNT_ID];
     }
-    //pr_debug("zy:pn=0x%x\n",*PN);
     switch (encrypt_type) {
         case WIFI_TKIP:
-            memcpy(&tx_page->TxOption.PN[0],(unsigned char *)PN, 8);
-            *PN = (*PN) + 1;
-            break;
-
         case WIFI_AES:
-            memcpy(&tx_page->TxOption.PN[0],(unsigned char *)PN,8);
+            /* TKIP/CCMP use a 48-bit PN.  Never wrap and reuse a nonce:
+             * reject TX until mac80211 rekeys the connection.
+             */
+            if (*PN >= 0x0000ffffffffffffULL) {
+                ret = -EOVERFLOW;
+                break;
+            }
+            memcpy(&tx_page->TxOption.PN[0], (unsigned char *)PN, 8);
             *PN = (*PN) + 1;
             break;
 
@@ -790,7 +793,6 @@ void assign_tx_desc_pn(unsigned char is_bc, unsigned char vid,
             memcpy(&tx_page->TxOption.PN[0], (unsigned char *)PN, MAX_PN_LEN);
             if (is_bc) {
                 hal_wpi_pn_self_plus(PN);
-
             } else {
                 hal_wpi_pn_self_plus_plus(PN);
             }
@@ -800,6 +802,7 @@ void assign_tx_desc_pn(unsigned char is_bc, unsigned char vid,
             break;
     }
     PN_UNLOCK();
+    return ret;
 }
 
 

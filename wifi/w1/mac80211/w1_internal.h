@@ -158,6 +158,9 @@ int w1_set_beacon_buf(struct w1_dev *w1, u8 vid, const u8 *beacon, size_t len);
 int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval);
 int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable);
 int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode);
+int w1_set_arp_agent(struct w1_dev *w1, u8 vid, bool enable, u32 ipv4,
+		     const u8 *ipv6);
+int w1_set_p2p_oppps(struct w1_dev *w1, u8 vid, u8 ctwin);
 void w1_hal_init(void);
 int w1_set_unicast_key(struct w1_dev *w1, u8 vid, u16 sta_id, u8 cipher,
 		       u8 keyidx, const u8 key[32]);

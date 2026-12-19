@@ -7,7 +7,10 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/etherdevice.h>
+#include <linux/inetdevice.h>
+#include <linux/ipv6.h>
 #include <linux/pm_wakeup.h>
+#include <net/addrconf.h>
 #include <net/mac80211.h>
 #include <asm/unaligned.h>
 
@@ -203,6 +206,13 @@ static const u32 w1_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
 	WLAN_CIPHER_SUITE_CCMP,
+	/* MFP/BIP management cipher suites are handled by mac80211 software
+	 * crypto; w1_install_key() returns -EOPNOTSUPP for them.
+	 */
+	WLAN_CIPHER_SUITE_AES_CMAC,
+	WLAN_CIPHER_SUITE_BIP_CMAC_256,
+	WLAN_CIPHER_SUITE_BIP_GMAC_128,
+	WLAN_CIPHER_SUITE_BIP_GMAC_256,
 };
 
 static int w1_op_start(struct ieee80211_hw *hw)
@@ -457,7 +467,9 @@ static int w1_op_start_ap(struct ieee80211_hw *hw,
 	w1->beacon_interval = vif->bss_conf.beacon_int ?: 100;
 	w1_clear_sta_table(w1);
 	w1_ba_clear_all(w1);
-	w1_remove_all_keys(w1);
+	/* Do not clear keys here: mac80211 may install the group key before
+	 * start_ap() (notably for WEP open-mode APs).
+	 */
 
 	w1_set_mac_addr(w1, vif->addr);
 	w1_set_bssid(w1, vif->addr);
@@ -531,6 +543,14 @@ static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
 				w1->beacon_enabled = false;
 			}
 		}
+		if (changed & BSS_CHANGED_P2P_PS) {
+			u8 ctw = info->p2p_noa_attr.oppps_ctwindow;
+			u8 ctwin = ctw & IEEE80211_P2P_OPPPS_CTWINDOW_MASK;
+			bool enable = (ctw & IEEE80211_P2P_OPPPS_ENABLE_BIT) &&
+				ctwin;
+
+			w1_set_p2p_oppps(w1, 0, enable ? ctwin : 0);
+		}
 	} else if (changed & BSS_CHANGED_ASSOC) {
 		bool was_associated = w1->associated;
 
@@ -557,9 +577,18 @@ static void w1_op_configure_filter(struct ieee80211_hw *hw,
 				   unsigned int *total_flags,
 				   u64 multicast)
 {
-	*total_flags &= FIF_ALLMULTI | FIF_FCSFAIL | FIF_PLCPFAIL |
-		FIF_CONTROL | FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC |
-		FIF_PROBE_REQ;
+	struct w1_dev *w1 = hw->priv;
+
+	/* W1 firmware uploads all received frames; there is no host-visible
+	 * RX filter command/register in the W1 command set.  Accept the
+	 * software-filterable flags so monitor/promiscuous mode works and
+	 * reject FCS/PLCP reporting that the RX descriptor cannot provide.
+	 */
+	if (w1_debug > 1)
+		pr_info("aml_w1: configure_filter changed=0x%x total=0x%x\n",
+			changed_flags, *total_flags);
+	*total_flags &= FIF_ALLMULTI | FIF_CONTROL | FIF_OTHER_BSS |
+		FIF_BCN_PRBRESP_PROMISC | FIF_PROBE_REQ;
 }
 
 static int w1_op_set_rts_threshold(struct ieee80211_hw *hw, u32 value)
@@ -764,6 +793,63 @@ static void w1_op_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		w1_tx_drop_queue(w1);
 }
 
+static void w1_update_arp_agent(struct w1_dev *w1,
+				struct ieee80211_vif *vif, bool enable)
+{
+	struct wireless_dev *wdev;
+	struct net_device *ndev;
+	struct in_device *in_dev;
+#if IS_ENABLED(CONFIG_IPV6)
+	struct inet6_dev *idev;
+	struct inet6_ifaddr *ifa6;
+#endif
+	u32 ipv4 = 0;
+	u8 ipv6[IPV6_ADDR_BUF_LEN] = { 0 };
+
+	if (w1->ap_mode || !vif)
+		return;
+	wdev = ieee80211_vif_to_wdev(vif);
+	if (!wdev || !wdev->netdev)
+		return;
+	ndev = wdev->netdev;
+
+	if (!enable) {
+		w1_set_arp_agent(w1, 0, false, 0, NULL);
+		return;
+	}
+
+	in_dev = __in_dev_get_rtnl(ndev);
+	if (in_dev && in_dev->ifa_list)
+		ipv4 = (__force u32)in_dev->ifa_list->ifa_local;
+
+#if IS_ENABLED(CONFIG_IPV6)
+	idev = __in6_dev_get(ndev);
+	if (idev) {
+		int n = 0;
+
+		read_lock_bh(&idev->lock);
+		list_for_each_entry(ifa6, &idev->addr_list, if_list) {
+			unsigned int type = __ipv6_addr_type(&ifa6->addr);
+
+			if ((ifa6->flags & IFA_F_TENTATIVE) &&
+			    !(ifa6->flags & IFA_F_OPTIMISTIC))
+				continue;
+			if (type == IPV6_ADDR_ANY ||
+			    (type & IPV6_ADDR_MULTICAST))
+				continue;
+			if (n >= IPV6_ADDR_BUF_LEN / sizeof(struct in6_addr))
+				break;
+			memcpy(ipv6 + n * sizeof(struct in6_addr),
+			       &ifa6->addr, sizeof(struct in6_addr));
+			n++;
+		}
+		read_unlock_bh(&idev->lock);
+	}
+#endif
+
+	w1_set_arp_agent(w1, 0, true, ipv4, ipv6);
+}
+
 static int w1_op_suspend(struct ieee80211_hw *hw,
 			 struct cfg80211_wowlan *wow)
 {
@@ -808,8 +894,10 @@ static int w1_op_suspend(struct ieee80211_hw *hw,
 		}
 	}
 
+	w1_update_arp_agent(w1, w1->vif, true);
 	ret = w1_set_suspend(w1, true, 1, filters);
 	if (ret) {
+		w1_update_arp_agent(w1, w1->vif, false);
 		pr_warn("aml_w1: wow suspend failed: %d\n", ret);
 		return ret;
 	}
@@ -830,6 +918,7 @@ static int w1_op_resume(struct ieee80211_hw *hw)
 	ret = w1_set_suspend(w1, false, 0, 0);
 	if (ret)
 		pr_warn("aml_w1: wow resume failed: %d\n", ret);
+	w1_update_arp_agent(w1, w1->vif, false);
 	w1->suspended = false;
 	w1_tx_resume_sync(w1);
 	return 0;
@@ -900,6 +989,8 @@ static int __init w1_init(void)
 	hw->wiphy->max_remain_on_channel_duration = 5000;
 	hw->wiphy->wowlan = &w1_wowlan_support;
 	hw->wiphy->flags |= WIPHY_FLAG_NETNS_OK;
+	hw->wiphy->features |= NL80211_FEATURE_P2P_GO_CTWIN |
+		NL80211_FEATURE_P2P_GO_OPPPS;
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &w1_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &w1_band_5ghz;
 	hw->wiphy->cipher_suites = w1_cipher_suites;
@@ -911,6 +1002,7 @@ static int __init w1_init(void)
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
 	ieee80211_hw_set(hw, SUPPORTS_PS);
 	ieee80211_hw_set(hw, PS_NULLFUNC_STACK);
+	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;
 

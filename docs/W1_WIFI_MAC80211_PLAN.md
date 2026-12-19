@@ -3,7 +3,7 @@
 > 记录日期：2026-12-18  
 > 更新日期：2026-12-19
 > 目标：在保留 W1 SDIO/HAL/固件下载/电源与 BT 协作能力的前提下，重新实现一个基于 Linux mac80211 的 W1 WiFi host 驱动。  
-> 当前状态：**阶段 A/B/C/D/E 以及 VHT 能力、HT LDPC/RX STBC 广告、W1 硬件 CAM 加密已在 W1 实机验证：2.4 GHz/5 GHz HT/VHT80、WPA2-PSK/CCMP 硬件 CAM 双向 4 MB TCP MD5 一致、AP 2.4 GHz CCMP 双向 4 MB MD5 一致；BT `hci0` 保持工作。** CoreELEC `package.mk` 已切换并构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`。
+> 当前状态：**阶段 A/B/C/D/E 以及 VHT 能力、HT LDPC/RX STBC 广告、W1 硬件 CAM 加密已在 W1 实机验证：2.4 GHz/5 GHz HT/VHT80、WPA2-PSK/CCMP、WEP40/WEP104、TKIP、PMF/MFP、P2P GO、monitor/Action 注入、AP 5 GHz VHT80 均已验证；WPA2-PSK/CCMP 硬件 CAM 双向 4 MB TCP MD5 一致、AP 2.4 GHz CCMP 双向 4 MB MD5 一致；BT `hci0` 保持工作。** CoreELEC `package.mk` 已切换并构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`。
 
 ---
 
@@ -253,6 +253,7 @@ SDIO RX -> W1 RX descriptor
 - 阶段 D：A-MPDU/Block Ack 映射（`.ampdu_action` TX/RX 会话、`ADDBA_OK_CMD`/`Del_BA_CMD`、64 项 BA 表、最多 6 MPDU A-MPDU、legacy `AGGR_len`/delimiter/padding、子描述符和组合 SDIO FUNC4 写）；mac80211 PS 流程（`SUPPORTS_PS`/`PS_NULLFUNC_STACK`、`IEEE80211_CONF_CHANGE_PS` -> W1 `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE`、PMU `HOST_SLEEP_REQ`、固件唤醒状态机）；WoWLAN/suspend-resume 映射（`WIPHY_WOWLAN_*`、`Add_Pattern_Cmd`、`WoW_Enable_Cmd`、`GET_SDIO_PTR_CMD` 指针恢复、`.set_wakeup`、共享 SDIO PM 回调）；共享 SDIO/PMU 接口收敛为 `w1_get_sdio_bus_ops()` GPL ops；
 - 阶段 E：删除旧 `vlsicomm` WiFi 栈源码（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`wifi_crypto`、Android/旧内核兼容代码、旧 `vmac1` 命名 hack）；保留 `aml_sdio.ko` 共享 SDIO/PMU 层、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 和 RF/配置文件；CoreELEC `package.mk` 改为构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`，`modules-load.d`/`modprobe.d` 切换为新模块；
 - VHT/CAM 阶段：HT LDPC/RX STBC 与 1x1 VHT80 MCS0-9 能力广告；`w1_keys.c` 的 48 项 CAM key 表、cipher 映射、WEP multicast key table 规则和 TKIP key 布局重排；`w1_hal.c` 的 `UniCast_Key_Set_Cmd`/`Multicast_Key_Set_Cmd`/`Reset_Key_Cmd` 封装与 replay counter 初始化；TX descriptor 的 `EncryptType`/`KeyId`/`TxOption.PN`、按 station/组播更新 PN、聚合加密扩展长度；RX 硬件解密帧 `RX_FLAG_DECRYPTED|RX_FLAG_IV_STRIPPED|RX_FLAG_MIC_STRIPPED` 标记与 `keymiss_err` 软件回退；接口/AP/STA 生命周期 key 清理；
+- 后续能力阶段：TKIP/CCMP 48-bit TX PN 溢出保护（`-EOVERFLOW` 丢弃，禁止 nonce 重用）；`w1_op_start_ap()` 保留 mac80211 预安装的 WEP group key；`MFP_CAPABLE` + AES-CMAC/BIP cipher suites；`ARP_Agent_Cmd` 的 STA suspend/resume IPv4/IPv6 地址收集与启停；`NL80211_FEATURE_P2P_GO_CTWIN/OPPPS` 与 `BSS_CHANGED_P2P_PS` -> `P2P_OPPPS_CWEND_IRQ_ENABLE_CMD`；`configure_filter` 仅接受 software flags 并拒绝无法提供的 FCS/PLCP 错误过滤；
 - `w1_txdesc.c` 复用保持下来的共享 `wifi_hal_txdesc.c`；
 - 固件文件化：将原 `fucode_em4.h` 的 `fwICCM`/`fwDCCM` 提取为 `firmware/w1_wifi_fw.bin`（208 KiB 原始布局），驱动通过标准 `request_firmware()` 读取并用通用 SDIO SRAM 分块写入路径下载，删除内嵌数组头文件。
 
@@ -292,12 +293,22 @@ SDIO RX -> W1 RX descriptor
 - 未硬件验证：WEP40/WEP104/TKIP CAM 路径（已实现，测试 AP 未提供这些 cipher）、MFP/PMF（有意走 mac80211 软件回退）、AP 5 GHz VHT80。
 - 驱动注意：`w1_hal_init()` 必须在 key 安装/TX PN 更新前初始化 CAM replay counter 的自旋锁 `pn_spinlock`。
 
-尚未实现/未验证：
+阶段 G（后续能力）实机验收（2026-12-19，按难度从低到高）：
 
-- 显式 FCS 错误报告（firmware 剥离 FCS）、CAM replay counter 溢出处理以及 WEP/TKIP key 的实机验证；
-- TX STBC/DCM、VHT160/80+80、beamforming、2x2 MIMO（硬件为 1x1）；
-- U-APSD client（mac80211 5.15 不允许与 `PS_NULLFUNC_STACK` 同用；当前采用 mac80211 PS/nullfunc 软件流程）、完整系统级 WoWLAN 唤醒源验证、ARP/IPv6 offload；
-- 完整 P2P GO/client 流程（NoA/OPPPS）、Deauth/Action 帧显式单独验证、`configure_filter` 固件 RX filter 映射；
+- **低：WEP/TKIP**：WEP40/WEP104/TKIP 的双向 AP/STA 关联和 1400-byte ping 0% loss；日志确认 `enc/decrypt` 对应 cipher，无 `mic/icv/keymiss` 错误；修复 `w1_op_start_ap()` 清除预装 WEP group key 的问题。
+- **低：Deauth/Action**：确认 `fc=0x00c0`（Deauth）、`fc=0x40d0`（protected Action）、`fc=0x00d0`（monitor 注入 Action）通过 mac80211 TX 路径和完成状态。
+- **低：monitor/过滤**：monitor 捕获 beacon/probe request，AF_PACKET 注入 radiotap Action；`configure_filter` 仅软件过滤，拒绝 `FIF_FCSFAIL/FIF_PLCPFAIL`。
+- **中：PMF/MFP**：`ieee80211w=2` AP + host STA 成功，`MFP: yes`，组播 CCMP CAM、pairwise/管理帧软件回退，ping 0% loss。
+- **中：P2P GO**：`p2p-wlan0-1` P2P-GO 创建、WPA2-PSK/CCMP 关联和 ping 0% loss；CTWindow 属性映射到 `P2P_OPPPS_CWEND_IRQ_ENABLE_CMD`；OPPPS/NoA 当前测试工具未发出。
+- **中：AP 5 GHz VHT80**：需启用 `CONFIG_IEEE80211AC` 的 wpa_supplicant；beacon 含 VHT Operation（80 MHz/center 155），host 显示 80 MHz/center 5775 MHz，VHT-MCS 关联、20 x 1400-byte ping 0% loss（平均约 4 ms，初始连接可能有速率自适应延迟峰值）。CoreELEC 默认 wpa_supplicant 未开启该选项，普通配置只生成 HT40 beacon（测试工具限制，不是驱动限制）。
+- **中：CAM PN 溢出保护**：TKIP/CCMP 达到 48-bit 上限返回 `-EOVERFLOW` 并停止 TX，防止 nonce 重用；未做 2^48 帧实际回绕测试。
+- **中：ARP agent/PM 命令路径**：`pm_test=devices` 确认 suspend 时 `ARP_Agent_Cmd` 启用（IPv4 及最多 3 个 IPv6 地址）和 resume 禁用，WoW/filters/pointer resync 日志顺序正确；模拟 resume 后 W1 SDIO 数据路径需重启恢复。真实深睡 magic-packet 唤醒因无 RTC wakealarm/远程环境未安全验证；IPv6 offload 未单独验证。
+
+尚未实现/未验证（硬件/OS 限制与剩余项）：
+
+- W1 硬件/固件限制：FCS/PLCP 错误上报（RX descriptor 无字段且固件剥离 FCS）；1x1 硬件不支持 TX STBC/DCM、VHT160/80+80、beamforming、2x2 MIMO；无 host-visible RX filter 命令/寄存器；BT 共存仅保留共享 SDIO/PMU 回调和 `COEXIST_CMD`，未额外调优；
+- mac80211 5.15 限制：`PS_NULLFUNC_STACK` 下不允许 U-APSD；无标准 P2P GO NoA 设置 API，仅实现 CTWindow/OPPPS 映射；
+- 未安全硬件验证：完整系统级 WoWLAN 深睡唤醒、ARP/IPv6 offload 深睡效果、CAM replay counter 实际 48-bit 回绕；
 - CoreELEC 的 `PKG_VERSION`/`PKG_SHA256` 需在 `aml_bt_modern` 新提交推送后更新为对应 GitHub archive 哈希。
 
 ---

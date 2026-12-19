@@ -396,9 +396,14 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 
 			if (!desc->TxOption.is_bc && pn_sta >= WIFI_MAX_STA)
 				pn_sta %= WIFI_MAX_STA;
-			assign_tx_desc_pn(desc->TxOption.is_bc,
-					  desc->TxPriv.vid, pn_sta, desc,
-					  desc->TxOption.key_type);
+			ret = assign_tx_desc_pn(desc->TxOption.is_bc,
+						desc->TxPriv.vid, pn_sta, desc,
+						desc->TxOption.key_type);
+			if (ret) {
+				pr_warn_ratelimited("aml_w1: CAM TX PN exhausted, rekey required\n");
+				kfree(buf);
+				return ret;
+			}
 		}
 		desc->TxOption.pkt_position = AML_PKT_IN_HAL;
 		desc->TxPriv.hostcallbackid = slots[i];

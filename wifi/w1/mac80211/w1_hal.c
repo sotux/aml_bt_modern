@@ -959,6 +959,34 @@ int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode)
 	return w1_set_param_cmd(w1, CAM_Mode_Cmd, vid, mode);
 }
 
+int w1_set_arp_agent(struct w1_dev *w1, u8 vid, bool enable, u32 ipv4,
+		     const u8 *ipv6)
+{
+	struct ArpAgentCmd cmd = { 0 };
+
+	if (vid >= WIFI_MAX_VID)
+		return -EINVAL;
+	cmd.Cmd = ARP_Agent_Cmd;
+	cmd.enable = enable ? 1 : 0;
+	cmd.vid = vid;
+	cmd.ip_addr = ipv4;
+	if (enable && ipv6)
+		memcpy(cmd.ip6_addr, ipv6, IPV6_ADDR_BUF_LEN);
+	if (w1_debug)
+		pr_info("aml_w1: arp agent %s ipv4=%pI4\n",
+			enable ? "enable" : "disable", &cmd.ip_addr);
+	return w1_send_cmd(w1, &cmd, sizeof(cmd));
+}
+
+int w1_set_p2p_oppps(struct w1_dev *w1, u8 vid, u8 ctwin)
+{
+	if (vid >= WIFI_MAX_VID)
+		return -EINVAL;
+	if (w1_debug)
+		pr_info("aml_w1: p2p oppps ctwin=%u\n", ctwin);
+	return w1_set_param_cmd(w1, P2P_OPPPS_CWEND_IRQ_ENABLE_CMD, vid, ctwin);
+}
+
 int w1_interface_enable(struct w1_dev *w1, u8 vid, bool enable)
 {
 	struct Phy_Interface_Param p = { 0 };
