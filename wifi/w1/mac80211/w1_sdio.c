@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/interrupt.h>
+#include <linux/firmware.h>
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/mmc/host.h>
@@ -23,8 +24,10 @@
 #include "wifi_hal_txdesc.h"
 #include "patch_fi_cmd.h"
 #include "wifi_aon_addr.h"
-#include "fucode_em4.h"
 #include "w1_sdio_bus_ops.h"
+
+#define W1_WIFI_FW_NAME "aml/w1_wifi_fw.bin"
+#define W1_WIFI_FW_SIZE (ICCM_ALL_LEN + DCCM_LEN)
 
 struct w1_dev *w1_global;
 static const struct w1_sdio_bus_ops *w1_bus;
@@ -333,16 +336,78 @@ static void w1_change_sram_concurrent_mode(struct w1_dev *w1)
 #endif
 }
 
+static void w1_sdio_write_sram_chunks(struct w1_dev *w1, const u8 *buf,
+				      size_t len, u32 addr)
+{
+	struct hw_interface *hif = w1->hif;
+
+	while (len) {
+		size_t chunk = min_t(size_t, len, SRAM_MAX_LEN);
+
+		hif->hif_ops.hi_write_sram((unsigned char *)buf,
+					   (unsigned char *)(SYS_TYPE)addr,
+					   chunk);
+		buf += chunk;
+		addr += chunk;
+		len -= chunk;
+	}
+}
+
+static void w1_sdio_write_iccm_ram(struct w1_dev *w1, const u8 *buf,
+				   size_t len)
+{
+	struct hw_interface *hif = w1->hif;
+	u32 offset = ICCM_ROM_LEN;
+	u32 offset_base = 0;
+
+	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_ICCM_AHB_BASE);
+	while (len) {
+		size_t chunk = min_t(size_t, len, SRAM_MAX_LEN);
+
+		if ((offset + chunk) >= MAX_OFFSET) {
+			offset_base += offset;
+			hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC,
+						    MAC_ICCM_AHB_BASE + offset_base);
+			offset = 0;
+		}
+		hif->hif_ops.hi_write_sram((unsigned char *)buf,
+					   (unsigned char *)(SYS_TYPE)offset,
+					   chunk);
+		buf += chunk;
+		offset += chunk;
+		len -= chunk;
+	}
+}
+
 static int w1_download_firmware(struct w1_dev *w1)
 {
 	struct hw_interface *hif = w1->hif;
-	unsigned char *buffer_iccm = fwICCM;
-	unsigned char *buffer_dccm = fwDCCM;
+	const struct firmware *fw = NULL;
+	u8 *zero_buf = NULL;
 	RG_PMU_A22_FIELD_T pmu_a22;
 	RG_DPLL_A5_FIELD_T dpll_a5;
 	unsigned int regdata;
 	unsigned int to_sdio = ~0U;
-	int len, offset, offset_base = 0;
+	int ret;
+
+	ret = request_firmware(&fw, W1_WIFI_FW_NAME, w1->dev);
+	if (ret) {
+		pr_err("aml_w1: request_firmware(%s) failed: %d\n",
+		       W1_WIFI_FW_NAME, ret);
+		return ret;
+	}
+	if (fw->size != W1_WIFI_FW_SIZE) {
+		pr_err("aml_w1: invalid %s size %zu (expected %zu)\n",
+		       W1_WIFI_FW_NAME, (size_t)fw->size,
+		       (size_t)W1_WIFI_FW_SIZE);
+		ret = -EINVAL;
+		goto out;
+	}
+	zero_buf = kzalloc(SRAM_LEN, GFP_KERNEL);
+	if (!zero_buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_REG_BASE);
 	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_ICCM_AHB_BASE);
@@ -360,44 +425,13 @@ static int w1_download_firmware(struct w1_dev *w1)
 
 	/* SRAM concurrent mode is required for W1 MAC/test-bus sharing. */
 	w1_change_sram_concurrent_mode(w1);
-	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_ICCM_AHB_BASE);
-	len = ALIGN(ICCM_RAM_LEN, 4);
-	offset = ICCM_ROM_LEN;
-
-	do {
-		unsigned int databyte = min_t(int, len, SRAM_MAX_LEN);
-
-		if ((offset + databyte) >= MAX_OFFSET) {
-			offset_base += offset;
-			hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC,
-						    MAC_ICCM_AHB_BASE + offset_base);
-			offset = 0;
-		}
-		hif->hif_ops.hi_write_sram(buffer_iccm + offset + offset_base,
-					   (unsigned char *)(SYS_TYPE)offset,
-					   databyte);
-		offset += databyte;
-		len -= databyte;
-	} while (len > 0);
-
-	len = DCCM_LEN;
-	offset = 0;
+	w1_sdio_write_iccm_ram(w1, fw->data + ICCM_ROM_LEN,
+			       ALIGN(ICCM_RAM_LEN, 4));
 	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_DCCM_AHB_BASE);
-	do {
-		unsigned int databyte = min_t(int, len, SRAM_MAX_LEN);
-
-		hif->hif_ops.hi_write_sram(buffer_dccm + offset,
-					   (unsigned char *)(SYS_TYPE)offset,
-					   databyte);
-		offset += databyte;
-		len -= databyte;
-	} while (len > 0);
+	w1_sdio_write_sram_chunks(w1, fw->data + ICCM_ALL_LEN, DCCM_LEN, 0);
 
 	hif->hif_ops.hi_write_reg32(RG_SCFG_SRAM_FUNC, MAC_REG_BASE);
-	memset(buffer_dccm, 0, SRAM_LEN);
-	hif->hif_ops.hi_write_sram(buffer_dccm,
-				   (unsigned char *)(SYS_TYPE)MAC_SRAM_BASE,
-				   SRAM_LEN);
+	w1_sdio_write_sram_chunks(w1, zero_buf, SRAM_LEN, MAC_SRAM_BASE);
 
 	w1_cfg_firmware(w1);
 
@@ -423,8 +457,12 @@ static int w1_download_firmware(struct w1_dev *w1)
 	pmu_a22.b.rg_dev_reset_sw = 0;
 	hif->hif_ops.bt_hi_write_word(RG_PMU_A22, pmu_a22.data);
 
-	pr_debug("aml_w1: firmware downloaded\n");
-	return 0;
+	pr_debug("aml_w1: firmware %s downloaded\n", W1_WIFI_FW_NAME);
+	ret = 0;
+out:
+	kfree(zero_buf);
+	release_firmware(fw);
+	return ret;
 }
 
 static unsigned int w1_get_device_id(struct w1_dev *w1)

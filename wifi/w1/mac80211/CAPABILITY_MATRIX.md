@@ -9,7 +9,7 @@
 |---|---|---|
 | SDIO shared core | Yes (Stage D) | Consumes the immutable `aml_sdio.ko` GPL ops table `w1_get_sdio_bus_ops()` (`wake_w1`, PM suspend/resume, power lock, EFUSE/firmware helpers, IRQ number, SDIO func access); never registers a second SDIO driver or touches legacy global state directly. |
 | W1 PMU power-on | Yes | Ported from legacy `config_pmu_reg(true)` sequence; calibration then PMU power-on matches legacy probe order. |
-| Firmware download | Yes | Embedded `fwICCM` (160K = 96K ROM + 64K RAM) and `fwDCCM` (48K); RISC-V boot sequence matches legacy `hal_download_wifi_fw_img()`. |
+| Firmware download | Yes | Loads `aml/w1_wifi_fw.bin` through `request_firmware()`; raw layout is 160K ICCM (96K ROM + 64K RAM, RAM part downloaded) followed by 48K DCCM. Downloads through generic chunked SDIO SRAM writes/window switching, clears SRAM via a zeroed temporary buffer, and keeps the legacy RISC-V boot sequence. |
 | Host/HAL init | Yes | Command FIFO, `HW_CONFIG`, RX SRAM base, SDIO misc control, IRQ enable; also sets `RG_WIFI_IF_FW2HST_MASK=0xffffffff`, `MAC_CONTROL|BIT(20)`, and enables `COEXIST_CMD`. |
 | RF calibration | Yes | Loads `aml/aml_wifi_rf_<chip_id>.txt`, fallback `aml/aml_wifi_rf.txt`; sends `Cali_Param`, `WF2G_Txpwr_Param`, `WF5G_Txpwr_Param`, `Txpwr_Cffc_Cfg_Param`. |
 | DPD calibration | Yes | On connect downloads the 4 KB `MEMDATA` table to `DPD_MEMORY_ADDR` via SDIO func5 and sends a connect channel switch. Required for reliable high-rate TX (without it >=18 Mbps frames fail with `TX_DESCRIPTOR_STATUS_AGED`). The `DPD_CALIBRATION_EVENT` path (re-download + `DPD_MEMORY_CMD`) is implemented for firmware-requested recalibration, but was not emitted during the basic connect test. |
@@ -78,6 +78,7 @@ Bring-up findings recorded for future work:
 - **STA power save**: W1 STA on `SOTUX-IoT` (2.4 GHz, WPA2-PSK/CCMP); `iw dev wlan0 set power_save on` logged `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE` transitions and host pings to the device completed 10/10 with 0% loss while power save was enabled; beacons and reboot/assoc traffic stayed functional.
 - **WoWLAN**: `iw phy phyX wowlan enable magic-packet disconnect` succeeded and showed the enabled triggers; `.set_wakeup` was invoked. The full system suspend/resume wake-source path was not exercised in the automated session (requires a real suspend/wake event), but the WoW command, pattern, pointer-resync and shared SDIO PM callbacks are implemented.
 - **Regression**: W1 AP with `w1_debug=0` remained associated and beaconing during bidirectional bulk traffic; BT `hci0` stayed `UP RUNNING PSCAN` with no BT errors; module unload/reload succeeded cleanly.
+- **Firmware file**: `w1_wifi_fw.bin` was extracted from the original embedded arrays (`fwICCM` + `fwDCCM`), installed under `/lib/firmware/aml/`, and loaded via `request_firmware()` on hardware; module probe logged `firmware aml/w1_wifi_fw.bin downloaded`, found device ID `0x0631`, and WiFi scan + BT remained functional.
 - **Stage E cleanup**: removed legacy `vlsicomm` sources (`wifi_mac_*.c`, old `wifi_cfg80211.c`, `rc80211_minstrel*`, legacy `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`wifi_crypto`, Android/old-kernel helpers and old `vmac1` hack). `aml_sdio.ko` and `aml_w1_mac80211.ko` build from the remaining shared headers/SDIO/TX-descriptor files, and CoreELEC `package.mk` builds and installs both modules.
 
 ## Not implemented yet
@@ -88,7 +89,6 @@ Bring-up findings recorded for future work:
 - Full system-level WoWLAN wake-source validation (real suspend/wake event), ARP offload and IPv6 neighbor offload.
 - `configure_filter` firmware RX filter mapping (`phy_set_rx_filter`), monitor/injection promiscuous modes.
 - Deauth/Action frame explicit TX verification beyond AP management status; full P2P GO/client workflow and Wi-Fi Display/NoA firmware commands.
-- Firmware download from `/lib/firmware`; `fucode_em4.h` remains embedded like the legacy driver.
 - BT coexistence tuning beyond preserving the shared SDIO/PMU wake callback and enabling `COEXIST_CMD`.
 
 ## Build

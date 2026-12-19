@@ -115,6 +115,7 @@ aml_bt_modern/
 
 - 实际运行时路径：`/lib/firmware/aml/`（`request_firmware("aml/...")`）。
 - `w1*_fw_*.bin` / `w2*_fw_*.bin`：Amlogic W1/W1U/W2/W2L 蓝牙固件镜像（裸头格式：W1/W2/W2L 8 字节，W1U 12 字节 + 15KB ADD 区）。
+- `w1_wifi_fw.bin`：W1 WiFi 主固件（160K ICCM + 48K DCCM 原始镜像），mac80211 驱动通过 `request_firmware("aml/w1_wifi_fw.bin")` 加载并经 SDIO 下载。
 - `aml_bt.conf`：与旧驱动一致的配置键（`BtChip`, `BtPowerOn`, `BtSink`, `BtAntenna`, `FirmwareMode`, `BrDigitGain`, `EdrDigitGain`, `ManfData`, `W1UManfData`, `Btsystem`, `BtIsolation` 等）。
 - `btd`、`btiw`：旧栈配套的用户态固件辅助二进制（现代内核驱动不直接使用）。
 

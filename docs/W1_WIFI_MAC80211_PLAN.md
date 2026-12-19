@@ -248,7 +248,7 @@ SDIO RX -> W1 RX descriptor
 已实现：
 
 - 复用 `aml_sdio.ko` 共享 W1 SDIO ops，维护 `w1_host_wake_w1_req` 唤醒回调；
-- W1 PMU 上电/校准顺序、内嵌 `fwICCM`/`fwDCCM` 固件下载、CPU 启动；
+- W1 PMU 上电/校准顺序、`request_firmware("aml/w1_wifi_fw.bin")` 文件化固件下载（160K ICCM + 48K DCCM，通用 SDIO SRAM 分块写入）、CPU 启动；
 - host/HAL 初始化、命令 FIFO、EFUSE MAC 地址、RF 校准文件解析与命令发送；
 - GPIO threaded IRQ、RX SRAM ring 读取、TX descriptor 构建与 SDIO func4 发送；
 - mac80211 2.4G/5G 信道、legacy/HT 1x1 速率、STA + monitor 接口、SW scan、SW crypto（`set_key` 返回 `-EOPNOTSUPP`）；
@@ -256,7 +256,8 @@ SDIO RX -> W1 RX descriptor
 - 阶段 C：AP 模式（`start_ap`/`stop_ap`、`bss_info_changed` 驱动 beacon buffer/interval/enable、`ieee80211_beacon_get()` 模板更新、W1 `TxDescPage`/`OtherTxPage` 构造）；STA/AP station AID 生命周期映射到 `sta_state` 与 `RegStaID_CMD`/`UnRegStaID_CMD`，AP TX 使用 AID、组播使用 0；`remain_on_channel`/`cancel_remain_on_channel`（ROC ready/expired、通道恢复）；`ieee80211_iface_combination`（STA/AP/P2P-client/P2P-GO + P2P-device 单通道）；管理/动作帧通过 mac80211 正常 TX 路径发送并返回 TX status；
 - 阶段 D：A-MPDU/Block Ack 映射（`.ampdu_action` TX/RX 会话、`ADDBA_OK_CMD`/`Del_BA_CMD`、64 项 BA 表、最多 6 MPDU A-MPDU、legacy `AGGR_len`/delimiter/padding、子描述符和组合 SDIO FUNC4 写）；mac80211 PS 流程（`SUPPORTS_PS`/`PS_NULLFUNC_STACK`、`IEEE80211_CONF_CHANGE_PS` -> W1 `Power_Save_Cmd` `PS_DOZE`/`PS_ACTIVE`、PMU `HOST_SLEEP_REQ`、固件唤醒状态机）；WoWLAN/suspend-resume 映射（`WIPHY_WOWLAN_*`、`Add_Pattern_Cmd`、`WoW_Enable_Cmd`、`GET_SDIO_PTR_CMD` 指针恢复、`.set_wakeup`、共享 SDIO PM 回调）；共享 SDIO/PMU 接口收敛为 `w1_get_sdio_bus_ops()` GPL ops；
 - 阶段 E：删除旧 `vlsicomm` WiFi 栈源码（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`wifi_crypto`、Android/旧内核兼容代码、旧 `vmac1` 命名 hack）；保留 `aml_sdio.ko` 共享 SDIO/PMU 层、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 和 RF/配置文件；CoreELEC `package.mk` 改为构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`，`modules-load.d`/`modprobe.d` 切换为新模块；
-- `w1_txdesc.c` 复用保持下来的共享 `wifi_hal_txdesc.c`。
+- `w1_txdesc.c` 复用保持下来的共享 `wifi_hal_txdesc.c`；
+- 固件文件化：将原 `fucode_em4.h` 的 `fwICCM`/`fwDCCM` 提取为 `firmware/w1_wifi_fw.bin`（208 KiB 原始布局），驱动通过标准 `request_firmware()` 读取并用通用 SDIO SRAM 分块写入路径下载，删除内嵌数组头文件。
 
 阶段 B 实机验收（2026-12-19）：
 
