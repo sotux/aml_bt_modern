@@ -2,8 +2,8 @@
 
 本文档把旧驱动 `aml_bt/`、`w1-aml/`、`w2-aml/` 的关键实现映射到 `aml_bt_modern` 当前代码，并记录已修正项与剩余验证项。
 
-> **更新日期**：2026-12-18（第四轮：逐项核对 W1U/W2/W2L/W2 PCIe，修正仅凭推断实现的错误路径）
-> **硬件验证状态**：目前只有 **W1（SDIO + UART）** 经过实机验证；W1U/W2/W2L 与 W2 PCIe 仅完成源码对照与交叉编译验证，尚未硬件测试。
+> **更新日期**：2026-12-20
+> **硬件验证状态**：**W1 蓝牙（SDIO + UART）和 W1 WiFi（SDIO mac80211）** 已经过实机验证；W1U/W2/W2L 蓝牙与 W2 PCIe 仅完成源码对照与交叉编译验证，尚未硬件测试。
 
 ---
 
@@ -23,7 +23,7 @@
 | `rc_list.c`（RC 列表、wakeup source） | `core/aml_bt_core.c`、`core/aml_bt_dt.c` | `aml_rclist`/`bt_logctrl` sysfs、`input_btrcu` 与 `RG_AON_A17` 按键已实现 |
 | `aml_hciattach`（UART 下载 + 参数） | `transport/uart/aml_bt_uart.c` | 内嵌内核 tty ldisc + hci_dev；固件、TCI、wakeup、BDADDR 已对齐 |
 | `aml_multibt.c`（自动识别/加载模块） | 无（DT/总线 ID 自动 probe） | 不需要用户态 insmod |
-| `coex_driver`（15.4/Thread/Zigbee/btlog） | `transport/uart/aml_bt_uart.c`、`core/aml_bt_core.c` | H4 `0x10` 分帧、`/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl` 已实现 |
+| `coex_driver`（15.4/Thread/Zigbee/btlog） | `transport/uart/aml_bt_uart.c`、`core/aml_bt_core.c` | H4 `0x10` 分帧、`/dev/aml_thread`、`/dev/aml_zigbee` 字符设备、`bt_logctrl`/`aml_rclist` sysfs 属性已实现 |
 | `aml_bt_rf.txt`/`aml_bt.conf`/manfdata | `core/aml_bt_core.c` | `aml_bt.conf` 全键解析；旧 `#if 0` 的 rf 文件路径不启用 |
 | W2 USB `w2_auc_cmd_rxrd_set`、CBW resv 内联数据、BT_INTR_TRANS_FLAG | `transport/usb/aml_bt_usb.c` | `cbw_inline` 可选路径已实现（默认关闭）；WiFi 公共驱动协作需实测 |
 
@@ -43,7 +43,7 @@
   - 特殊值 `dccm_size == 0x0cc0006f` 按旧代码兼容路径处理；
   - W1U SDIO ADD 补丁由 UART `uart_prepare` 回调在波特率更新后单独下载到 `0x00a12800`，UART 固件下载跳过 ADD 区。
 
-平台固件名：W1 `aml/w1_bt_fw_uart.bin`（USB 对应 `w1_bt_fw_usb.bin`）、W1U `aml/w1u_bt_fw_uart.bin`、W2 `aml/w2_bt_fw_uart.bin`、W2L `aml/w2l_bt_15p4_fw_uart.bin`。现代 `firmware/aml_bt_firmware.c` 已按平台返回完整名称并解析真实裸头，不再依赖虚构 magic/segment 格式。
+平台固件名：W1 `aml/w1_bt_fw_uart.bin`、W1U `aml/w1u_bt_fw_uart.bin`（USB 为 `aml/w1u_bt_fw_usb.bin`）、W2 `aml/w2_bt_fw_uart.bin`（USB 为 `aml/w2_bt_fw_usb.bin`）、W2L `aml/w2l_bt_15p4_fw_uart.bin`（USB 为 `aml/w2l_bt_15p4_fw_usb.bin`）。现代 `firmware/aml_bt_firmware.c` 已按平台返回完整名称并解析真实裸头，不再依赖虚构 magic/segment 格式。W1 WiFi 固件为 `firmware/w1_wifi_fw.bin`。
 
 ### 2.2 上电与 PMU/PM 模型
 
@@ -84,7 +84,7 @@
 ### 2.4 HCI / 数据面 / 配置
 
 - USB `poll_work`/`tx_work` 与旧 `gdsl_fifo` 语义对齐：指针保存环内偏移，type/event/data ring 按偏移访问；CMD FIFO、8 TX 槽位（prio/handle/status）和 `DRIVER_FW_STATUS INIT_FLAG` 已实现；W2L 15.4 分流到 coex 字符设备。
-- UART ldisc 解析 H4 与 `HCI_15P4_PKT(0x10)`，ACL pacing/部分写续传，15.4 分流到 `/dev/aml_thread`、`/dev/aml_zigbee`；`/dev/bt_logctrl` 读写 `RG_AON_A59 bit[1:0]`。
+- UART ldisc 解析 H4 与 `HCI_15P4_PKT(0x10)`，ACL pacing/部分写续传，15.4 分流到 `/dev/aml_thread`、`/dev/aml_zigbee`；`bt_logctrl` sysfs 属性读写 `RG_AON_A59 bit[1:0]`，`aml_rclist` sysfs 属性同步 RC 列表。
 - `core/aml_bt_dt.c` 注册 `input_btrcu`，唤醒工作读取 `RG_AON_A17 bit5/6` 上报 `KEY_POWER`/`KEY_NETFLIX(468)`，兼容旧 `aml_bt` 节点 `btwakeup-gpios`。
 - 配置解析已分开 `ManfData`（`manf_data[48]`）与 `APCF_config_manf_data`（`apcf_manf_data[256]`），修复 `APCF_config_manf_data` 误覆盖 `Manfcnt` 的问题。
 
@@ -92,7 +92,7 @@
 
 - 旧驱动由 WiFi 公共驱动拥有总线，BT 通过共享 ops 访问；现代 BT 自行注册 platform/USB/SDIO/PCIe 驱动。W1 组合栈通过 `symbol_get` 弱引用 `aml_sdio.ko` 的 WiFi 协调符号。
 - W2/W2L WiFi 驱动（`w2-aml/aml_drv` fullmac）尚未移植；涉及 `w2_g_wifi_pm`/`g_wifi_pm` 的握手在 WiFi 驱动未加载时跳过并告警。
-- SDIO 多 function 共享情况下的 `sdio_enable_func`/IRQ 与 WiFi 驱动协调仍需实机验证。
+- W1 SDIO 与共享 `aml_sdio.ko` 的 WiFi/BT 协调已在 W1 实机验证（BT `hci0` 与 W1 WiFi 可同时工作）；W2/W2L 的多 function 共享、`sdio_enable_func`/IRQ 及 PM 协调仍需实机验证。
 
 ---
 
@@ -112,3 +112,4 @@
 - 第二轮（2026-12-17）：统一真实固件裸头；修复 UART `receive_room`/H4 TCI 超时；W1 SDIO 上下电；USB ring 偏移/INIT_FLAG/TX 队列。
 - 第三轮（2026-12-17）：核心寄存器/共享内存与 transport PM 回调；`input_btrcu`、coex 字符设备、`aml_rclist`/`bt_logctrl`；UART 15.4 分帧；USB 动态轮询与 W2L 15.4；平台层停止虚构 MMIO。
 - 第四轮（2026-12-18）：纠正传输架构（SDIO/PCIe 不承载 HCI）；修正 W1U/W2/W2L USB 顺序与寄存器语义；修正 SDIO 功能号/路由/PM 符号/W1U RC list/ADD 顺序；重写 W2 PCIe 为 UART HCI 侧带；UART wakeup 参数严格对齐旧 `hciattach`；只有 W1 经过实机验证。
+- 后续阶段（2026-12-19/20）：W1 WiFi mac80211 驱动完成 Stage A–I 并修复 TX A-MPDU/RX FIFO 持续传输稳定性问题；W1 蓝牙与 W1 WiFi 均完成实机验证。

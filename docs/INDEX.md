@@ -1,6 +1,6 @@
 # 文档索引
 
-> 最后更新：2026-12-19  
+> 最后更新：2026-12-20
 > 说明：早期 Phase 1-4 阶段文档、会话总结和 `.phase*_verified` 标记已清理；当前状态以本索引、[WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md) 和 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md) 为准。
 
 ## 快速导航
@@ -10,16 +10,16 @@
 2. [ARCHITECTURE.md](./ARCHITECTURE.md)：系统架构、传输层与硬件访问模型
 3. [IMPLEMENTATION.md](./IMPLEMENTATION.md)：实现手册（构建、模块、固件、设备树、流程）
 4. [TESTING.md](./TESTING.md)：测试步骤与验证方法
-5. [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)：故障排查记录
+5. [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)：故障排查、诊断与隔离参数
 6. [Agent.md](../Agent.md)：仓库约定与文档维护入口
 
 ### WiFi / 固件分析
 | 文档 | 内容 | 更新日期 |
 |------|------|---------|
-| [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md) | WiFi 移植现状：W1 已移植，W2 未移植/暂不移植 | 2026-12-17 |
-| [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 重构方案、阶段记录与剩余限制 | 2026-12-19 |
+| [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md) | WiFi 移植现状：W1 已移植，W2 未移植/暂不移植 | 2026-12-20 |
+| [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 架构、实现状态、验证记录与剩余限制 | 2026-12-20 |
 | [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md) | W1 mac80211 已实现能力、实机验证与硬件/OS 限制 | 2026-12-19 |
-| [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md) | 旧 W1 WiFi 驱动现状分析（重构基线） | 2026-12-18 |
+| [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md) | 重构前旧 W1 WiFi（vlsicomm）驱动基线分析（历史参考） | 2026-12-20 |
 | [W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md) | W1 蓝牙固件逆向分析 | 2026-12-18 |
 
 ## 完整文档清单
@@ -27,12 +27,12 @@
 ### 核心文档
 | 文档 | 说明 | 更新日期 |
 |------|------|---------|
-| [README.md](../README.md) | 项目概况与快速开始 | 2026-12-19 |
-| [API.md](./API.md) | 源码 API 参考（结构体/函数/回调） | 2026-12-17 |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | 系统架构与硬件访问模型 | 2026-12-17 |
-| [IMPLEMENTATION.md](./IMPLEMENTATION.md) | 实现手册 | 2026-12-19 |
-| [TESTING.md](./TESTING.md) | 测试指南 | 2026-12-17 |
-| [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) | 故障排查与调试参数 | 2026-12-18 |
+| [README.md](../README.md) | 项目概况与快速开始 | 2026-12-20 |
+| [API.md](./API.md) | 源码 API 参考（结构体/函数/回调） | 2026-12-20 |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | 系统架构与硬件访问模型 | 2026-12-20 |
+| [IMPLEMENTATION.md](./IMPLEMENTATION.md) | 实现手册 | 2026-12-20 |
+| [TESTING.md](./TESTING.md) | 测试指南 | 2026-12-20 |
+| [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) | 故障排查与调试参数 | 2026-12-20 |
 
 ### 旧驱动参考文档
 基于 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧版源码整理，用于重构对照：
@@ -82,6 +82,11 @@ LEGACY_MODERN_MAPPING.md
 ```
 
 ## 文档更新历史
+
+### 2026-12-20
+- 全面清理 README 与 docs 中过期的历史排障记录、旧 `vlsicomm`/`bt_coexist`/`wifi_radio_disable` 调试内容、旧镜像/未提交状态说明和陈旧阶段描述；
+- 对齐当前源码：生命周期/复位/固件、平台检测、PM 行为、模块参数默认值、W1 WiFi Stage A–I 状态、`firmware/w1_wifi_fw.bin`、`w1_health` 诊断和 `/dev/aml_thread`/`/dev/aml_zigbee` 字符设备与 sysfs 属性；
+- 将 `W1_WIFI_DRIVER_ANALYSIS.md` 明确为重构前历史基线。
 
 ### 2026-12-19
 - 清理过期的 `PHASE2_*`、`PHASE3_*`、`PHASE4_*` 文档、`ROADMAP*`、`SESSION_SUMMARY.md`、phase 验证脚本和 `.phase3_verified`/`.phase4_verified` 标记；

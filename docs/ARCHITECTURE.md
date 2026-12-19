@@ -1,6 +1,6 @@
 # AML Bluetooth Driver - 架构设计（已按旧驱动源码核对）
 
-> 本文档已对照 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧版驱动源码修订（2026-12-18）。
+> 本文档已对照 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧版驱动源码和当前实现修订（2026-12-20）。
 > 硬件寄存器、FIFO 布局、上电/下载协议的权威说明见：
 > - [LEGACY_DRIVER_OVERVIEW.md](./LEGACY_DRIVER_OVERVIEW.md)
 > - [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)
@@ -64,7 +64,7 @@
 
 ### 1.2 WiFi 驱动栈现状（蓝牙之外）
 
-- `wifi/w1/`：W1 WiFi Stage A–E 完成；`w1/vmac` 仅保留共享 SDIO/PMU 驱动 `aml_sdio.ko` 与 HAL 头文件/TX descriptor 复用文件，WiFi 协议栈由 `w1/mac80211` 的 `aml_w1_mac80211.ko` 提供；旧 `vlsicomm` 栈已删除。
+- `wifi/w1/`：W1 WiFi Stage A–I 完成并在实机验证（含 HT/VHT80、硬件 CAM、A-MPDU/PS/WoWLAN、AP/P2P GO/monitor、TX 吞吐和持续传输/SFTP 稳定性修正）；`w1/vmac` 仅保留共享 SDIO/PMU 驱动 `aml_sdio.ko` 与 HAL 头文件/TX descriptor 复用文件，WiFi 协议栈由 `w1/mac80211` 的 `aml_w1_mac80211.ko` 提供；旧 `vlsicomm` 栈已删除。W1 WiFi 固件为 `firmware/w1_wifi_fw.bin`。
 - `wifi/w2/`：**尚未移植**。旧 W2 WiFi 位于 `w2-aml/aml_drv`（fullmac + `aml_bus`，支持 SDIO/USB/PCIe，生成 `w2.ko`/`w2_comm.ko`），架构与 W1 vmac 不同；W2 WiFi 当前明确暂不移植。
 - 因此，目前蓝牙驱动中涉及“WiFi 公共驱动协同”的接口（`bus_suspend_cnt`、WiFi alive/ops 等）主要按旧驱动协议预留，尚未与 W2 WiFi 驱动联调。
 - 完整现状与后续移植清单见 [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md)。
@@ -74,12 +74,13 @@
 ### 2.1 核心驱动 `core/aml_bt_core.c`
 
 **职责**：
-- `aml_bt_alloc_dev(dev, platform, &out)`：分配 `struct aml_bt_dev`、`hci_alloc_dev`、初始化队列/锁/debugfs，绑定 HCI 回调与 transport 回调。
-- `aml_bt_register_device()`：根据 `dev->transport` 设置 `hdev->bus`（USB/SDIO/UART/PCIE）并 `hci_register_dev()`。
+- `aml_bt_alloc_dev(dev, platform, &out)`：分配 `struct aml_bt_dev`、`hci_alloc_dev`，初始化队列/锁/workqueue/debugfs/PM/命令队列及默认配置；不设置 HCI 回调和 `hdev->bus`。
+- `aml_bt_register_device()`：根据 `dev->transport` 设置 `hdev->bus`（USB/SDIO/UART/PCIE）和 HCI 回调；仅当 `dev->read_reg` 存在时初始化 input/wakeup IRQ；调用 `hci_register_dev()`、`aml_bt_sysfs_register()`、`aml_bt_coex_init()` 并加入全局列表。
 - HCI 回调：`aml_bt_open/close/send/setup/shutdown/flush`，以及 `set_bdaddr`（`HCI_VSC_WRITE_BD_ADDR 0xfc1a`）、`set_diag`。
 - `aml_bt_load_config()`：通过 `request_firmware("aml/aml_bt.conf")` 读取配置（`BtChip/BtPowerOn/BtSink/BtAntenna/FirmwareMode/ChangePinMux/BrDigitGain/EdrDigitGain/Btfwlog/Btfactory/Btsystem/CanSwitchSBT/BtIsolation/ManfData/W1UManfData/APCF_config_manf_data` 等）。
-- debugfs：`/sys/kernel/debug/aml_btz/{stats,config,debug_level}`。
-- `aml_bt_dev_reset()`：清队列、统计、可选复位 GPIO、重新请求固件（`request_firmware` 只缓存镜像，不刷入硬件）。
+- debugfs：`/sys/kernel/debug/aml_btz/{stats,config,debug_level}`；`/sys/class/bluetooth/...` 下提供 `aml_rclist`/`bt_logctrl` sysfs 属性，共存/15.4 字符设备为 `/dev/aml_thread`、`/dev/aml_zigbee`。
+- `aml_bt_dev_reset()`：清队列、统计、可选复位 GPIO；不重新加载或刷写固件（固件下载/启动由传输层 `open`/UART 路径完成）。
+- `aml_bt_load_firmware()`：辅助函数，通过 `request_firmware()` 缓存镜像到 `dev->fw`，当前树内没有调用者。
 
 **状态机**：
 ```
@@ -112,9 +113,9 @@
 ### 2.4 功耗管理 `core/aml_bt_pm.c`
 
 - 软件状态机：`AML_BT_POWER_OFF / SLEEP / ACTIVE`，`aml_bt_enter_sleep()` / `aml_bt_exit_sleep()` / `aml_bt_set_power_state()` / `aml_bt_get_power_state()`。
-- 定时器：`AML_BT_PM_SLEEP_TIMEOUT=180000ms`（3 min），`AML_BT_PM_WAKEUP_TIME=50ms`。
+- `AML_BT_PM_SLEEP_TIMEOUT=180000ms` 和 `AML_BT_PM_WAKEUP_TIME=50ms` 仅作为常量保留；当前没有自动睡眠定时器（timer handler 为空，不会按 180s 自动进入睡眠）。
 - `dev_pm_ops`：`aml_bt_suspend/resume`、runtime PM、统计 `aml_bt_pm_get_stats()`。
-- `enter_sleep()`/`exit_sleep()` 已接入 `dev->transport_suspend/resume` 回调：真实 AON/PMU 操作由 SDIO/USB/PCIe 传输层通过寄存器回调完成（见第 7 节及 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)）；`core` 自身仍保持平台无关的抽象状态机。
+- `enter_sleep()` 调用 `hci_suspend_dev()`、`dev->transport_suspend()`、关闭 `enable_gpio` 和 clocks；`exit_sleep()` 恢复 clocks/GPIO、调用 `dev->transport_resume()`、`hci_resume_dev()` 和 `aml_bt_handle_wake_keys()`。真实 AON/PMU/共享 SDIO 电源时序由传输层（如 `aml_sdio` 共享 ops）完成。
 
 ### 2.5 设备树支持 `core/aml_bt_dt.c`
 
@@ -125,7 +126,7 @@
 
 ## 3. 平台层 `platform/`
 
-- `aml_bt_platform.c`：`aml_bt_platform_detect_type()`（优先 `aml,platform`，否则 `aml,hw-rev`，默认 W2）、`aml_bt_platform_get_config()`（可选 ioremap 资源、IRQ、features、fw_version）、`aml_bt_platform_name()`。
+- `aml_bt_platform.c`：`aml_bt_platform_detect_type()`（优先 `aml,platform`，否则 `aml,hw-rev`：≥0x30 W2L、≥0x20 W2、≥0x10 W1，默认 W2）、`aml_bt_platform_get_config()`（读取 IRQ、features、fw_version；MMIO resource 仅记录物理地址，`reg_base=NULL` 并警告，不 ioremap）、`aml_bt_platform_name()`。
 - `aml_bt_w1.c` / `aml_bt_w2.c` / `aml_bt_w2l.c`：独立 platform driver，仅记录平台识别/配置信息；现代代码中 `dev->base` 始终为 NULL，不再 ioremap 或读写虚构的 `AML_W*_REG_*`/`0xc1000000` MMIO 模型（残留的硬件加速/DMA/cache 代码不会执行，属于平台抽象层的死代码，不能当作真实硬件能力）。
 - `aml_bt_platform_type` 已补充 `AML_BT_PLATFORM_W1U=4`，`aml_bt_platform_name()` 同步支持。
 - **重要约束**：真实 BT 控制/状态为芯片 AHB 域（`0xf03000` PMU、`0xf00000` AON、`0x00300000` ICCM、`0x00400000` DCCM），只能通过传输层命令访问（由 `struct aml_bt_dev` 的 `read_reg/write_reg/read_mem/write_mem` 回调提供）：
@@ -224,7 +225,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
   7. `HCI_VSC_WRITE_BD_ADDR (0xfc1a)` 写 BDADDR（优先级：`aml_bt.conf` MAC → W1 eFuse BT MAC → `/etc/bluetooth/aml/bt_addr` / CoreELEC `/storage/.config/bt_addr` → 随机 22:22 前缀并持久化）；
   8. `0xFC22` wakeup 参数：W1 不下发；W1U 当 `Manfcnt==0` 时发送默认 APCF payload `{19 ff 01 0a 0b}`，否则按 `Manfcnt` 位图拼接 `W1UManfData` 分组（无有效分组返回 `-EINVAL`）；W2/W2L 始终发送旧代码硬编码的默认 APCF payload（不使用配置 `ManfData`/`APCF_config_manf_data`）；
   9. `HCI_OP_RESET`；注册 H4 `hci_dev`（Bus=UART），TX 走 tty write，RX ldisc 解析后 `hci_recv_frame()`。
-- **现代实现**：配置解析已拆分 `ManfData`（独立 `manf_data[48]`，供 W2 USB 写 `0x514970`）与 `APCF_config_manf_data`；W1U/W2/W2L 固件名和头解析按平台完整支持；H4 解析和 coex 字符设备 `/dev/aml_thread`、`/dev/aml_zigbee`、`/dev/bt_logctrl` 已实现。
+- **现代实现**：配置解析已拆分 `ManfData`（独立 `manf_data[48]`，供 W2 USB 写 `0x514970`）与 `APCF_config_manf_data`；W1U/W2/W2L 固件名和头解析按平台完整支持；H4 解析和 coex 字符设备 `/dev/aml_thread`、`/dev/aml_zigbee` 已实现，`aml_rclist`/`bt_logctrl` 为设备 sysfs 属性。
 
 ### 4.4 PCIe（`transport/pci/aml_bt_pcie.c`，仅 W2）
 
@@ -292,7 +293,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 ## 8. 错误恢复
 
 - 传输层 poll 读取失败累计（现代阈值 >10 次）→ `aml_bt_dev_reset(dev)`。
-- `aml_bt_dev_reset()`：清 RX/TX 队列和统计、可选 GPIO 复位、重新 `request_firmware`；不建议在端口未关闭时直接重刷固件（旧驱动通过 `BT_DRV_STATE_RECOVERY` 标记并重新 open 字符设备完成）。
+- `aml_bt_dev_reset()`：清 RX/TX 队列和统计、可选 GPIO 复位；不重新加载/刷写固件，恢复通常需要重新 open/重启相应传输或设备（旧驱动通过 `BT_DRV_STATE_RECOVERY` 标记并重新 open 字符设备完成）。
 - 旧 USB 驱动状态：`BT_DRV_STATE_SUSPEND_ENTRY/SUSPEND/RESUME/RECOVERY`；RECOVERY 时置 `usb_irq_task_quit=1`、complete `comp`、唤醒等待队列；`res_deinit` 在 recovery 下跳过写 FIFO 指针。
 - 旧驱动 `USB_END_LOCK`/`USB_BEGIN_LOCK` 串行化所有 CBW；2024 版在 `bus_err`/`bus_reset_ongoing` 时等待 `0xa10004==0x1b8e` 并置 `bt_recovery=1`。
 - SDIO 旧驱动在 `bus_suspend_cnt!=0`、`bus_err` 或 `is_recy_ongoing` 时拒绝寄存器/SRAM 访问。
@@ -331,7 +332,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 5. PCIe：重写为 W2-only UART HCI 侧带驱动，不再虚构 W2L/PCIe ring/固件下载；BAR2/BAR4 映射按旧 `w2_pcie_ep_addr_range` 表；实现 A24 powersave/suspend/resume、PMU 唤醒、A17 bit29 等待与 RC list 同步。
 
 仍需实机验证 / 保留差异：
-1. **硬件验证状态**：目前只有 W1 SDIO+UART 经过实机验证；W1U/W2/W2L 的 UART/USB/SDIO、W2 PCIe 均只完成源码对照与编译验证，未实机验证。
+1. **硬件验证状态**：W1 SDIO+UART 蓝牙和 W1 SDIO mac80211 WiFi 已经过实机验证；W1U/W2/W2L 的 UART/USB/SDIO、W2 PCIe 均只完成源码对照与编译验证，未实机验证。
 2. USB：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 属于 WiFi 公共驱动与固件之间的 CBW 携带协议，当前 BT 传输未强制启用（`cbw_inline` 默认关闭，可在实测确认后打开）；USB 数据面固定为 CBW/SRAM 轮询（已移除未使用的 URB pool 死代码）。
 3. SDIO/USB/PCIe 的 W2 WiFi 挂起握手弱引用 `w2_g_wifi_pm`；W2L SDIO 使用 `g_wifi_pm`；若对应 WiFi 驱动未加载则跳过握手并告警。
 4. W2L 15.4 USB FIFO 帧格式/环形指针偏移按旧 `w2l_usb_bt.c` 实现，仍需 W2L 硬件验证。
@@ -340,4 +341,4 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 
 ---
 
-**最后更新**: 2026-12-18（第四轮：对照旧驱动修正 W1U/W2/W2L/W2 PCIe 的传输架构、寄存器语义与未验证差异）
+**最后更新**: 2026-12-20（对齐当前生命周期、PM、平台层、W1 WiFi 状态与 W1 实机验证范围）

@@ -101,8 +101,11 @@ hciconfig
 #         UP RUNNING PSCAN ISCAN
 #         RX bytes:12345 acl:0 sco:0 evt:245 ERR:0 DRP:0 TX bytes:4567 acl:0 cmd:245 ERR:0
 #
-# 同时检查日志中的固件与 ring 调试信息：
-#   dmesg | grep -i "firmware\|RX ring offsets\|BT PMU"
+# 同时检查日志中的固件与传输调试信息：
+#   dmesg | grep -iE "firmware|RX ring offsets|BT PMU"
+# 注意：USB ring 调试（RX ring offsets）只适用于 USB；W1 SDIO 的 HCI 走 UART。
+# W1 WiFi 健康日志可另开：
+#   echo 1 > /sys/module/aml_w1_mac80211/parameters/w1_health
 
 # 获取详细信息
 hciconfig hci0 version
@@ -264,8 +267,10 @@ kill %1
 ### 4. 统计信息
 
 ```bash
-# 查看驱动统计 (如果已实现)
+# 查看驱动统计/配置/调试级别
 cat /sys/kernel/debug/aml_btz/stats
+cat /sys/kernel/debug/aml_btz/config
+cat /sys/kernel/debug/aml_btz/debug_level
 
 # 预期输出示例:
 # TX packets: 1234
@@ -276,6 +281,36 @@ cat /sys/kernel/debug/aml_btz/stats
 # 设置调试级别
 echo 2 > /sys/kernel/debug/aml_btz/debug_level
 ```
+
+---
+
+## W1 WiFi 测试
+
+```bash
+# 加载模块（CoreELEC 中由 modules-load.d/modprobe.d 自动完成）
+sudo modprobe aml_sdio
+sudo modprobe aml_w1_mac80211
+iw dev
+iw phy
+
+# STA 2.4/5 GHz、HT/VHT80、WPA2-CCMP 连接
+sudo wpa_supplicant -i wlan0 -c wpa.conf -B
+iw dev wlan0 link
+ping -I wlan0 -c 10 <gateway>
+
+# AP / P2P / monitor（需对应 wpa_supplicant/iw 支持）
+sudo iw dev wlan0 interface add ap0 type __ap
+# 硬件 CAM 验证：WPA2/WPA3、WEP40/WEP104、TKIP、PMF
+# 持续传输稳定性：SFTP 512 MB/2 GB + 并发扫描，链路不应出现 BEACON-LOSS
+echo 1 > /sys/module/aml_w1_mac80211/parameters/w1_health
+dmesg | grep -E 'aml_w1.*(health|rx parse reset)'
+```
+
+**验证标准**:
+- ✅ `iw dev` 出现 `wlan0`，2.4/5 GHz 扫描正常；
+- ✅ STA/AP/P2P/monitor 可建立连接，ping 0% 丢包；
+- ✅ 硬件 CAM 安装/清除日志正常，`keymiss/mic/icv` 错误计数为 0；
+- ✅ 大文件持续传输不卡死，`w1_health` 中 TX inflight 与固件完成计数持续推进。
 
 ---
 
@@ -522,5 +557,5 @@ sudo dmesg -w | grep -i aml
 
 ---
 
-**最后更新**: 2026-12-11
+**最后更新**: 2026-12-20
 

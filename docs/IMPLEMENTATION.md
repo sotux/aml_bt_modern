@@ -1,6 +1,6 @@
 # AML 蓝牙驱动现代化项目 - 实现完整手册（已按旧驱动核对）
 
-> 修订说明（2026-12-18）：本文档已根据 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧驱动实现修正文件路径、传输协议、固件格式、上电时序与模块模型。硬件协议细节详见 [LEGACY_* 文档](./INDEX.md)。
+> 修订说明（2026-12-20）：本文档已根据 `aml_bt/`、`w1-aml/`、`w2-aml/` 旧驱动实现和当前代码修正文件路径、传输协议、固件格式、上电时序、模块模型及 W1 WiFi 状态。硬件协议细节详见 [LEGACY_* 文档](./INDEX.md)。
 
 ## 项目概述
 
@@ -8,7 +8,7 @@
 
 **当前状态**：
 - 核心、传输层、平台层、固件加载、HCI 命令队列、数据通道、PM、DT 模块均已建立并可编译。
-- **硬件验证范围：目前只有 W1（SDIO + UART）经过实机验证**；W1U/W2/W2L 与 W2 PCIe 仅完成对照旧驱动源码的静态审计与交叉编译验证，尚未硬件测试。
+- **硬件验证范围：W1 蓝牙（SDIO + UART）和 W1 WiFi（SDIO mac80211）已经过实机验证**；W1U/W2/W2L 与 W2 PCIe 仅完成对照旧驱动源码的静态审计与交叉编译验证，尚未硬件测试。
 - 已完成与旧驱动的关键对齐（详见 [LEGACY_MODERN_MAPPING.md](./LEGACY_MODERN_MAPPING.md)）：
   - 固件解析为真实裸头（W1/W2/W2L 8 字节，W1U 12 字节 + ADD，W2L 384K ROM），固件名按平台完整选择；
   - 传输架构更正：W1/W1U/W2/W2L 的 SDIO 与 W2 PCIe 均只做侧带，HCI 与固件下载走 UART；只有 USB 使用内核 HCI + SRAM rings（见第四轮修正）；
@@ -71,12 +71,12 @@ transport/: usb/aml_bt_usb.c   sdio/aml_bt_sdio.c
 `struct aml_bt_dev`（`core/aml_bt.h`）包含：
 - `hci_dev *hdev`, `device *dev`, `list_head list`
 - `enum aml_bt_platform platform`（W1/W1U/W2/W2L）、`enum aml_bt_transport transport`（USB/SDIO/UART/PCIE）
-- 资源：`base`, `irq`, `mem_res`, `clk_core/clk_peri`, `reset`, `vddio`, `reset_gpio/enable_gpio/btwakeup_gpio/hostwake_gpio`, `wake_irq`, `wakeup_source`, `wake_work`
+- 资源：`base`, `irq`, `mem_res`, `clk_core/clk_peri`, `reset`, `vddio`, `reset_gpio/enable_gpio/btwakeup_gpio/hostwake_gpio`, `wake_irq`, `wake_irq_requested`, `wake_work_initialized`, `input_dev`, `input_registered`, `wakeup_source`, `wake_work`
 - 状态：`flags`（`AML_BT_FLAG_RUNNING/RESET/TX_FLOW/RX_FLOW`），`spinlock_t lock`
 - 队列：`workqueue`, `rx_work/tx_work/fw_load_work`, `rx_queue/tx_queue`, `acl_channels` + `acl_channels_lock`
 - 配置/固件：`config`（`aml_bt_config`），`fw`, `fw_name[256]`
 - 命令/PM：`cmd_queue`, `cmd_complete`, `cmd_result`，`pm_data`
-- 传输回调：`open/close/send`、`read_reg/write_reg/read_mem/write_mem`、`transport_suspend/transport_resume`、`send_15p4`、`uart_prepare`（W1U SDIO ADD patch 插入点）、`priv`
+- 传输回调：`open/close/send`、`read_reg/write_reg/read_mem/write_mem`、`transport_suspend/transport_resume`、`send_15p4`、`uart_prepare`（W1U SDIO ADD patch 插入点）、`priv`、`coex`
 
 配置项（`aml/aml_bt.conf`）与旧驱动一致，字段映射见 `core/aml_bt.h: struct aml_bt_config`（`BtChip`, `BtPowerOn`, `BtRecovery`, `BtSink`, `BtAntenna`, `FirmwareMode`, `ChangePinMux`, `BrDigitGain`, `EdrDigitGain`, `Btfwlog`, `Btfactory`, `Btsystem`, `CanSwitchSBT`, `BtIsolation`, `ManfData`, `W1UManfData`, `APCF_config_manf_data`, `Manfcnt`）。其中 `ManfData` 单独解析到 `manf_data[48]`，与 `apcf_manf_data[256]` 分离，仅 W2 USB 固件下载后写 `0x514970`。
 
@@ -89,17 +89,18 @@ transport/: usb/aml_bt_usb.c   sdio/aml_bt_sdio.c
 ```
 transport probe (usb/sdio/uart/pcie)
   → aml_bt_alloc_dev(&client_dev, platform, &dev)
-      分配 aml_bt_dev、hci_alloc_dev、初始化队列/锁、debugfs、HCI 回调
+      分配 aml_bt_dev、hci_alloc_dev、初始化队列/锁/workqueue/debugfs/PM/命令队列和默认配置
   → transport 设置 dev->open/close/send、dev->transport、dev->fw_name
   → aml_bt_register_device(dev)
       hdev->bus = HCI_USB/SDIO/UART/VIRTUAL（PCIE）
       hdev->open/close/send/setup/shutdown/flush/set_bdaddr/set_diag
-      hci_register_dev()
+      可选 input/wakeup IRQ（仅当 dev->read_reg 存在）
+      hci_register_dev()、sysfs、coex_init()、加入全局列表
 
 <HCI open (hciconfig hci0 up)>
   → aml_bt_open(hdev)
       set RUNNING；aml_bt_load_config()；dev->open(dev)（传输层启动/下载固件/poll）
-      aml_bt_dev_reset(dev)（清队列/统计/GPIO 复位/重新 request_firmware）
+      aml_bt_dev_reset(dev)（清队列/统计/GPIO 复位；不重新加载或刷写固件）
 
 <HCI close>
   → aml_bt_close(hdev)
@@ -129,9 +130,9 @@ transport probe (usb/sdio/uart/pcie)
 
 ### 2.4 功耗管理（`core/aml_bt_pm.c`）
 
-- 状态：`AML_BT_POWER_OFF(0)` / `SLEEP(1)` / `ACTIVE(2)`；定时器 180s 自动睡眠（可配置），50ms 唤醒延迟常量；
+- 状态：`AML_BT_POWER_OFF(0)` / `SLEEP(1)` / `ACTIVE(2)`；`AML_BT_PM_SLEEP_TIMEOUT=180000ms` 和 `AML_BT_PM_WAKEUP_TIME=50ms` 仅为保留常量，当前没有自动睡眠定时器（timer handler 为空）；
 - 函数：`aml_bt_pm_init/cleanup`、`enter_sleep/exit_sleep`、`set/get_power_state`、`wakeup_irq`、`suspend/resume`、`runtime_suspend/resume`、`get_stats`、`aml_bt_pm_ops`；
-- 现代 `suspend/resume` 已调用 `dev->transport_suspend/transport_resume`，真实 AON/PMU 寄存器操作由 SDIO/USB/PCIe 传输层完成（见 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)）；核心状态机本身只维护状态与统计。
+- `enter_sleep()` 调用 `hci_suspend_dev()`、`dev->transport_suspend()`，关闭 `enable_gpio` 和 clocks；`exit_sleep()` 恢复 clocks/GPIO、调用 `dev->transport_resume()`、`hci_resume_dev()` 和 `aml_bt_handle_wake_keys()`。真实 AON/PMU/共享 SDIO 电源时序由传输层完成（见 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md)）。
 
 ### 2.5 设备树（`core/aml_bt_dt.c`）
 
@@ -222,7 +223,7 @@ transport probe (usb/sdio/uart/pcie)
   - BDADDR 优先级：`aml_bt.conf` 中配置的 MAC → W1 eFuse BT MAC（`word2[31:16]` + `word3`，对应旧 `AML_IWP_GET_BT_MAC`，由 `aml_bt_sdio_w1_read_efuse_mac()` 经 SDIO func5 访问 `0xf04000` eFuse 控制器读取）→ `/etc/bluetooth/aml/bt_addr` → CoreELEC `/storage/.config/bt_addr` → 生成 22:22 前缀随机地址并写回持久化文件。
 - 共存/日志：
   - H4 RX 解析支持 `HCI_15P4_PKT(0x10)`（4 字节头，长度字段偏移 2/3 加 2），按首字节 `0xFA`/`0xF5` 分流到 `/dev/aml_thread`、`/dev/aml_zigbee`；字符设备写经 `send_15p4` 复用 UART TX 队列。
-  - `/dev/bt_logctrl` 以传输设备 sysfs 属性提供，读写 `RG_AON_A59` bit[1:0]（经 `read_reg/write_reg`）。
+  - `bt_logctrl` 以传输设备 sysfs 属性提供，读写 `RG_AON_A59` bit[1:0]（经 `read_reg/write_reg`）；`aml_rclist` 同为 sysfs 属性。
 
 ### 3.4 PCIe（`transport/pci/aml_bt_pcie.c`，仅 W2）
 
@@ -236,9 +237,10 @@ transport probe (usb/sdio/uart/pcie)
 
 ### 3.5 WiFi 驱动栈现状
 
-- **W1 WiFi**：Stage A–E mac80211 驱动位于 `wifi/w1/mac80211/`（`aml_w1_mac80211.ko`），共享 SDIO/PMU 模块位于 `wifi/w1/vmac/`（`aml_sdio.ko`）。
+- **W1 WiFi**：Stage A–I mac80211 驱动位于 `wifi/w1/mac80211/`（`aml_w1_mac80211.ko`），共享 SDIO/PMU 模块位于 `wifi/w1/vmac/`（`aml_sdio.ko`）。Stage A–I 已实机验证 2.4/5 GHz HT/VHT80、硬件 CAM（WEP40/WEP104/TKIP/CCMP）、MFP 软件回退、A-MPDU/Block Ack、PS、WoWLAN/ARP agent、AP/P2P GO/monitor/Action、AP 5 GHz VHT80、TX 吞吐与持续传输/SFTP 稳定性（相关根因和 `w1_health` 诊断见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)）。
   - 旧 `vlsicomm` WiFi 协议栈（`wifi_mac_*.c`、`wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`crypto`、Android/旧内核兼容代码和 `vmac1` hack）已在 Stage E 删除；
-  - `wifi/w1/vmac/` 仅保留 `w1_sdio/w1_sdio.c`（导出 `w1_get_sdio_bus_ops()` GPL ops）、`wifi_hal_txdesc.c`、mac80211 编译所需 HAL 头文件和 RF/配置文件；
+  - `wifi/w1/vmac/` 仅保留 `w1_sdio/w1_sdio.c`（导出 `w1_get_sdio_bus_ops()` GPL ops）、`wifi_hal_txdesc.c`、mac80211 编译所需 HAL 头文件和 RF/配置文件（约 46 个文件）；
+  - `firmware/w1_wifi_fw.bin` 为 W1 WiFi 主固件（208 KiB 原始布局），驱动通过 `request_firmware("aml/w1_wifi_fw.bin")` 加载；
   - CoreELEC `package.mk` 依次构建 `aml_sdio.ko` 与 `aml_w1_mac80211.ko`，`modules-load.d` 加载 `wifi_dummy`、`aml_sdio`、`aml_w1_mac80211`；`modprobe.d` 的 `softdep aml_w1_mac80211 pre: wifi_dummy aml_sdio` 保证共享 SDIO 初始化顺序；
   - 原先 `vlsicomm` 的 `bt_coexist`/`wifi_radio_disable`/`wifi_init_disable` 调试参数随旧栈移除；当前 W1 WiFi 能力、测试与限制见 [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
 - W1 BT SDIO 上电与旧 `sdio_driver_bt/bt_hal_plateform.c` 对齐：
@@ -308,7 +310,7 @@ transport probe (usb/sdio/uart/pcie)
 | SDIO func1 `0x231` | - | `RG_BT_SDIO_PMU_HOST_REQ`：bit5 保活，bit0 请求有效，bit[4:1] 目标 PMU 状态（`PMU_PWR_OFF=0`, `PMU_SLEEP_MODE=8`） |
 | `REG_FW_PC` | `0x200034` | FW PC 采样（右移 6 位），调试用 |
 
-- 现代 `platform/aml_bt_w*.c` 中 `AML_W*_REG_*`（0xc1000000 等）是自创寄存器模型，与真实芯片不符；combo 芯片的 PMU/AON 应经传输层访问（usb/sdio/pci/uart）。`aml_bt_w1/w2/w2l` 可保留时钟/GPIO/IRQ/兼容性管理，但不应作为 BT PMU 的 MMIO 访问路径。
+- `aml_bt_platform_get_config()` 读取 `IORESOURCE_MEM` 时只记录物理地址（`reg_base=NULL`）并打印警告，不进行 ioremap；`platform/aml_bt_w*.c` 中 `AML_W*_REG_*`（0xc1000000 等）是自创寄存器模型，与真实芯片不符且 `dev->base=NULL`，不会执行；combo 芯片的 PMU/AON 应经传输层访问（usb/sdio/pci/uart）。
 - W1/W1U SDIO 上电/下电完整时序（含 0x231 host_req、A12/A14/A15/A17/A18/A20/A22、FSM 等待与解锁）见 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md) 第 2/3 节。
 
 ---
@@ -325,14 +327,14 @@ make modules_install
 make clean
 ```
 
-- CoreELEC 打包见 `package.mk`：`kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；安装 `.ko` 到模块目录，固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`btd`、`btiw`）到 `/lib/firmware/aml`。
+- CoreELEC 打包见 `package.mk`：`kernel_make -C ${PKG_BUILD} M=${PKG_BUILD} KERNEL_SRC=... CONFIG_AML_BT_CORE=m ... modules`；安装 `.ko` 到模块目录，固件（`aml_bt.conf`、`w*_bt_fw_*.bin`、`w1_wifi_fw.bin`、`btd`、`btiw`）到 `/lib/firmware/aml`。W1 WiFi 同时由 `wifi/w1/vmac` 构建 `aml_sdio.ko`、由 `wifi/w1/mac80211` 构建 `aml_w1_mac80211.ko`。
 - 注意：顶层 `Makefile` 的 `MODULES` 仅列 `aml_bt_core.ko`，实际构建依赖 `Kbuild` 中逐个 `obj-m` 定义。
 
 ### 6.2 安装与加载
 
 ```bash
 # 固件路径
-/lib/firmware/aml/{aml_bt.conf,w1_bt_fw_uart.bin,w1u_bt_fw_uart.bin,w1u_bt_fw_usb.bin,w2_bt_fw_uart.bin,w2_bt_fw_usb.bin,w2l_bt_15p4_fw_uart.bin,w2l_bt_15p4_fw_usb.bin}
+/lib/firmware/aml/{aml_bt.conf,w1_bt_fw_uart.bin,w1u_bt_fw_uart.bin,w1u_bt_fw_usb.bin,w2_bt_fw_uart.bin,w2_bt_fw_usb.bin,w2l_bt_15p4_fw_uart.bin,w2l_bt_15p4_fw_usb.bin,w1_wifi_fw.bin}
 
 # 加载（按传输选择）
 insmod core/aml_bt_core.ko           # 及其依赖模块（hci/data/dt/pm/platform/firmware）
@@ -350,9 +352,10 @@ insmod transport/usb/aml_bt_usb.ko   # 或 sdio/uart/pci
   1. 编译：`make modules` 0 警告；
   2. 枚举：`lsmod`、`dmesg`、`hciconfig -a`（USB 走驱动内 HCI+SRAM rings；SDIO 与 PCIe 走 UART HCI）；
   3. 固件下载日志：`request_firmware`、固件尺寸/头部解析、下载地址/长度、CPU 启动；
-  4. ring 调试：`RX ring offsets: type r=... w=...`（应为 0..size-1 偏移）；
+  4. USB ring 调试：`RX ring offsets: type r=... w=...`（应为 0..size-1 偏移；SDIO/PCIe HCI 走 UART，不使用 SDIO/PCIe HCI ring）；
   5. 功能：`hciconfig hci0 up`、`hcitool scan`、配对/连接、A2DP、SCO（需先补 SCO TX）、长稳；
-  6. PM：suspend/resume、WiFi 共存挂起握手（8s 等待）、GPIO 唤醒/按键上报。
+  6. W1 WiFi：`iw dev`/`iw phy`、STA 2.4/5 GHz HT/VHT80、硬件 CAM/WPA2-CCMP、AP/P2P、A-MPDU、SFTP 持续传输；`w1_health=1` 检查 TX inflight/固件完成计数；
+  7. PM：suspend/resume、WiFi 共存挂起握手（8s 等待）、GPIO 唤醒/按键上报。
 
 ---
 
@@ -413,6 +416,7 @@ aml_bt_modern/
 │   ├── w1_bt_fw_uart.bin, w1u_bt_fw_uart.bin, w1u_bt_fw_usb.bin
 │   ├── w2_bt_fw_uart.bin, w2_bt_fw_usb.bin
 │   ├── w2l_bt_15p4_fw_uart.bin, w2l_bt_15p4_fw_usb.bin
+│   ├── w1_wifi_fw.bin
 │   └── btd, btiw
 ├── wifi/w1/（aml_sdio.ko + aml_w1_mac80211.ko）
 └── docs/（含 LEGACY_* 参考文档与 WiFi/固件分析文档）
@@ -420,4 +424,4 @@ aml_bt_modern/
 
 ---
 
-**最后更新**: 2026-12-18（第四轮：逐项核对 W1U/W2/W2L/W2 PCIe 并修正传输架构、寄存器/PM 语义；目前仅 W1 实机验证）
+**最后更新**: 2026-12-20（对齐当前生命周期/PM/平台层/W1 WiFi 状态；W1 蓝牙与 W1 WiFi 均已实机验证）

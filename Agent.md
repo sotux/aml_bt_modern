@@ -16,7 +16,7 @@
 
 ## 2. 硬件验证状态（必须如实说明）
 
-- **目前只有 W1（SDIO + UART）经过实机验证。**
+- **W1 蓝牙（SDIO + UART）和 W1 WiFi（SDIO mac80211）已经过实机验证。**
 - W1U/W2/W2L 的 USB/SDIO/UART、W2 PCIe 只完成了旧源码对照和交叉编译验证，未做硬件测试。
 - 修改非 W1 路径时必须先对照旧驱动；无法确认的行为应在回复和文档中明确标注“未实机验证”，不得声称已验证。
 
@@ -102,7 +102,7 @@ make -C wifi/w1/mac80211 M="$PWD/wifi/w1/mac80211" \
 
 ## 6. 调试与排障要点
 
-- `docs/TROUBLESHOOTING.md` 记录了 W1 UART/A2DP 停顿排查历史和当前诊断参数。
+- `docs/TROUBLESHOOTING.md` 记录了 W1 UART/A2DP 停顿、W1 WiFi 持续传输问题及当前诊断/隔离参数。
 - UART H4 接收必须维持 `tty->receive_room` 与 `receive_buf2` 实现，否则 TCI 命令会超时。
 - HCI `send` 回调可能在原子上下文执行：传输层只入队并调度 work，不得睡眠。
 - UART TX 不能丢弃部分写入；保留 `tx_skb`、`TTY_DO_WRITE_WAKEUP` 和 pacing/续传逻辑。
@@ -160,4 +160,5 @@ sha256sum /tmp/aml_bt_modern-<FULL_SHA>.tar.gz
 6. `docs/TESTING.md`、`docs/TROUBLESHOOTING.md`：测试步骤与排障记录
 7. `docs/W1_FIRMWARE_REVERSE.md`：W1 固件逆向分析
 8. `docs/WIFI_PORTING_STATUS.md`：WiFi 栈移植现状
-9. `docs/W1_WIFI_MAC80211_PLAN.md` 与 `wifi/w1/mac80211/CAPABILITY_MATRIX.md`：W1 mac80211 重构计划与当前实现能力
+9. `docs/W1_WIFI_MAC80211_PLAN.md` 与 `wifi/w1/mac80211/CAPABILITY_MATRIX.md`：W1 mac80211 架构、验证记录与当前实现能力
+10. `docs/W1_WIFI_DRIVER_ANALYSIS.md`：重构前旧 `vlsicomm` 驱动的历史基线（非当前实现）

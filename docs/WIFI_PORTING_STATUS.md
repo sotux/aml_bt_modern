@@ -1,20 +1,21 @@
 # WiFi 驱动移植现状
 
-> 记录日期：2026-12-17  
-> 结论：**W1 WiFi 已移植；W2（以及 W2L 相关 WiFi）尚未移植，本轮明确暂不移植 W2 WiFi。**
+> 记录日期：2026-12-17（2026-12-20 更新）
+> 结论：**W1 WiFi 已移植并完成 mac80211 重构；W2（以及 W2L 相关 WiFi）尚未移植，本轮明确暂不移植 W2 WiFi。**
 
 ---
 
 ## 1. 当前现代仓库状态
 
-### 1.1 W1 WiFi：Stage A–E 完成
+### 1.1 W1 WiFi：mac80211 实现完成（Stage A–I）
 
 位置：[wifi/w1](../wifi/w1)
 
-- 协议栈：mac80211 驱动 `wifi/w1/mac80211`（`aml_w1_mac80211.ko`），已完成 Stage A–E 并在 W1 实机验证 STA/AP/P2P、HT20/HT40、软件加密、A-MPDU/Block Ack、PS、WoWLAN 映射和 BT 共存；
+- 协议栈：mac80211 驱动 `wifi/w1/mac80211`（`aml_w1_mac80211.ko`），已在 W1 实机验证 STA/AP/P2P、HT20/HT40/VHT80、硬件 CAM（WEP40/WEP104/TKIP/CCMP）与 PMF、A-MPDU/Block Ack、PS、WoWLAN/ARP agent 映射、monitor/Action 注入、AP 5 GHz VHT80，以及 TX 吞吐和持续传输/SFTP 稳定性修正；
 - 共享层：`wifi/w1/vmac/w1_sdio/w1_sdio.c` 构建 `aml_sdio.ko`，通过 `w1_get_sdio_bus_ops()` GPL ops 向 mac80211 驱动提供共享 SDIO/PMU 访问；
-- 旧 `vlsicomm` 协议栈（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/HAL 实现、`crypto/`、Android/旧内核代码和 `vmac1` hack）已在 Stage E 删除；
-- `wifi/w1/vmac/` 只保留共享 SDIO/PMU 实现、mac80211 依赖的 HAL 头文件、`wifi_hal_txdesc.c` 及 RF/配置文件（共约 100 个文件，较旧栈删除 116 个文件）；
+- 旧 `vlsicomm` 协议栈（`wifi_mac_*.c`、旧 `wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/HAL 实现、`crypto/`、Android/旧内核代码和 `vmac1` hack）已删除；
+- `wifi/w1/vmac/` 只保留共享 SDIO/PMU 实现、mac80211 依赖的 HAL 头文件、`wifi_hal_txdesc.c` 及 RF/配置文件（约 46 个文件）；`wifi/w1/mac80211/` 包含 `w1_mac80211.c`、`w1_sdio.c`、`w1_hal.c`、`w1_tx.c`、`w1_rx.c`、`w1_keys.c`、`w1_txdesc.c` 和 `CAPABILITY_MATRIX.md`；
+- `firmware/w1_wifi_fw.bin` 为 W1 WiFi 主固件，驱动通过 `request_firmware("aml/w1_wifi_fw.bin")` 加载；
 - CoreELEC `package.mk` 构建 `aml_sdio.ko` + `aml_w1_mac80211.ko`；`modules-load.d` 加载 `wifi_dummy`、`aml_sdio`、`aml_w1_mac80211`，`modprobe.d` 使用 `softdep aml_w1_mac80211 pre: wifi_dummy aml_sdio`。
 
 详细实现与测试见：
@@ -27,7 +28,7 @@
 - `aml_bt_modern/wifi/` 下只有 `w1/`，**没有 `w2/` 或 `w2l/` 目录**。
 - 仓库 Git 历史中 WiFi 相关提交全部是 W1（`feat: add initial W1 SDIO WiFi stack under modern tree` 及后续 W1 SDIO 修复）。
 - `aml_bt_modern` 中与 W2/W2L 相关的实现只有蓝牙传输/平台代码，没有 W2 WiFi 驱动。
-- `aml_bt_modern/firmware/` 只有蓝牙固件，没有 W2 WiFi 固件/RF 配置。
+- `aml_bt_modern/firmware/` 只有蓝牙固件和 `w1_wifi_fw.bin`，没有 W2 WiFi 固件/RF 配置。
 - CoreELEC [package.mk](../../CoreELEC/projects/Amlogic-ce/packages/linux-drivers/amlogic/aml_bt_modern/package.mk) 未构建、也未安装任何 W2 WiFi 模块或固件。
 
 ---
