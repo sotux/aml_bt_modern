@@ -1004,7 +1004,7 @@ static int __init w1_init(void)
 	ieee80211_hw_set(hw, PS_NULLFUNC_STACK);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->max_rates = 4;
-	hw->max_rate_tries = 7;
+	hw->max_rate_tries = 3;
 
 	if (mac_addr) {
 		u8 addr[ETH_ALEN];

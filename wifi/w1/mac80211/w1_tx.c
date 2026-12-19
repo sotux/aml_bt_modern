@@ -451,7 +451,7 @@ static void w1_tx_work(struct work_struct *work)
 		int slots[W1_MAX_AMPDU_FRAMES];
 		struct sk_buff *first = skb_peek(&w1->tx_queue);
 		int n = 1, total_pages;
-		int avail_pages, max_frames;
+		int avail_pages, avail_inflight;
 		bool ampdu;
 		int i;
 		int ret;
@@ -469,19 +469,13 @@ static void w1_tx_work(struct work_struct *work)
 
 		spin_lock_bh(&w1->tx_slot_lock);
 		avail_pages = w1->tx_page_free;
-		max_frames = W1_TX_MAX_INFLIGHT;
-		if (w1->tx_inflight >= max_frames) {
-			spin_unlock_bh(&w1->tx_slot_lock);
+		avail_inflight = W1_TX_MAX_INFLIGHT - w1->tx_inflight;
+		spin_unlock_bh(&w1->tx_slot_lock);
+		if (avail_inflight <= 0) {
 			ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
-						     msecs_to_jiffies(2));
+						     msecs_to_jiffies(4));
 			return;
 		}
-		max_frames -= w1->tx_inflight;
-		spin_unlock_bh(&w1->tx_slot_lock);
-		if (max_frames > W1_MAX_AMPDU_FRAMES)
-			max_frames = W1_MAX_AMPDU_FRAMES;
-		if (avail_pages > W1_MAX_AMPDU_FRAMES * 5)
-			avail_pages = W1_MAX_AMPDU_FRAMES * 5;
 		total_pages = infos[0].page_num;
 
 		if (ampdu) {
@@ -493,16 +487,12 @@ static void w1_tx_work(struct work_struct *work)
 
 				if (idx++ == 0)
 					continue;
-				if (n >= max_frames)
-					break;
-				if (total_pages >= avail_pages)
+				if (n >= W1_MAX_AMPDU_FRAMES)
 					break;
 				if (w1_tx_parse_frame(w1, it, &tmp))
 					break;
 				if (!tmp.ampdu ||
 				    !w1_tx_ampdu_compatible(&infos[0], &tmp))
-					break;
-				if (total_pages + tmp.page_num > avail_pages)
 					break;
 				frames[n] = it;
 				infos[n] = tmp;
@@ -511,12 +501,45 @@ static void w1_tx_work(struct work_struct *work)
 			}
 		}
 
+		/* Keep aggregates full while the queue has backlog: wait for
+		 * completions to free enough inflight slots instead of sending
+		 * a partial aggregate and thinning the aggregation.  The timer
+		 * is only a fallback for a stalled completion and is cancelled
+		 * as soon as a TX completion IRQ wakes the work.
+		 */
+		if (n > avail_inflight || total_pages > avail_pages) {
+			unsigned long wait = msecs_to_jiffies(4);
+
+			if (!w1->tx_wait_since) {
+				w1->tx_wait_since = jiffies;
+				ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
+							     wait);
+				return;
+			}
+			if (time_before(jiffies, w1->tx_wait_since + wait)) {
+				ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
+							     wait);
+				return;
+			}
+			w1->tx_wait_since = 0;
+			if (n > avail_inflight)
+				n = avail_inflight;
+			total_pages = 0;
+			for (i = 0; i < n; i++)
+				total_pages += infos[i].page_num;
+			if (total_pages > avail_pages) {
+				ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
+							     wait);
+				return;
+			}
+		}
+
 		spin_lock_bh(&w1->tx_slot_lock);
 		if (w1->tx_page_free < total_pages || !w1->tx_page_free ||
 		    w1->tx_inflight + n > W1_TX_MAX_INFLIGHT) {
 			spin_unlock_bh(&w1->tx_slot_lock);
 			ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
-						     msecs_to_jiffies(2));
+						     msecs_to_jiffies(4));
 			return;
 		}
 		for (i = 0; i < n; i++) {
@@ -530,13 +553,14 @@ static void w1_tx_work(struct work_struct *work)
 					w1_tx_free_slot(w1, slots[j]);
 				spin_unlock_bh(&w1->tx_slot_lock);
 				ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
-							     msecs_to_jiffies(2));
+							     msecs_to_jiffies(4));
 				return;
 			}
 			slots[i] = slot_id;
 		}
 		w1->tx_page_free -= total_pages;
 		w1->tx_inflight += n;
+		w1->tx_wait_since = 0;
 		spin_unlock_bh(&w1->tx_slot_lock);
 
 		for (i = 0; i < n; i++) {
@@ -580,6 +604,7 @@ void w1_tx_drop_queue(struct w1_dev *w1)
 		}
 	}
 	w1->tx_inflight = 0;
+	w1->tx_wait_since = 0;
 	spin_unlock_bh(&w1->tx_slot_lock);
 }
 
@@ -597,6 +622,7 @@ void w1_tx_resume_sync(struct w1_dev *w1)
 	spin_lock_bh(&w1->tx_slot_lock);
 	w1->tx_page_free = hif->hw_config.txpagenum;
 	w1->tx_inflight = 0;
+	w1->tx_wait_since = 0;
 	w1->tx_done_counter = txc->txdoneframecounter;
 	w1->tx_page_done_counter = txc->txpagecounter;
 	spin_unlock_bh(&w1->tx_slot_lock);
@@ -627,7 +653,6 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 	struct hw_interface *hif = w1->hif;
 	struct tx_complete_status *txc = w1->tx_status_buf;
 	unsigned int txc_addr = hif->hw_config.txcompleteaddress;
-	bool wake = false;
 
 	if (!txc || !txc_addr)
 		return;
@@ -675,6 +700,7 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 
 		if (skb) {
 			struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+			bool acked = false;
 
 			if (w1_debug)
 				pr_info("w1_tx: done id=%u status=%u retry=%u\n",
@@ -686,9 +712,11 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 				 (status->txsretrynum & 0xf)) + 1;
 			info->status.rates[1].idx = -1;
 			info->flags &= ~(IEEE80211_TX_STAT_ACK |
+					 IEEE80211_TX_STAT_AMPDU |
 					 IEEE80211_TX_STAT_NOACK_TRANSMITTED);
 			if (status->txstatus == TX_DESCRIPTOR_STATUS_SUCCESS) {
 				if (ack_expected) {
+					acked = true;
 					info->flags |= IEEE80211_TX_STAT_ACK;
 					if (status->ack_rssi) {
 						info->status.ack_signal =
@@ -701,15 +729,25 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 						IEEE80211_TX_STAT_NOACK_TRANSMITTED;
 				}
 			}
+			if (info->flags & IEEE80211_TX_CTL_AMPDU) {
+				/* Firmware reports every MPDU of an A-MPDU
+				 * separately.  Minstrel ignores aggregated TX
+				 * status unless TX_STAT_AMPDU is set.
+				 */
+				info->flags |= IEEE80211_TX_STAT_AMPDU;
+				info->status.ampdu_len = 1;
+				info->status.ampdu_ack_len = acked ? 1 : 0;
+			}
 
 			ieee80211_tx_status_irqsafe(w1->hw, skb);
 		}
-		wake = true;
 	}
 	}
 
-	if (wake && !skb_queue_empty(&w1->tx_queue))
+	if (!skb_queue_empty(&w1->tx_queue)) {
+		cancel_delayed_work(&w1->tx_work);
 		ieee80211_queue_delayed_work(w1->hw, &w1->tx_work, 0);
+	}
 }
 
 void w1_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,

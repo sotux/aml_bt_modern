@@ -83,6 +83,7 @@ struct w1_dev {
 	u32 tx_page_offset;
 	u16 tx_page_free;
 	u16 tx_inflight;
+	unsigned long tx_wait_since;
 	u8 tx_done_counter;
 	u16 tx_page_done_counter;
 	u8 fw_event_counter;

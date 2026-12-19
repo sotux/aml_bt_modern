@@ -304,6 +304,17 @@ SDIO RX -> W1 RX descriptor
 - **中：CAM PN 溢出保护**：TKIP/CCMP 达到 48-bit 上限返回 `-EOVERFLOW` 并停止 TX，防止 nonce 重用；未做 2^48 帧实际回绕测试。
 - **中：ARP agent/PM 命令路径**：`pm_test=devices` 确认 suspend 时 `ARP_Agent_Cmd` 启用（IPv4 及最多 3 个 IPv6 地址）和 resume 禁用，WoW/filters/pointer resync 日志顺序正确；模拟 resume 后 W1 SDIO 数据路径需重启恢复。真实深睡 magic-packet 唤醒因无 RTC wakealarm/远程环境未安全验证；IPv6 offload 未单独验证。
 
+阶段 H（TX 吞吐修正）实机验收（2026-12-19）：
+
+- iperf3 3.18 交叉编译并放到盒子 `/storage/iperf3`；盒子 STA 连接 `SOTUX-AP`（5 GHz VHT80、WPA2-CCMP），host 仅用有线 `eno1`，盒子用源地址/策略路由隔离测试流量。BT 测试期间临时 rfkill block，避免共存干扰。
+- 修正：
+  - `w1_tx_complete_irq()` 对每个 MPDU 设置 `IEEE80211_TX_STAT_AMPDU`、`ampdu_len=1`、`ampdu_ack_len`，并清除旧 AMPDU 标志，使 minstrel HT 真正处理 A-MPDU 完成状态；
+  - 去掉 `w1_tx_work()` 里会阻塞完成 IRQ 即时唤醒的 2 ms 自延迟；完成 IRQ 取消 fallback 定时器并立即唤醒 work；
+  - 有 backlog 时等待完成释放 16 个 inflight 槽位中的足够槽位，优先发送完整 6-MPDU 聚合；4 ms fallback 定时器避免完成丢失导致队列永久卡死；
+  - `hw->max_rate_tries` 对齐旧 W1 minstrel 设为 3；`W1_TX_MAX_INFLIGHT` 保持 16（32/64 会导致重传/丢包升高或固件卡死）。
+- 测试结果（盒子→host）：修正前约 20-24 Mbit/s TCP、~23 Mbit/s UDP；修正后默认 minstrel 安静时段 UDP ~80 Mbit/s（10 s 持续约 70 Mbit/s）、TCP ~68-72 Mbit/s（长测随信道重传波动 27-68 Mbit/s）；固定 VHT-MCS4（`iw dev wlan0 set bitrates vht-mcs-5 1:4 sgi-5`）UDP 88.6 Mbit/s/0% loss、TCP 78/72.9 Mbit/s/0 TCP retrans；host→盒子 TCP ~112-114 Mbit/s。
+- 限制：该 AP 链路上 VHT MCS8/9 硬件重传/PER 偏高，minstrel 会周期探测高 MCS 导致 TCP 波动；固定 MCS4 最稳定。W1 TX 管线在本次测试中 UDP 饱和约 90 Mbit/s。AP 模式本次未重新跑吞吐，但共用同一 TX 完成/聚合路径。
+
 尚未实现/未验证（硬件/OS 限制与剩余项）：
 
 - W1 硬件/固件限制：FCS/PLCP 错误上报（RX descriptor 无字段且固件剥离 FCS）；1x1 硬件不支持 TX STBC/DCM、VHT160/80+80、beamforming、2x2 MIMO；无 host-visible RX filter 命令/寄存器；BT 共存仅保留共享 SDIO/PMU 回调和 `COEXIST_CMD`，未额外调优；
