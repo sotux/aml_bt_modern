@@ -472,11 +472,21 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 		total_bytes += ALIGN(infos[i].frame_len + HI_TXDESC_DATAOFFSET,
 				     PAGE_LEN);
 	}
+	if (total_pages > U8_MAX) {
+		pr_warn_ratelimited("aml_w1: aggregate uses %d TX pages\n",
+				    total_pages);
+		return -EINVAL;
+	}
 	if (ampdu)
 		total_aggr_len = w1_tx_calc_aggr_len(infos, n);
 	else
 		total_aggr_len = infos[0].frame_len + infos[0].crypto_len +
 				FCS_LEN;
+	if (total_aggr_len > U16_MAX) {
+		pr_warn_ratelimited("aml_w1: aggregate length %d overflows u16\n",
+				    total_aggr_len);
+		return -EINVAL;
+	}
 
 	buf = w1_tx_get_buf(w1, total_bytes);
 	if (!buf)
@@ -785,18 +795,27 @@ static void w1_tx_work(struct work_struct *work)
 		if (ampdu) {
 			struct sk_buff *it;
 			int idx = 0;
+			/* Keep two aggregates in flight within the 224-page TX
+			 * pool.  A 7935-byte A-MSDU uses up to 17 pages, so an
+			 * 8-MPDU aggregate would otherwise serialize TX.
+			 */
+			int agg_page_limit = max_t(int, 1,
+				w1->hif->hw_config.txpagenum / 2);
 
 			skb_queue_walk(&w1->tx_queue, it) {
 				struct w1_tx_frame_info tmp;
 
 				if (idx++ == 0)
 					continue;
-				if (n >= W1_MAX_AMPDU_FRAMES)
+				if (n >= W1_MAX_AMPDU_FRAMES ||
+				    total_pages >= agg_page_limit)
 					break;
 				if (w1_tx_parse_frame(w1, it, &tmp))
 					break;
 				if (!tmp.ampdu ||
 				    !w1_tx_ampdu_compatible(&infos[0], &tmp))
+					break;
+				if (total_pages + tmp.page_num > agg_page_limit)
 					break;
 				frames[n] = it;
 				infos[n] = tmp;

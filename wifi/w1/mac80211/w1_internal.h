@@ -28,9 +28,12 @@
 #define W1_MAX_TX_AGGS			32
 #define W1_NO_TX_AGG			0xff
 #define W1_TX_META_SLOTS		256
-/* Legacy W1 A-MSDU aggregation cap; keeps 8-MPDU aggregate length in u16. */
-#define W1_MAX_AMSDU_LEN		3212
-#define W1_MAX_TX_FRAME_LEN		4096
+/* W1 BW80 A-MSDU limit (matches legacy AMSDU_MAX_BUFFER_SIZE_BW80).
+ * mac80211 only builds A-MSDU for CCMP/GCMP; WEP/TKIP A-MSDU is dropped
+ * by mac80211 RX, so W1 CAM A-MSDU uses CCMP only.
+ */
+#define W1_MAX_AMSDU_LEN		7935
+#define W1_MAX_TX_FRAME_LEN		8192
 
 struct hw_interface;
 
