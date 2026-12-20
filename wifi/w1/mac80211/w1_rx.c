@@ -258,12 +258,11 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 		fdh = CIRCLE_Addition2(fdh, aligned_len, fifo->FDN);
 		w1_rx_deliver(w1, skb, &rxd, &rx_list);
 	}
-	rcu_read_unlock();
-	local_bh_enable();
-
 	fifo->FDH = fdh;
 	if (!list_empty(&rx_list))
 		netif_receive_skb_list(&rx_list);
+	rcu_read_unlock();
+	local_bh_enable();
 }
 
 void w1_rx_flush(struct w1_dev *w1)
