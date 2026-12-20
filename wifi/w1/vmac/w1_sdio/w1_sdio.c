@@ -430,6 +430,28 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
 }
 
 
+static int aml_w1_sdio_check_fw_status_locked(void)
+{
+    struct sdio_func *func1 = aml_priv_to_func(SDIO_FUNC1);
+    unsigned char fw_st;
+    int err = 0;
+
+    if (!func1 || !func1->card)
+        return -1;
+
+    fw_st = sdio_readb(func1, 0x23c, &err) & 0xF;
+    if (err)
+        return -1;
+    if (fw_st == 0xF) {
+        ERROR_DEBUG_OUT("aml_w1_sdio_bottom_write, W1 chip not responding (fw_st 0x%x)\n",
+                        fw_st);
+        return -1;
+    }
+    if (fw_st != 6)
+        pr_err_ratelimited("aml_w1_sdio_bottom_write: BUG! fw_st %x\n", fw_st);
+    return 0;
+}
+
 //cmd53
 static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf, size_t len, int incr_addr)
 {
@@ -474,6 +496,24 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
             ERROR_DEBUG_OUT("aml_w1_sdio_bottom_write, host wake w1 fail\n");
             return -1;
         }
+    }
+
+    if (func_num == SDIO_FUNC4 && incr_addr == SDIO_OPMODE_FIXED &&
+        len > SDIO_DMA_BUF_SIZE) {
+        AML_W1_BT_WIFI_MUTEX_ON();
+        sdio_claim_host(func);
+        if (aml_w1_sdio_check_fw_status_locked()) {
+            sdio_release_host(func);
+            AML_W1_BT_WIFI_MUTEX_OFF();
+            w1_aml_wifi_sdio_power_unlock();
+            return -1;
+        }
+        result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_WRITE,
+                                             addr, buf, len);
+        sdio_release_host(func);
+        AML_W1_BT_WIFI_MUTEX_OFF();
+        w1_aml_wifi_sdio_power_unlock();
+        return result;
     }
 
     {
