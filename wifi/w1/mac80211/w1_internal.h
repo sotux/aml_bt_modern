@@ -27,6 +27,7 @@
 #define W1_AGGR_DELIM_SZ		4
 #define W1_MAX_TX_AGGS			32
 #define W1_NO_TX_AGG			0xff
+#define W1_TX_META_SLOTS		256
 
 struct hw_interface;
 
@@ -48,6 +49,15 @@ struct w1_tx_agg {
 	u8 done;
 	u8 acked;
 	u8 max_retry;
+	bool used;
+};
+
+struct w1_tx_meta {
+	struct sk_buff *skb;
+	u16 crypto_len;
+	u8 encrypt_type;
+	u8 key_id;
+	bool hw_key;
 	bool used;
 };
 
@@ -82,6 +92,7 @@ struct w1_dev {
 
 	struct mutex io_lock;
 	spinlock_t tx_slot_lock;
+	spinlock_t tx_meta_lock;
 	spinlock_t sta_lock;
 	struct sk_buff_head tx_queue;
 	struct delayed_work tx_work;
@@ -90,6 +101,7 @@ struct w1_dev {
 
 	struct w1_tx_slot tx_slots[W1_TX_SLOTS];
 	struct w1_tx_agg tx_aggs[W1_MAX_TX_AGGS];
+	struct w1_tx_meta tx_meta[W1_TX_META_SLOTS];
 	unsigned long tx_cookie;
 	struct w1_sta_entry sta_table[W1_MAX_STA];
 	struct w1_ba_entry ba_table[W1_MAX_BA_ENTRIES];
@@ -221,6 +233,7 @@ int w1_tx_init(struct w1_dev *w1);
 void w1_tx_deinit(struct w1_dev *w1);
 void w1_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
 	   struct sk_buff *skb);
+void w1_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
 void w1_tx_complete_irq(struct w1_dev *w1);
 void w1_tx_drop_queue(struct w1_dev *w1);
 void w1_tx_resume_sync(struct w1_dev *w1);

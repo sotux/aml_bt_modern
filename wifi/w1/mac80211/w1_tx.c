@@ -48,6 +48,78 @@ struct w1_tx_frame_info {
 	int page_num;
 };
 
+static bool w1_tx_meta_get(struct w1_dev *w1, struct sk_buff *skb,
+			   struct w1_tx_meta *out)
+{
+	int i;
+
+	spin_lock_bh(&w1->tx_meta_lock);
+	for (i = 0; i < W1_TX_META_SLOTS; i++) {
+		if (w1->tx_meta[i].used && w1->tx_meta[i].skb == skb) {
+			*out = w1->tx_meta[i];
+			spin_unlock_bh(&w1->tx_meta_lock);
+			return true;
+		}
+	}
+	spin_unlock_bh(&w1->tx_meta_lock);
+	return false;
+}
+
+static bool w1_tx_meta_add(struct w1_dev *w1, struct sk_buff *skb)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_key_conf *hw_key = info->control.hw_key;
+	int i;
+
+	spin_lock_bh(&w1->tx_meta_lock);
+	for (i = 0; i < W1_TX_META_SLOTS; i++) {
+		struct w1_tx_meta *meta = &w1->tx_meta[i];
+
+		if (meta->used)
+			continue;
+		meta->used = true;
+		meta->skb = skb;
+		meta->hw_key = !!hw_key;
+		meta->encrypt_type = WIFI_NO_WEP;
+		meta->key_id = 0;
+		meta->crypto_len = 0;
+		if (hw_key) {
+			meta->encrypt_type =
+				w1_cipher_to_encrypt_type(hw_key->cipher);
+			meta->key_id = hw_key->keyidx >= 0 ?
+				(u8)hw_key->keyidx : 0;
+			meta->crypto_len =
+				w1_cipher_crypto_ext_len(hw_key->cipher);
+		}
+		spin_unlock_bh(&w1->tx_meta_lock);
+		return true;
+	}
+	spin_unlock_bh(&w1->tx_meta_lock);
+	return false;
+}
+
+static void w1_tx_meta_remove(struct w1_dev *w1, struct sk_buff *skb)
+{
+	int i;
+
+	spin_lock_bh(&w1->tx_meta_lock);
+	for (i = 0; i < W1_TX_META_SLOTS; i++) {
+		if (w1->tx_meta[i].used && w1->tx_meta[i].skb == skb) {
+			w1->tx_meta[i].used = false;
+			w1->tx_meta[i].skb = NULL;
+			break;
+		}
+	}
+	spin_unlock_bh(&w1->tx_meta_lock);
+}
+
+static void w1_tx_meta_clear(struct w1_dev *w1)
+{
+	spin_lock_bh(&w1->tx_meta_lock);
+	memset(w1->tx_meta, 0, sizeof(w1->tx_meta));
+	spin_unlock_bh(&w1->tx_meta_lock);
+}
+
 static u8 w1_aggr_ndelim(int packetlen)
 {
 	if (packetlen + W1_AGGR_DELIM_SZ < W1_AMPDU_MINPLEN)
@@ -124,6 +196,9 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	struct ieee80211_tx_rate *rate = &info->control.rates[0];
 	struct ieee80211_key_conf *hw_key = info->control.hw_key;
+	struct w1_tx_meta meta = { 0 };
+	bool have_meta = w1_tx_meta_get(w1, skb, &meta);
+	bool has_hw_key = have_meta ? meta.hw_key : !!hw_key;
 	int frame_len = skb->len;
 	u16 fc;
 	bool is_mgmt, is_data, is_qos;
@@ -148,12 +223,19 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 	fi->encrypt_type = WIFI_NO_WEP;
 	fi->key_id = 0;
 	fi->crypto_len = 0;
-	if (hw_key) {
+	if (have_meta) {
+		if (meta.hw_key) {
+			fi->encrypt_type = meta.encrypt_type;
+			if (fi->encrypt_type == WIFI_NO_WEP)
+				return -EOPNOTSUPP;
+			fi->key_id = meta.key_id;
+			fi->crypto_len = meta.crypto_len;
+		}
+	} else if (hw_key) {
 		fi->encrypt_type = w1_cipher_to_encrypt_type(hw_key->cipher);
 		if (fi->encrypt_type == WIFI_NO_WEP)
 			return -EOPNOTSUPP;
-		fi->key_id = hw_key->keyidx >= 0 ?
-			(u8)hw_key->keyidx : 0;
+		fi->key_id = hw_key->keyidx >= 0 ? (u8)hw_key->keyidx : 0;
 		fi->crypto_len = w1_cipher_crypto_ext_len(hw_key->cipher);
 	}
 
@@ -192,7 +274,7 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 		fi->flags |= WIFI_IS_CTSEN;
 	if (info->flags & IEEE80211_TX_CTL_LDPC)
 		fi->flags2 |= TX_DESCRIPTER_ENABLE_TX_LDPC;
-	if (ieee80211_has_protected(fc) && !hw_key)
+	if (ieee80211_has_protected(fc) && !has_hw_key)
 		fi->flags |= WIFI_IS_PMF;
 
 	fi->seq = frame_len >= 24 ? get_unaligned_le16(skb->data + 22) : 0;
@@ -321,6 +403,7 @@ static void w1_tx_failed(struct w1_dev *w1, struct sk_buff *skb)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 
+	w1_tx_meta_remove(w1, skb);
 	ieee80211_tx_info_clear_status(info);
 	info->status.rates[0].count = 1;
 	info->status.rates[1].idx = -1;
@@ -601,6 +684,61 @@ static void w1_tx_report_agg(struct w1_dev *w1, int gid)
 	}
 }
 
+#define W1_TXQ_QUEUE_LIMIT	192
+
+static void w1_txq_fill(struct w1_dev *w1)
+{
+	struct ieee80211_hw *hw = w1->hw;
+	int ac;
+
+	if (!hw)
+		return;
+
+	local_bh_disable();
+	rcu_read_lock();
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		struct ieee80211_txq *txq;
+
+		if (skb_queue_len(&w1->tx_queue) >= W1_TXQ_QUEUE_LIMIT)
+			break;
+
+		ieee80211_txq_schedule_start(hw, ac);
+		while ((txq = ieee80211_next_txq(hw, ac))) {
+			int burst = 0;
+
+			while (burst < 16 &&
+			       skb_queue_len(&w1->tx_queue) < W1_TXQ_QUEUE_LIMIT) {
+				struct sk_buff *skb;
+
+				skb = ieee80211_tx_dequeue(hw, txq);
+				if (!skb)
+					break;
+				if (!w1_tx_meta_add(w1, skb)) {
+					w1_tx_failed(w1, skb);
+					break;
+				}
+				skb_queue_tail(&w1->tx_queue, skb);
+				burst++;
+			}
+			ieee80211_return_txq(hw, txq, false);
+			if (!burst)
+				break;
+		}
+		ieee80211_txq_schedule_end(hw, ac);
+	}
+	rcu_read_unlock();
+	local_bh_enable();
+}
+
+void w1_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
+{
+	struct w1_dev *w1 = hw->priv;
+
+	if (!READ_ONCE(w1->device_started))
+		return;
+	ieee80211_queue_delayed_work(hw, &w1->tx_work, 0);
+}
+
 static void w1_tx_work(struct work_struct *work)
 {
 	struct w1_dev *w1 = container_of(to_delayed_work(work),
@@ -609,17 +747,19 @@ static void w1_tx_work(struct work_struct *work)
 	if (!READ_ONCE(w1->device_started))
 		return;
 
-	while (!skb_queue_empty(&w1->tx_queue)) {
+	for (;;) {
 		struct sk_buff *frames[W1_MAX_AMPDU_FRAMES];
 		struct w1_tx_frame_info infos[W1_MAX_AMPDU_FRAMES];
 		int slots[W1_MAX_AMPDU_FRAMES];
-		struct sk_buff *first = skb_peek(&w1->tx_queue);
+		struct sk_buff *first;
 		int n = 1, total_pages;
 		int avail_pages, avail_inflight;
 		bool ampdu;
 		int i;
 		int ret;
 
+		w1_txq_fill(w1);
+		first = skb_peek(&w1->tx_queue);
 		if (!first)
 			return;
 		if (w1_tx_parse_frame(w1, first, &infos[0])) {
@@ -731,6 +871,7 @@ static void w1_tx_work(struct work_struct *work)
 
 			if (skb != frames[i])
 				pr_warn_ratelimited("aml_w1: tx queue order changed\n");
+			w1_tx_meta_remove(w1, skb);
 			frames[i] = skb;
 		}
 
@@ -754,6 +895,7 @@ void w1_tx_drop_queue(struct w1_dev *w1)
 
 	while ((skb = skb_dequeue(&w1->tx_queue)) != NULL)
 		dev_kfree_skb_any(skb);
+	w1_tx_meta_clear(w1);
 
 	spin_lock_bh(&w1->tx_slot_lock);
 	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
@@ -794,8 +936,10 @@ int w1_tx_init(struct w1_dev *w1)
 {
 	skb_queue_head_init(&w1->tx_queue);
 	INIT_DELAYED_WORK(&w1->tx_work, w1_tx_work);
+	spin_lock_init(&w1->tx_meta_lock);
 	memset(w1->tx_slots, 0, sizeof(w1->tx_slots));
 	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
+	memset(w1->tx_meta, 0, sizeof(w1->tx_meta));
 	w1->tx_cookie = 0;
 	w1->tx_status_buf = kzalloc(1024, GFP_KERNEL);
 	if (!w1->tx_status_buf)

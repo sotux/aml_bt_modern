@@ -940,6 +940,7 @@ static void w1_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
 
 static const struct ieee80211_ops w1_ops = {
 	.tx = w1_tx,
+	.wake_tx_queue = w1_wake_tx_queue,
 	.start = w1_op_start,
 	.stop = w1_op_stop,
 	.add_interface = w1_op_add_interface,
