@@ -27,7 +27,7 @@
   - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
   - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee` 字符设备与 `aml_rclist`/`bt_logctrl` sysfs 属性；UART `HCI_15P4_PKT` 分帧分流；
   - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，支持 `br_only_addrs` 静态按地址禁用 EDR，以及 `auto_br_only` 自动检测 completion 停顿并原地降级该地址为 BR-only（ECH-E9 音箱自动降级，QCY/Redmi 耳机保持 EDR），实测播放稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
-- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（STA/AP/P2P、HT/VHT80、硬件 CAM/WEP/TKIP/CCMP/PMF、A-MPDU、PS、WoL/ARP agent 映射、monitor/Action 注入、TX 吞吐与持续传输稳定性修正均已实现并完成实机验证；已完成 TX buffer 复用、SDIO 大聚合直写、聚合级 A-MPDU status、8-MPDU 聚合、mac80211 TXQ 调度和 RX 批量提交性能优化），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)、[docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md)、[docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 和 [CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（STA/AP/P2P、HT/VHT80、硬件 CAM/WEP/TKIP/CCMP/PMF、A-MPDU、PS、WoL/ARP agent 映射、monitor/Action 注入、TX 吞吐与持续传输稳定性修正均已实现并完成实机验证；已完成 TX buffer 复用、SDIO 大聚合直写、聚合级 A-MPDU status、8-MPDU 聚合、mac80211 TXQ 调度、RX 批量提交和 RX `page_pool`/`build_skb` skb 缓冲池/回收性能优化），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)、[docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md)、[docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 和 [CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
   - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
@@ -171,6 +171,7 @@ hcitool scan
 - 完成 9 个独立优化提交：TX buffer 复用、SDIO FUNC4 大聚合跳过 bounce copy、completion 即时唤醒、聚合级 A-MPDU TX status、8-MPDU 聚合、mac80211 TXQ 调度、RX 批量提交、RX 批量栈处理 BH 上下文修复、共享 SDIO 大聚合状态检查合并、A-MSDU（CCMP/CAM）；每步均通过 iperf3/512 MB 稳定性回归并 push。
 - A-MSDU 扩展（`3655e06`）：上限从 3212 提升到 legacy BW80 的 7935 字节，并按 224-page TX pool 半池限制 A-MPDU 聚合，保持两个聚合在途；主机 AX210 VHT80 直连实测盒子→主机 TCP ~235 Mbit/s、UDP ~284 Mbit/s，512 MB 19 s。WEP/TKIP A-MSDU 不支持（mac80211 RX 丢弃、hostapd 禁用 HT/VHT）。
 - 实测参考（经 SOTUX-AP）：A-MSDU（3212 字节版本）固定 VHT-MCS4 约 TCP 94 Mbit/s、UDP 121 Mbit/s；自动速率 TCP ~92 Mbit/s、UDP ~125 Mbit/s；512 MB 双向传输 45 s / 43 s，无 `infl` 卡死、无 `rx parse reset`/beacon loss/soft lockup。详见 [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 第 8 节。
+- RX skb 缓冲池（`b7a861b`）：RX 路径改用 `page_pool`（order-2 页片段）+ `build_skb()` 复用 skb 数据缓冲，分配失败回退 `dev_alloc_skb()`；`w1_health` 增加 `pool=hits/fallback`。主机 AX210 VHT80 直连主机→盒子实测 512 MB TCP 49.0 s（87.6 Mbit/s）、20 s UDP 132.2 Mbit/s（0 loss），`pool=596165/0`、`infl=0/free=224`，无泄漏/告警；FIFO 循环复用仍保留一次 FIFO→skb 拷贝，未采用不安全的 FIFO 直接 build_skb。
 
 ### 2026-12-20 文档清理
 - 新增 `docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md`，规划 W1 WiFi 向 mt76 TXQ/批处理/SDIO 架构对齐的性能优化路线；
