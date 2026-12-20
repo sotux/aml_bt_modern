@@ -348,6 +348,7 @@ int aml_bt_sdio_w1_read_pmu(struct aml_bt_dev *dev, u32 regs[4]);
   - `force_central`（bool，默认 true）：强制本地设备作为 ACL 链路的 central。
   - `max_acl_mtu`（uint，默认 0）：限制上报给 HCI core 的控制器 ACL MTU，0 不限制。
 - SDIO 导出的 W1 诊断辅助函数：`aml_bt_sdio_w1_read_efuse_mac(dev, mac)` 从 W1 eFuse（word 0x2/0x3）读取并校验 BT MAC（仅 W1 支持，非法/全零返回失败）；`aml_bt_sdio_w1_read_pmu(dev, regs[4])` 读取 W1 的 BT PMU/AON 寄存器（`regs[0..2]` 为 `0xf03038/0xf0303c/0xf03040`，`regs[3]` 为 `0xf000d4`）；非 W1 平台返回 `-EOPNOTSUPP`。
+- SDIO 窗口访问约定：`transport/sdio/aml_bt_sdio.c` 的 `map_and_read/write`、`mem_read/write`、`setup_map`、`download_block` 现在在同一个 `sdio_claim_host()` 作用域内完成 `RG_SDIO_IF_MISC_CTRL`/`bt_base_reg`/`sram_base_reg` 基址设置与 func5/func7 目标访问（内部使用 `*_locked` helper）；与 W1 共享层 `aml_sdio.ko` 的 FUNC5 窗口访问通过卡级 host claim 串行化。W1 `aml_sdio` 的 `struct amlw_hif_ops` 还提供可选 `hi_bus_claim()/hi_bus_release()` 属主作用域（当前任务可嵌套跳过重复锁/claim），供 WiFi IRQ、BT 字访问、DPD 下载与 SDIO 校准批量使用；不改变已导出的符号签名。
 
 ---
 

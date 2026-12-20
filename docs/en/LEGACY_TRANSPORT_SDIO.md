@@ -92,6 +92,7 @@ The legacy chip SDIO interface partitions functions in a proprietary way (`commo
   - Before `bt_hi_*` operations, if `w2_bus_state_detect.bus_err` is true, report error and return immediately;
   - If `atomic_read(&w2_g_wifi_pm.bus_suspend_cnt) != 0`, also refuse access (immediately `ERROR_DEBUG_OUT` and return), preventing SDIO access during suspend.
 - **SDIO suspend support**: `g_hif_sdio_ops.hif_suspend` (W1 `aml_w1_sdio_suspend(suspend_enable)`).
+- **Modern concurrent-access implementation**: W1 `aml_sdio.ko` provides `hi_bus_claim()/hi_bus_release()` bus-owner scopes so `aml_w1_bt_hi_read_word/write_word` performs the MISC_CTRL check, `RG_SCFG_FUNC5_BADDR_A` write, and func5 access under one `sdio_claim_host()`; `w1_dpd_memory_download()` and `w1_sdio_calibration()` also run inside an owner scope. On the BT side, `map_and_read/write`, `mem_read/write`, `setup_map`, and `download_block` in `transport/sdio/aml_bt_sdio.c` use `*_locked` transfer helpers to program the base window and access the target function within one `sdio_claim_host()`, making shared-window operations atomic with the WiFi side.
 
 ---
 

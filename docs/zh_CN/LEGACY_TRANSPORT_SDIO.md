@@ -92,6 +92,7 @@ SDIO 控制器 → BT/WiFi 共用芯片
   - `bt_hi_*` 操作前若 `w2_bus_state_detect.bus_err` 为真直接报错返回；
   - 若 `atomic_read(&w2_g_wifi_pm.bus_suspend_cnt) != 0` 也拒绝访问（直接 `ERROR_DEBUG_OUT` 返回），防止 suspend 期间访问 SDIO。
 - **SDIO suspend 支持**：`g_hif_sdio_ops.hif_suspend`（W1 `aml_w1_sdio_suspend(suspend_enable)`）。
+- **现代并发访问实现**：W1 `aml_sdio.ko` 通过 `hi_bus_claim()/hi_bus_release()` 建立总线属主作用域，把 `aml_w1_bt_hi_read_word/write_word` 的 MISC_CTRL 检查、`RG_SCFG_FUNC5_BADDR_A` 写入和 func5 读取合并到一次 `sdio_claim_host()`；`w1_dpd_memory_download()` 与 `w1_sdio_calibration()` 同样在属主作用域内执行。BT 侧 `transport/sdio/aml_bt_sdio.c` 的 `map_and_read/write`、`mem_read/write`、`setup_map`、`download_block` 使用 `*_locked` 传输 helper 在单次 `sdio_claim_host()` 内完成基址设置与目标函数访问，从而与 WiFi 侧共享窗口操作原子化。
 
 ---
 

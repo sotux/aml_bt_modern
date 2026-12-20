@@ -181,6 +181,7 @@ transport probe (usb/sdio/uart/pcie)
   - W1/W1U：BT/寄存器窗口走 func5（`bt_base_reg=0x8150`），MISC_CTRL `0x5080` 经 func2，SRAM 经 func2（W1U ADD 暴露），`map_func=1`；
   - W2/W2L：BT/寄存器窗口走 func7（`bt_base_reg=0x8170`），SRAM/RC list 经 func2 + `RG_SCFG_FUNC2_BADDR_A(0x8040)`，MISC_CTRL 经 func1，`misc_disable_bit=25`，`map_func=1`；
   - probe 按平台过滤功能号：W1/W1U 等 func5，W2/W2L 等 func7，不再因 W2/W2L 卡片同时存在 func5（WiFi rxdesc）而跳过 func7。
+  - FUNC5/FUNC7 基址窗口访问已改为单次 `sdio_claim_host()` 作用域：BT `map_and_read/write`、`mem_read/write`、`setup_map`、`download_block` 使用 `*_locked` helper，在设置 `RG_SDIO_IF_MISC_CTRL`/`bt_base_reg`/`sram_base_reg` 后直接访问目标函数；W1 WiFi（`aml_sdio` + mac80211）通过总属主作用域合并状态读/RX 拷贝/TX 完成读取/清中断，并将 `bt_hi_read/write_word`、DPD 下载、SDIO 校准合并到同一次卡级 claim，跨驱动由 `sdio_claim_host()` 串行化。
 - 现代流程：
   - `probe` 选择平台/固件名，设置 `hci_via_uart=true`（所有 SDIO），分配数据/flags；
   - W1：延迟工作项执行 `aml_bt_sdio_w1_power_on()`（func1 `0x231` host_req + WiFi 唤醒弱回调 + PMU 上电，最多 12 次、间隔 1s），成功后 `aml_bt_uart_start()`；remove 时执行 `aml_bt_sdio_w1_power_off()`；
@@ -247,7 +248,7 @@ transport probe (usb/sdio/uart/pcie)
   - 通过 `symbol_get` 可选调用 `aml_sdio.ko` 导出的 `w1_set_wifi_bt_sdio_driver_bit()` 标记 BT alive（避免 WiFi 卸载时误注销共享 SDIO 驱动），并等待 `w1_wifi_in_insmod` 清零和 `w1_w1_sdio_after_porbe` 置位；
   - 置 `RG_BT_SDIO_PMU_HOST_REQ bit5` 后，在 `w1_aml_wifi_sdio_power_lock()` 保护下循环调用 `w1_host_wake_w1_req()`，确认 WiFi 固件处于 active 状态后再写 PMU 寄存器（旧驱动同顺序，带 5s 超时保护）；
   - `AON_A15` bit31/30 的清理移到 PMU 上电完成之后，与旧 platform probe 顺序一致；
-  - W1/W1U 的 `RG_SDIO_IF_MISC_CTRL (0x5080)` 改为通过 SDIO function 2 访问（旧 `aml_w1_bt_hi_read_word` 经 `hi_read_word -> func2`），function 1 仅用于 `RG_SCFG_FUNC5_BADDR_A (0x8150)` 与 `RG_BT_SDIO_PMU_HOST_REQ (0x231)`；
+  - W1/W1U 的 `RG_SDIO_IF_MISC_CTRL (0x5080)` 改为通过 SDIO function 2 访问（旧 `aml_w1_bt_hi_read_word` 经 `hi_read_word -> func2`），function 1 仅用于 `RG_SCFG_FUNC5_BADDR_A (0x8150)` 与 `RG_BT_SDIO_PMU_HOST_REQ (0x231)`；MISC_CTRL 读改写、`RG_SCFG_FUNC5_BADDR_A` 基址设置与 func5 访问现合并到单次 `sdio_claim_host()` 属主作用域；
   - 读取 BT PMU `A12` 快照的时机移到 `w1_host_wake_w1_req()` 之后，与旧 `config_bt_pmu_reg()` 完全一致；
   - `aml_sdio.ko` 的 WiFi 协调符号改为 `EXPORT_SYMBOL_GPL`：Linux 5.15 的 `symbol_get()` 对非 `GPL_ONLY` 导出符号直接返回 NULL，原 `EXPORT_SYMBOL` 导致以上握手代码实际上从未执行；同时缺少符号时 `request_module("aml_sdio")` 尝试加载公共 SDIO 驱动并打印日志。
   - 上电结束后清除 `RG_BT_SDIO_PMU_HOST_REQ (0x231) bit5`（旧 `config_bt_pmu_reg()` 在函数末尾的“clear wifi keep alive”步骤），不再将该保活位永久留在 1。

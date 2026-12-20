@@ -348,6 +348,7 @@ int aml_bt_sdio_w1_read_pmu(struct aml_bt_dev *dev, u32 regs[4]);
   - `force_central` (bool, default true): forces the local device to be the central of the ACL link.
   - `max_acl_mtu` (uint, default 0): limits the controller ACL MTU reported to the HCI core; 0 means unlimited.
 - SDIO exported W1 diagnostic helpers: `aml_bt_sdio_w1_read_efuse_mac(dev, mac)` reads and validates the BT MAC from W1 eFuse (words 0x2/0x3) (W1 only; invalid/all-zero returns failure); `aml_bt_sdio_w1_read_pmu(dev, regs[4])` reads the W1 BT PMU/AON registers (`regs[0..2]` are `0xf03038/0xf0303c/0xf03040`, `regs[3]` is `0xf000d4`); non-W1 platforms return `-EOPNOTSUPP`.
+- SDIO window access contract: `map_and_read/write`, `mem_read/write`, `setup_map`, and `download_block` in `transport/sdio/aml_bt_sdio.c` now program the `RG_SDIO_IF_MISC_CTRL`/`bt_base_reg`/`sram_base_reg` base window and access func5/func7 within one `sdio_claim_host()` scope using internal `*_locked` helpers; these accesses serialize with W1 shared-layer `aml_sdio.ko` FUNC5 window accesses through the card-wide host claim. The W1 `aml_sdio` `struct amlw_hif_ops` also provides optional `hi_bus_claim()/hi_bus_release()` owner scopes (the owner task may nest accesses without re-claiming), used by the WiFi IRQ, BT word accesses, DPD download, and SDIO calibration; no exported symbol signatures changed.
 
 ---
 
