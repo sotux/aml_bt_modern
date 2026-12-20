@@ -62,8 +62,8 @@
 常用交叉编译命令（CoreELEC 构建树）：
 
 ```bash
-cd /home/zheng/projects/coreelec/aml_bt_modern
-B=/home/zheng/projects/coreelec/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22
+cd "$HOME/projects/coreelec/aml_bt_modern"
+B="$HOME/projects/coreelec/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22"
 K=$(ls -d "$B"/build/linux-* | head -1)
 PATH="$B/toolchain/lib/clang/bin:$B/toolchain/bin:$PATH" \
 make -C "$K" M="$PWD" ARCH=arm64 LLVM=1 \

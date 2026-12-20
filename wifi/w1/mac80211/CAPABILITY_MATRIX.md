@@ -140,8 +140,8 @@ Bring-up findings recorded for future work:
 Stage E removed the legacy `vlsicomm` WiFi stack. CoreELEC `package.mk` now builds the shared `aml_sdio.ko` module and `aml_w1_mac80211.ko`; `modules-load.d` loads `wifi_dummy`, `aml_sdio` and `aml_w1_mac80211`, and `modprobe.d` expresses the `wifi_dummy`/`aml_sdio` soft dependency. `wifi/w1/vmac/` retains only the shared SDIO/PMU implementation, the shared HAL headers, `wifi_hal_txdesc.c` and RF/config files needed by the new driver.
 
 ```bash
-cd /home/zheng/projects/coreelec/aml_bt_modern
-B=/home/zheng/projects/coreelec/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22
+cd "$HOME/projects/coreelec/aml_bt_modern"
+B="$HOME/projects/coreelec/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22"
 K=$(ls -d "$B"/build/linux-* | head -1)
 
 # First build the shared aml_sdio module
