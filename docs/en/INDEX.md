@@ -20,6 +20,7 @@
 | [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md) | WiFi porting status: W1 ported, W2 not ported/postponed | 2026-12-20 |
 | [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 architecture, implementation status, verification records and remaining limitations | 2026-12-20 |
 | [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md) | W1 WiFi performance optimization plan, implementation records and measured results (aligned with mt76 TXQ/batching/SDIO architecture) | 2026-12-20 |
+| [SDIO_MULTIPROTOCOL_OPTIMIZATION.md](./SDIO_MULTIPROTOCOL_OPTIMIZATION.md) | W1 SDIO multi-protocol bus, concurrency lock and throughput optimization plan referencing Silicon Labs linux-sdio-driver | 2026-12-20 |
 | [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md) | W1 mac80211 implemented capabilities, on-device verification and hardware/OS limitations | 2026-12-19 |
 | [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md) | Baseline analysis of the legacy W1 WiFi (vlsicomm) driver before refactoring (historical reference) | 2026-12-20 |
 | [W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md) | W1 Bluetooth firmware reverse engineering analysis | 2026-12-18 |
@@ -88,6 +89,7 @@ LEGACY_MODERN_MAPPING.md
 ### 2026-12-20
 - Moved Chinese documentation into `docs/zh_CN/` and added English counterparts under `docs/en/`; moved `CAPABILITY_MATRIX.md` into `docs/zh_CN/` with an English version as well; added bilingual `API.md` sync rules to `Agent.md`;
 - Aligned `API.md` with the current source: added missing exported symbols (wakeup/input/rc list/wake key), DT/PM/transport callback behavior, UART module parameters, SDIO diagnostic exports, and error codes;
+- Added [SDIO_MULTIPROTOCOL_OPTIMIZATION.md](./SDIO_MULTIPROTOCOL_OPTIMIZATION.md), planning W1 SDIO multi-protocol bus arbitration, batched host claims and IRQ transaction optimization with reference to Silicon Labs linux-sdio-driver;
 - Implemented and documented W1 WiFi performance optimizations (TX buffer reuse, SDIO large-aggregation direct writes, A-MPDU aggregation-level status, 8-MPDU, mac80211 TXQ, RX batch submission); measured data and unimplemented items are in Section 8 of [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md);
 - Added [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md), planning the priority of W1 WiFi TXQ, SDIO hot path, completion batching and RX optimization following the mt76 architecture;
 - Thoroughly cleaned up outdated historical troubleshooting records, legacy `vlsicomm`/`bt_coexist`/`wifi_radio_disable` debug content, legacy image/uncommitted state notes and stale phase descriptions in README and docs;

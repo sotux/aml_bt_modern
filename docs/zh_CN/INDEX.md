@@ -20,6 +20,7 @@
 | [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md) | WiFi 移植现状：W1 已移植，W2 未移植/暂不移植 | 2026-12-20 |
 | [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 架构、实现状态、验证记录与剩余限制 | 2026-12-20 |
 | [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md) | W1 WiFi 性能优化方案、实施记录与实测结果（对齐 mt76 TXQ/批处理/SDIO 架构） | 2026-12-20 |
+| [SDIO_MULTIPROTOCOL_OPTIMIZATION.md](./SDIO_MULTIPROTOCOL_OPTIMIZATION.md) | 参考 Silicon Labs linux-sdio-driver 的 W1 SDIO 多协议总线、并发锁与吞吐优化方案及实施计划 | 2026-12-20 |
 | [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md) | W1 mac80211 已实现能力、实机验证与硬件/OS 限制 | 2026-12-19 |
 | [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md) | 重构前旧 W1 WiFi（vlsicomm）驱动基线分析（历史参考） | 2026-12-20 |
 | [W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md) | W1 蓝牙固件逆向分析 | 2026-12-18 |
@@ -88,6 +89,7 @@ LEGACY_MODERN_MAPPING.md
 ### 2026-12-20
 - 将中文文档迁入 `docs/zh_CN/` 并在 `docs/en/` 新增英文对应版本；`CAPABILITY_MATRIX.md` 一并迁入 `docs/zh_CN/` 并提供英文版；`Agent.md` 增加中英文 `API.md` 同步规则；
 - 按当前源码对齐 `API.md`：补齐导出符号（wakeup/input/rc list/wake key）、DT/PM/传输回调行为、UART 模块参数、SDIO 诊断导出和错误码；
+- 新增 [SDIO_MULTIPROTOCOL_OPTIMIZATION.md](./SDIO_MULTIPROTOCOL_OPTIMIZATION.md)，参考 Silicon Labs linux-sdio-driver 规划 W1 SDIO 多协议总线仲裁、批量 claim 与 IRQ 事务优化；
 - 实施并记录 W1 WiFi 性能优化（TX buffer 复用、SDIO 大聚合直写、A-MPDU 聚合级 status、8-MPDU、mac80211 TXQ、RX 批量提交），实测数据与未实施项见 [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 第 8 节；
 - 新增 [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md)，按 mt76 架构规划 W1 WiFi TXQ、SDIO 热路径、completion 批处理和 RX 优化优先级；
 - 全面清理 README 与 docs 中过期的历史排障记录、旧 `vlsicomm`/`bt_coexist`/`wifi_radio_disable` 调试内容、旧镜像/未提交状态说明和陈旧阶段描述；
