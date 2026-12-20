@@ -292,6 +292,23 @@ static int w1_tx_calc_aggr_len(struct w1_tx_frame_info *infos, int n)
 	return al;
 }
 
+static u8 *w1_tx_get_buf(struct w1_dev *w1, size_t size)
+{
+	u8 *buf;
+
+	if (w1->tx_buf_size < size) {
+		buf = kzalloc(size, GFP_KERNEL);
+		if (!buf)
+			return NULL;
+		kfree(w1->tx_buf);
+		w1->tx_buf = buf;
+		w1->tx_buf_size = size;
+	}
+
+	memset(w1->tx_buf, 0, size);
+	return w1->tx_buf;
+}
+
 static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 			     struct w1_tx_frame_info *infos, int *slots,
 			     int n, bool ampdu)
@@ -324,7 +341,7 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 		total_aggr_len = infos[0].frame_len + infos[0].crypto_len +
 				FCS_LEN;
 
-	buf = kzalloc(total_bytes, GFP_KERNEL);
+	buf = w1_tx_get_buf(w1, total_bytes);
 	if (!buf)
 		return -ENOMEM;
 
@@ -410,7 +427,6 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 						desc->TxOption.key_type);
 			if (ret) {
 				pr_warn_ratelimited("aml_w1: CAM TX PN exhausted, rekey required\n");
-				kfree(buf);
 				return ret;
 			}
 		}
@@ -440,7 +456,6 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 					   w1->tx_page_offset);
 	}
 	mutex_unlock(&w1->io_lock);
-	kfree(buf);
 
 	if (ret)
 		pr_err_ratelimited("aml_w1: SDIO tx failed: %d\n", ret);
@@ -656,6 +671,9 @@ void w1_tx_deinit(struct w1_dev *w1)
 	w1_tx_drop_queue(w1);
 	kfree(w1->tx_status_buf);
 	w1->tx_status_buf = NULL;
+	kfree(w1->tx_buf);
+	w1->tx_buf = NULL;
+	w1->tx_buf_size = 0;
 }
 
 void w1_tx_complete_irq(struct w1_dev *w1)

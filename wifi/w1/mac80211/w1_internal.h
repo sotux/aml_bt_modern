@@ -68,6 +68,8 @@ struct w1_dev {
 	spinlock_t sta_lock;
 	struct sk_buff_head tx_queue;
 	struct delayed_work tx_work;
+	u8 *tx_buf;
+	size_t tx_buf_size;
 
 	struct w1_tx_slot tx_slots[W1_TX_SLOTS];
 	unsigned long tx_cookie;
