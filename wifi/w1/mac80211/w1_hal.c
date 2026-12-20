@@ -262,9 +262,13 @@ void w1_dpd_memory_download(struct w1_dev *w1)
 	unsigned int reg;
 	int len = sizeof(MEMDATA);
 	int offset = 0;
+	bool bus_claimed = false;
 
 	if (len > DPD_MEMORY_LEN)
 		len = DPD_MEMORY_LEN;
+
+	if (hif->hif_ops.hi_bus_claim && !hif->hif_ops.hi_bus_claim())
+		bus_claimed = true;
 
 	hif->hif_ops.hi_write_word(0x00a0d0e4, 0x8000007f);
 
@@ -285,6 +289,9 @@ void w1_dpd_memory_download(struct w1_dev *w1)
 		len -= databyte;
 		offset += databyte;
 	}
+
+	if (bus_claimed)
+		hif->hif_ops.hi_bus_release();
 }
 
 void w1_dpd_calibration(struct w1_dev *w1)

@@ -220,9 +220,9 @@ static bool aml_bt_sdio_owns_func(struct aml_bt_dev *dev, struct sdio_func *func
     return func && sdio_get_drvdata(func) == dev;
 }
 
-static int aml_bt_sdio_xfer_read(struct aml_bt_sdio_data *data,
-                                 struct sdio_func *func,
-                                 u32 addr, void *buf, u32 len)
+static int aml_bt_sdio_xfer_read_locked(struct aml_bt_sdio_data *data,
+                                        struct sdio_func *func,
+                                        u32 addr, void *buf, u32 len)
 {
     int ret;
 
@@ -231,47 +231,39 @@ static int aml_bt_sdio_xfer_read(struct aml_bt_sdio_data *data,
     if (len > data->dma_buf_size)
         return -EINVAL;
 
-    sdio_claim_host(func);
     if (len > 8)
         ret = sdio_memcpy_fromio(func, data->dma_buf, addr & 0x1ffff, len);
     else
         ret = sdio_readsb(func, data->dma_buf, addr & 0x1ffff, len);
-    sdio_release_host(func);
 
     if (!ret)
         memcpy(buf, data->dma_buf, len);
     return ret;
 }
 
-static int aml_bt_sdio_xfer_write(struct aml_bt_sdio_data *data,
-                                  struct sdio_func *func,
-                                  u32 addr, const void *buf, u32 len)
+static int aml_bt_sdio_xfer_write_locked(struct aml_bt_sdio_data *data,
+                                         struct sdio_func *func,
+                                         u32 addr, const void *buf, u32 len)
 {
-    int ret;
-
     if (!func || !data->dma_buf || !data->dma_buf_size)
         return -ENODEV;
     if (len > data->dma_buf_size)
         return -EINVAL;
 
     memcpy(data->dma_buf, buf, len);
-
-    sdio_claim_host(func);
     if (len > 8)
-        ret = sdio_memcpy_toio(func, addr & 0x1ffff, data->dma_buf, len);
-    else
-        ret = sdio_writesb(func, addr & 0x1ffff, data->dma_buf, len);
-    sdio_release_host(func);
-    return ret;
+        return sdio_memcpy_toio(func, addr & 0x1ffff, data->dma_buf,
+                                len);
+    return sdio_writesb(func, addr & 0x1ffff, data->dma_buf, len);
 }
 
-static int aml_bt_sdio_inc_write(struct aml_bt_sdio_data *data,
-                                 struct sdio_func *func,
-                                 u32 addr, const void *buf, u32 len);
+static int aml_bt_sdio_inc_write_locked(struct aml_bt_sdio_data *data,
+                                        struct sdio_func *func,
+                                        u32 addr, const void *buf, u32 len);
 
-static int aml_bt_sdio_inc_read(struct aml_bt_sdio_data *data,
-                                struct sdio_func *func,
-                                u32 addr, void *buf, u32 len)
+static int aml_bt_sdio_inc_read_locked(struct aml_bt_sdio_data *data,
+                                       struct sdio_func *func,
+                                       u32 addr, void *buf, u32 len)
 {
     int ret;
 
@@ -280,12 +272,36 @@ static int aml_bt_sdio_inc_read(struct aml_bt_sdio_data *data,
     if (len > data->dma_buf_size)
         return -EINVAL;
 
-    sdio_claim_host(func);
     ret = sdio_memcpy_fromio(func, data->dma_buf, addr & 0x1ffff, len);
-    sdio_release_host(func);
-
     if (!ret)
         memcpy(buf, data->dma_buf, len);
+    return ret;
+}
+
+static int aml_bt_sdio_inc_write_locked(struct aml_bt_sdio_data *data,
+                                        struct sdio_func *func,
+                                        u32 addr, const void *buf, u32 len)
+{
+    if (!func || !data->dma_buf || !data->dma_buf_size)
+        return -ENODEV;
+    if (len > data->dma_buf_size)
+        return -EINVAL;
+
+    memcpy(data->dma_buf, buf, len);
+    return sdio_memcpy_toio(func, addr & 0x1ffff, data->dma_buf, len);
+}
+
+static int aml_bt_sdio_inc_write(struct aml_bt_sdio_data *data,
+                                 struct sdio_func *func,
+                                 u32 addr, const void *buf, u32 len)
+{
+    int ret;
+
+    if (!func)
+        return -ENODEV;
+    sdio_claim_host(func);
+    ret = aml_bt_sdio_inc_write_locked(data, func, addr, buf, len);
+    sdio_release_host(func);
     return ret;
 }
 
@@ -295,6 +311,8 @@ static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
      * Legacy W1/W1U access RG_SDIO_IF_MISC_CTRL (0x5080) through SDIO
      * function 2 (the WiFi register window), while the func5 base-address
      * register 0x8150 and PMU host-req byte 0x231 live on function 1.
+     * Keep the read-modify-write under one host claim so it cannot
+     * interleave with another driver's window access.
      */
     struct sdio_func *reg_func =
         (data->misc_ctrl_func2 && data->sram_func) ?
@@ -305,34 +323,19 @@ static int aml_bt_sdio_setup_map(struct aml_bt_sdio_data *data)
     if (!reg_func)
         return -ENODEV;
 
-    ret = aml_bt_sdio_inc_read(data, reg_func, data->misc_ctrl_reg,
-                               &misc, sizeof(misc));
-    if (ret)
-        return ret;
-    if (!(misc & BIT(data->bt_misc_disable_bit))) {
+    mutex_lock(&data->sdio_lock);
+    sdio_claim_host(reg_func);
+    ret = aml_bt_sdio_inc_read_locked(data, reg_func,
+                                      data->misc_ctrl_reg, &misc,
+                                      sizeof(misc));
+    if (!ret && !(misc & BIT(data->bt_misc_disable_bit))) {
         misc |= BIT(data->bt_misc_disable_bit);
-        ret = aml_bt_sdio_inc_write(data, reg_func, data->misc_ctrl_reg,
-                                    &misc, sizeof(misc));
+        ret = aml_bt_sdio_inc_write_locked(data, reg_func,
+                                           data->misc_ctrl_reg, &misc,
+                                           sizeof(misc));
     }
-    return ret;
-}
-
-static int aml_bt_sdio_inc_write(struct aml_bt_sdio_data *data,
-                                 struct sdio_func *func,
-                                 u32 addr, const void *buf, u32 len)
-{
-    int ret;
-
-    if (!func || !data->dma_buf || !data->dma_buf_size)
-        return -ENODEV;
-    if (len > data->dma_buf_size)
-        return -EINVAL;
-
-    memcpy(data->dma_buf, buf, len);
-
-    sdio_claim_host(func);
-    ret = sdio_memcpy_toio(func, addr & 0x1ffff, data->dma_buf, len);
-    sdio_release_host(func);
+    sdio_release_host(reg_func);
+    mutex_unlock(&data->sdio_lock);
     return ret;
 }
 
@@ -345,18 +348,13 @@ static int aml_bt_sdio_write_map_word(struct aml_bt_sdio_data *data,
                                  &value, sizeof(value));
 }
 
-static int aml_bt_sdio_set_base_reg(struct aml_bt_sdio_data *data,
-                                    u32 reg, u32 base)
+static int aml_bt_sdio_set_base_reg_locked(struct aml_bt_sdio_data *data,
+                                           u32 reg, u32 base)
 {
     if (!data->map_func)
         return -ENODEV;
-    return aml_bt_sdio_inc_write(data, data->map_func,
-                                 reg, &base, sizeof(base));
-}
-
-static int aml_bt_sdio_set_base(struct aml_bt_sdio_data *data, u32 base)
-{
-    return aml_bt_sdio_set_base_reg(data, data->bt_base_reg, base);
+    return aml_bt_sdio_inc_write_locked(data, data->map_func,
+                                        reg, &base, sizeof(base));
 }
 
 static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
@@ -371,9 +369,11 @@ static int aml_bt_sdio_map_and_write(struct aml_bt_sdio_data *data,
         return -ENODEV;
 
     mutex_lock(&data->sdio_lock);
-    ret = aml_bt_sdio_set_base(data, base);
+    sdio_claim_host(data->map_func);
+    ret = aml_bt_sdio_set_base_reg_locked(data, data->bt_base_reg, base);
     if (!ret)
-        ret = aml_bt_sdio_xfer_write(data, bt, offset, buf, len);
+        ret = aml_bt_sdio_xfer_write_locked(data, bt, offset, buf, len);
+    sdio_release_host(data->map_func);
     mutex_unlock(&data->sdio_lock);
     return ret;
 }
@@ -390,9 +390,11 @@ static int aml_bt_sdio_map_and_read(struct aml_bt_sdio_data *data,
         return -ENODEV;
 
     mutex_lock(&data->sdio_lock);
-    ret = aml_bt_sdio_set_base(data, base);
+    sdio_claim_host(data->map_func);
+    ret = aml_bt_sdio_set_base_reg_locked(data, data->bt_base_reg, base);
     if (!ret)
-        ret = aml_bt_sdio_xfer_read(data, bt, offset, buf, len);
+        ret = aml_bt_sdio_xfer_read_locked(data, bt, offset, buf, len);
+    sdio_release_host(data->map_func);
     mutex_unlock(&data->sdio_lock);
     return ret;
 }
@@ -449,9 +451,11 @@ static int aml_bt_sdio_mem_read(struct aml_bt_sdio_data *data, u32 address,
         return -ENODEV;
 
     mutex_lock(&data->sdio_lock);
-    ret = aml_bt_sdio_set_base_reg(data, base_reg, base);
+    sdio_claim_host(data->map_func);
+    ret = aml_bt_sdio_set_base_reg_locked(data, base_reg, base);
     if (!ret)
-        ret = aml_bt_sdio_xfer_read(data, func, offset, buf, len);
+        ret = aml_bt_sdio_xfer_read_locked(data, func, offset, buf, len);
+    sdio_release_host(data->map_func);
     mutex_unlock(&data->sdio_lock);
     return ret;
 }
@@ -471,9 +475,11 @@ static int aml_bt_sdio_mem_write(struct aml_bt_sdio_data *data, u32 address,
         return -ENODEV;
 
     mutex_lock(&data->sdio_lock);
-    ret = aml_bt_sdio_set_base_reg(data, base_reg, base);
+    sdio_claim_host(data->map_func);
+    ret = aml_bt_sdio_set_base_reg_locked(data, base_reg, base);
     if (!ret)
-        ret = aml_bt_sdio_xfer_write(data, func, offset, buf, len);
+        ret = aml_bt_sdio_xfer_write_locked(data, func, offset, buf, len);
+    sdio_release_host(data->map_func);
     mutex_unlock(&data->sdio_lock);
     return ret;
 }
@@ -716,13 +722,15 @@ static int aml_bt_sdio_download_block(struct aml_bt_sdio_data *data,
         u32 window_off = addr & 0x1ffff;
 
         mutex_lock(&data->sdio_lock);
-        ret = aml_bt_sdio_set_base_reg(data, base_reg, base);
+        sdio_claim_host(data->map_func);
+        ret = aml_bt_sdio_set_base_reg_locked(data, base_reg, base);
         if (!ret)
-            ret = aml_bt_sdio_xfer_write(data, func, window_off,
-                                         src + off, chunk);
+            ret = aml_bt_sdio_xfer_write_locked(data, func, window_off,
+                                                src + off, chunk);
         if (!ret)
-            ret = aml_bt_sdio_xfer_read(data, func, window_off,
-                                        check, chunk);
+            ret = aml_bt_sdio_xfer_read_locked(data, func, window_off,
+                                               check, chunk);
+        sdio_release_host(data->map_func);
         mutex_unlock(&data->sdio_lock);
         if (ret)
             goto out;

@@ -171,13 +171,18 @@ static unsigned int aml_w1_bt_hi_read_word(unsigned int addr)
 {
     unsigned int regdata = 0;
     unsigned int reg_tmp;
-    /*
-     * make sure function 5 section address-mapping feature is disabled,
-     * when this feature is disabled,
-     * all 128k space in one sdio-function use only
-     * one address-mapping: 32-bit AHB Address = BaseAddr + cmdRegAddr
-     */
+    bool claimed_here = false;
 
+    if (!aml_w1_sdio_bus_owned_by_current() &&
+        !aml_w1_sdio_bus_claim())
+        claimed_here = true;
+
+    /*
+     * Make sure function 5 section address-mapping is disabled so the
+     * whole 128KB function window is mapped as BaseAddr + cmdRegAddr.
+     * Keep base-register setup and the function access in one claimed
+     * bus scope so the BT driver cannot reprogram the shared window.
+     */
     reg_tmp = w1_g_w1_hif_ops.hi_read_word( RG_SDIO_IF_MISC_CTRL);
 
     if (!(reg_tmp & BIT(23))) {
@@ -191,17 +196,25 @@ static unsigned int aml_w1_bt_hi_read_word(unsigned int addr)
         /*sdio cmd 52/53 can only take 17 bit address*/
         (unsigned char*)(SYS_TYPE)(addr & 0x1ffff), sizeof(unsigned int));
 
+    if (claimed_here)
+        aml_w1_sdio_bus_release();
     return regdata;
 }
 
 static void aml_w1_bt_hi_write_word(unsigned int addr,unsigned int data)
 {
     unsigned int reg_tmp;
+    bool claimed_here = false;
+
+    if (!aml_w1_sdio_bus_owned_by_current() &&
+        !aml_w1_sdio_bus_claim())
+        claimed_here = true;
+
     /*
-     * make sure function 5 section address-mapping feature is disabled,
-     * when this feature is disabled,
-     * all 128k space in one sdio-function use only
-     * one address-mapping: 32-bit AHB Address = BaseAddr + cmdRegAddr
+     * Make sure function 5 section address-mapping is disabled so the
+     * whole 128KB function window is mapped as BaseAddr + cmdRegAddr.
+     * Keep base-register setup and the function access in one claimed
+     * bus scope so the BT driver cannot reprogram the shared window.
      */
     reg_tmp = w1_g_w1_hif_ops.hi_read_word( RG_SDIO_IF_MISC_CTRL);
 
@@ -215,6 +228,9 @@ static void aml_w1_bt_hi_write_word(unsigned int addr,unsigned int data)
     w1_g_w1_hif_ops.bt_hi_write_sram((unsigned char *)&data,
         /*sdio cmd 52/53 can only take 17 bit address*/
         (unsigned char*)(SYS_TYPE)(addr & 0x1ffff), sizeof(unsigned int));
+
+    if (claimed_here)
+        aml_w1_sdio_bus_release();
 }
 
 static void aml_w1_bt_sdio_read_sram (unsigned char *buf, unsigned char *addr, SYS_TYPE len)

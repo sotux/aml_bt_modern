@@ -278,6 +278,15 @@ static void w1_sdio_calibration(struct w1_dev *w1)
 	struct hw_interface *hif = w1->hif;
 	unsigned int i, j, k, l;
 	int ret;
+	bool bus_claimed = false;
+
+	/*
+	 * Calibration sweeps SDIO timing/abort settings; keep it exclusive so
+	 * another SDIO client (e.g. BT func5 sideband) is not hit by transient
+	 * CRC/IO_ABORT errors while WiFi probes.
+	 */
+	if (hif->hif_ops.hi_bus_claim && !hif->hif_ops.hi_bus_claim())
+		bus_claimed = true;
 
 	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c0, 0);
 	for (i = 0; i < 32; i += 4) {
@@ -292,7 +301,7 @@ static void w1_sdio_calibration(struct w1_dev *w1)
 					ret = hif->hif_ops.hi_write_reg32(
 						RG_SCFG_SRAM_FUNC, l);
 					if (!ret)
-						return;
+						goto out;
 					hif->hif_ops.hi_bottom_write8(
 						SDIO_FUNC0, SDIO_CCCR_IOABORT, 0x1);
 				}
@@ -304,6 +313,9 @@ static void w1_sdio_calibration(struct w1_dev *w1)
 	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c3, 0);
 	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c4, 0);
 	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, 0x2c5, 0);
+out:
+	if (bus_claimed)
+		hif->hif_ops.hi_bus_release();
 }
 
 static void w1_aon_write(struct w1_dev *w1, unsigned int addr,
