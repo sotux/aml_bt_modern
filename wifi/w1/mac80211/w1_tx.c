@@ -773,6 +773,11 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 	}
 
 	if (!skb_queue_empty(&w1->tx_queue)) {
+		/* New slots/pages are available now; allow the TX work to
+		 * re-evaluate immediately instead of waiting for the 4 ms
+		 * fallback timeout.
+		 */
+		WRITE_ONCE(w1->tx_wait_since, 0);
 		cancel_delayed_work(&w1->tx_work);
 		ieee80211_queue_delayed_work(w1->hw, &w1->tx_work, 0);
 	}
