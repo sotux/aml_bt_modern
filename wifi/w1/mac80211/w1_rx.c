@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/skbuff.h>
 #include <linux/ieee80211.h>
+#include <linux/netdevice.h>
 
 #include "w1_internal.h"
 #include "wifi_hal_com.h"
@@ -96,7 +97,8 @@ static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 }
 
 static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
-			  const HW_RxDescripter_bit *rxd)
+			  const HW_RxDescripter_bit *rxd,
+			  struct list_head *rx_list)
 {
 	if (w1_debug && skb->len >= 10) {
 		u16 fc = get_unaligned_le16(skb->data);
@@ -128,7 +130,7 @@ static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
 	}
 
 	w1_rx_fill_status(w1, skb, rxd);
-	ieee80211_rx_irqsafe(w1->hw, skb);
+	ieee80211_rx_list(w1->hw, NULL, skb, rx_list);
 }
 
 static void w1_rx_copy_frame(struct sk_buff *skb, const u8 *ring,
@@ -149,6 +151,7 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 {
 	struct hw_interface *hif = w1->hif;
 	struct rx_share_fifo_ctrl *fifo = &hif->rx_fifo;
+	LIST_HEAD(rx_list);
 	u32 rxmax = hif->hw_config.rxpagenum * PAGE_LEN;
 	u32 rx_fw_bytes = fw_ptr * 4;
 	u32 rx_total_len;
@@ -203,6 +206,8 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 	fdh = fifo->FDH;
 	fdt = fifo->FDT;
 
+	local_bh_disable();
+	rcu_read_lock();
 	while (fdh != fdt) {
 		HW_RxDescripter_bit rxd;
 		u8 tmp[W1_RX_TMP_LEN];
@@ -251,10 +256,14 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 				 rxd.RxLength, fifo->FDN);
 
 		fdh = CIRCLE_Addition2(fdh, aligned_len, fifo->FDN);
-		w1_rx_deliver(w1, skb, &rxd);
+		w1_rx_deliver(w1, skb, &rxd, &rx_list);
 	}
+	rcu_read_unlock();
+	local_bh_enable();
 
 	fifo->FDH = fdh;
+	if (!list_empty(&rx_list))
+		netif_receive_skb_list(&rx_list);
 }
 
 void w1_rx_flush(struct w1_dev *w1)
