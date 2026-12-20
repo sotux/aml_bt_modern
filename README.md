@@ -168,8 +168,8 @@ hcitool scan
 ## 变更日志
 
 ### 2026-12-20 W1 WiFi 性能优化
-- 完成 9 个独立优化提交：TX buffer 复用、SDIO FUNC4 大聚合跳过 bounce copy、completion 即时唤醒、聚合级 A-MPDU TX status、8-MPDU 聚合、mac80211 TXQ 调度、RX 批量提交、RX 批量栈处理 BH 上下文修复、共享 SDIO 大聚合状态检查合并；每步均通过 iperf3/512 MB 稳定性回归并 push。
-- 实测参考：固定 VHT-MCS4 约 TCP 73–83 Mbit/s、UDP 100–107 Mbit/s，主机→盒子 TCP 约 115 Mbit/s；512 MB 双向传输均完成（最终 53 s 盒子→主机 / 30 s 主机→盒子），无 `infl` 卡死、无 `rx parse reset`/beacon loss/soft lockup。详见 [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 第 8 节。
+- 完成 9 个独立优化提交：TX buffer 复用、SDIO FUNC4 大聚合跳过 bounce copy、completion 即时唤醒、聚合级 A-MPDU TX status、8-MPDU 聚合、mac80211 TXQ 调度、RX 批量提交、RX 批量栈处理 BH 上下文修复、共享 SDIO 大聚合状态检查合并、A-MSDU（CCMP/CAM）；每步均通过 iperf3/512 MB 稳定性回归并 push。
+- 实测参考：A-MSDU（3212 字节上限）固定 VHT-MCS4 约 TCP 94 Mbit/s、UDP 121 Mbit/s；自动速率 TCP ~92 Mbit/s、UDP ~125 Mbit/s；512 MB 双向传输 45 s / 43 s，无 `infl` 卡死、无 `rx parse reset`/beacon loss/soft lockup。详见 [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 第 8 节。
 
 ### 2026-12-20 文档清理
 - 新增 `docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md`，规划 W1 WiFi 向 mt76 TXQ/批处理/SDIO 架构对齐的性能优化路线；

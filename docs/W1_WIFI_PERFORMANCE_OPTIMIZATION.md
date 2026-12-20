@@ -3,7 +3,7 @@
 > 创建日期：2026-12-20  
 > 适用范围：`wifi/w1/mac80211/`（`aml_w1_mac80211.ko`）及必要的 `wifi/w1/vmac/w1_sdio/` 共享接口  
 > 参考实现：OpenWrt / Linux `mt76` mac80211 驱动的 TXQ、TX/RX 数据路径和 SDIO 传输设计  
-> 当前状态：Phase 1A/1B、Phase 2（mac80211 TXQ 接入）、Phase 2B（8-MPDU 聚合）和 Phase 3.1（RX 批量提交）已实现并实机验证；A-MSDU、固件 scan 及完整 per-AC/station 队列仅完成调研/部分接入，详见第 8 节
+> 当前状态：Phase 1A/1B、Phase 2（mac80211 TXQ 接入）、Phase 2B（8-MPDU 聚合）、Phase 3.1（RX 批量提交）和 Phase 3.2（A-MSDU，CCMP/硬件 CAM 路径）已实现并实机验证；固件 scan 及完整 per-AC/station 队列仅完成调研/部分接入，详见第 8 节
 
 ---
 
@@ -413,6 +413,7 @@ struct w1_sta {
 | `fd100f1` | `wifi: batch RX delivery with ieee80211_rx_list`：RX IRQ 线程在 `local_bh_disable()+rcu_read_lock()` 下用 `ieee80211_rx_list()` 处理一批 FIFO 帧，再用 `netif_receive_skb_list()` 批量送入网络栈 | 固定 VHT-MCS4：盒子→主机 TCP ~76.6 Mbit/s、UDP ~102 Mbit/s；主机→盒子 TCP ~115 Mbit/s；主机→盒子 512 MB 54 s；`w1_health` 正常 |
 | `11cbada` | `wifi: keep BH disabled during RX list processing`：把 `netif_receive_skb_list()` 保持在 `local_bh_disable()+rcu_read_lock()` 内调用，修复高负载 TX 时 RX IRQ 线程中协议栈/定时器软中断竞争导致的 soft lockup/panic | 固定 VHT-MCS4：512 MB 盒子→主机 53 s、主机→盒子 30 s；无 soft lockup/panic，`w1_health` 正常 |
 | `5c01a14` | `wifi: fold shared SDIO status check into large FUNC4 write`：共享层对 FUNC4 FIFO 大聚合把 PMU 状态 CMD52 检查合并进同一次 `sdio_claim_host()`/BT-WiFi mutex 临界区，去掉每聚合额外一次 mutex + host claim/release | 固定 VHT-MCS4：TCP ~80.6 Mbit/s、UDP ~107 Mbit/s；上述双向 512 MB 回归通过，无 SDIO/fw_st 错误 |
+| `0ea3d22` | `wifi: enable W1 A-MSDU transmission and reception`：广告 `HT_CAP_MAX_AMSDU`、`TX_AMSDU`、`SUPPORT_FAST_XMIT`、`SUPPORTS_AMSDU_IN_AMPDU`，STA 动态 PS 标志满足 fast-xmit 条件；`sta_state` 将 A-MSDU 上限限制到 legacy W1 已验证的 3212 字节；TX/RX 帧长上限放宽到 4096；硬件 CAM 按 A-MSDU MPDU 使用单个 PN/描述符 | 固定 VHT-MCS4：TCP ~94.1 Mbit/s、UDP ~121 Mbit/s；自动速率 30 s TCP ~91.8 Mbit/s、UDP ~125 Mbit/s；512 MB 盒子→主机 45 s、主机→盒子 43 s；WPA2-CCMP 下 TX `len=3072 enc=4`、RX `len=3072 decrypt=4 mic=0 keymiss=0` |
 
 测试约束与注意事项（复现时请保持）：
 
@@ -430,8 +431,10 @@ struct w1_sta {
 
 ### 8.1 尚需后续确认/未实施项
 
+> A-MSDU 支持确认依据（实现前核对）：legacy `w1-aml/project_w1/vmac` 中 `DEFAULT_TXAMSDU_EN=1`、`WIFINET_BA_AMSDU_SUPPORTED=1`，`wifi_mac_amsdu.c` 在 host 构建 A-MSDU 子帧，`wifi_mac_xmit.c` 设置 QoS A-MSDU 位，RX `wifi_mac_amsdu_input()` 在硬件解密后拆分；legacy `assign_tx_desc_pn()` 在 `hal_txdesc.c` 按 TX descriptor/MPDU 分配一次 PN，`wifi_mac_recv.c`/CAM 不按 A-MSDU 子帧分配 PN。W1 硬件 CAM 将 A-MSDU 作为一个 MPDU 加密/解密，现有 CCMP 实测 TX `enc=4`、RX `decrypt=4` 且 0 错误，确认固件/硬件和 CAM PN 路径支持该用法。
+
 - **完整 per-AC/per-station 内部 TX 队列**：当前已接入 mac80211 TXQ 调度和背压（不再由 `.tx` 单队列直接丢帧），内部仍复用共享聚合 FIFO 按 mac80211 调度顺序取帧；多 station 公平性/AQL/airtime 细粒度控制可继续演进。
-- **A-MSDU**：`wifi/w1/vmac` 的旧配置/协议头保留 `TXAMSDU`/`QOS_CONTROL_AMSDU` 定义，但当前 mac80211 路径未广告 `TX_AMSDU/MAX_AMSDU`，也未验证 W1 硬件 CAM 对 A-MSDU 子帧 PN/加密扩展的处理；本次未启用，避免混合 A-MSDU/A-MPDU 破坏 CAM 重放计数和固件稳定性。
+- **A-MSDU 后续扩展**：已实现并验证 WPA2-CCMP 下的 TX/RX A-MSDU（上限 3212 字节，匹配 legacy W1 默认聚合上限）；硬件 CAM 把整个 A-MSDU MPDU 作为一个 MPDU 加密/解密，驱动 `assign_tx_desc_pn()` 对每个 A-MSDU MPDU 只分配一个 PN（与 legacy `assign_tx_desc_pn` 行为一致，不需要逐子帧 PN）。WEP/TKIP + A-MSDU 及更大的 7935 字节 A-MSDU 未在本轮实机验证，mac80211 RX 也会丢弃 WEP/TKIP A-MSDU，后续如有需要应单独做兼容性和长帧稳定性回归。
 - **固件 scan**：当前 SW scan 稳定；`MAC_SCAN_CMD` 未启用，固件 scan 仅对扫描耗时/功耗有价值，对连接后持续吞吐无直接收益，保持低优先级。
 - **共享层 scatter/batch**：当前 FUNC4 大聚合已直接流式写入；共享层 `hi_scat_rw()` 的多聚合提交未替换（W1 固件 TX 描述符需要严格的页/子描述符对齐，直接改写风险高），后续如实现需先补固件/硬件级回归。
 - **RX skb 池/零拷贝**：本次完成 RX 批量提交；FIFO 回绕仍需要连续 buffer 拷贝到 skb，skb 池和直接从 FIFO 构造 skb 留作后续 CPU 剖析后的优化项。
