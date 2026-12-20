@@ -410,7 +410,9 @@ struct w1_sta {
 | `67a58e4` | `wifi: report aggregate A-MPDU TX status`：按 A-MPDU 聚合组等待所有 MPDU 完成后上报一次聚合级 `TX_STAT_AMPDU`（`ampdu_len`/`ampdu_ack_len`），非 leader MPDU 保留 `TX_CTL_AMPDU` 但不重复喂给 minstrel | 512 MB 上传 65 s；`w1_health` 无 `infl` 卡死；无 incomplete aggregate 警告 |
 | `d9dea33` | `wifi: allow 8 MPDU A-MPDU aggregation`：将稳定上限从 6 提升到 8（12 实测吞吐下降，已回退） | 固定 VHT-MCS4：TCP ~80.3 Mbit/s、UDP ~103 Mbit/s；30 s TCP ~75.6 Mbit/s；512 MB 上传 62 s；自动速率 15 s TCP ~76.6 Mbit/s、UDP ~100 Mbit/s |
 | `287c24b` | `wifi: use mac80211 TXQ scheduling`：注册 `.wake_tx_queue`，`w1_tx_work()` 通过 `ieee80211_txq_schedule_start/next_txq/tx_dequeue/return_txq` 从 mac80211 per-TID/AC TXQ 取帧；在 RCU 临界区内缓存 `hw_key` 元数据到 `w1_tx_meta[]`，解决 TXQ 帧延迟解析时 key 指针生命周期问题；保留 `.tx` 给管理/控制帧 | 固定 VHT-MCS4：TCP ~78.3 Mbit/s、UDP ~100 Mbit/s；自动速率 15 s TCP ~78.8 Mbit/s、UDP ~104 Mbit/s；512 MB 上传 55 s；`w1_health` 正常 |
-| `fd100f1` | `wifi: batch RX delivery with ieee80211_rx_list`：RX IRQ 线程在 `local_bh_disable()+rcu_read_lock()` 下用 `ieee80211_rx_list()` 处理一批 FIFO 帧，退出临界区后 `netif_receive_skb_list()` 批量送入网络栈 | 固定 VHT-MCS4：盒子→主机 TCP ~76.6 Mbit/s、UDP ~102 Mbit/s；主机→盒子 TCP ~115 Mbit/s；主机→盒子 512 MB 54 s；`w1_health` 正常 |
+| `fd100f1` | `wifi: batch RX delivery with ieee80211_rx_list`：RX IRQ 线程在 `local_bh_disable()+rcu_read_lock()` 下用 `ieee80211_rx_list()` 处理一批 FIFO 帧，再用 `netif_receive_skb_list()` 批量送入网络栈 | 固定 VHT-MCS4：盒子→主机 TCP ~76.6 Mbit/s、UDP ~102 Mbit/s；主机→盒子 TCP ~115 Mbit/s；主机→盒子 512 MB 54 s；`w1_health` 正常 |
+| `11cbada` | `wifi: keep BH disabled during RX list processing`：把 `netif_receive_skb_list()` 保持在 `local_bh_disable()+rcu_read_lock()` 内调用，修复高负载 TX 时 RX IRQ 线程中协议栈/定时器软中断竞争导致的 soft lockup/panic | 固定 VHT-MCS4：512 MB 盒子→主机 53 s、主机→盒子 30 s；无 soft lockup/panic，`w1_health` 正常 |
+| `5c01a14` | `wifi: fold shared SDIO status check into large FUNC4 write`：共享层对 FUNC4 FIFO 大聚合把 PMU 状态 CMD52 检查合并进同一次 `sdio_claim_host()`/BT-WiFi mutex 临界区，去掉每聚合额外一次 mutex + host claim/release | 固定 VHT-MCS4：TCP ~80.6 Mbit/s、UDP ~107 Mbit/s；上述双向 512 MB 回归通过，无 SDIO/fw_st 错误 |
 
 测试约束与注意事项（复现时请保持）：
 
