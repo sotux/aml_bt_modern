@@ -1,6 +1,6 @@
 # W1 蓝牙固件逆向分析（`w1_bt_fw_uart.bin`）
 
-本文记录对 W1 UART 蓝牙固件 [w1_bt_fw_uart.bin](../firmware/w1_bt_fw_uart.bin) 的静态逆向结果，重点说明镜像布局、启动流程、HCI 命令分发、UART/HCI 数据通路，以及与 A2DP completion 停顿问题相关的固件侧线索。
+本文记录对 W1 UART 蓝牙固件 [w1_bt_fw_uart.bin](../../firmware/w1_bt_fw_uart.bin) 的静态逆向结果，重点说明镜像布局、启动流程、HCI 命令分发、UART/HCI 数据通路，以及与 A2DP completion 停顿问题相关的固件侧线索。
 
 > 说明：W1 固件没有符号表、字符串表或公开的芯片手册；以下结论来自反汇编与数据表交叉验证。标注为“推断”的内容需要硬件/厂商资料进一步确认。
 

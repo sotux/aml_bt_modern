@@ -27,8 +27,7 @@ wifi/w1/
     ├── w1_tx.c               # ieee80211_ops.tx -> W1 TX descriptor / A-MPDU
     ├── w1_rx.c               # SDIO RX -> ieee80211_rx_irqsafe
     ├── w1_txdesc.c           # 包含 ../vmac/wifi_hal_txdesc.c
-    ├── w1_keys.c             # set_key / CAM / 加密能力
-    └── CAPABILITY_MATRIX.md  # 能力、实机验证和限制
+    └── w1_keys.c             # set_key / CAM / 加密能力
 ```
 
 - 两个模块：`aml_sdio.ko`（共享 SDIO/PMU 层）和 `aml_w1_mac80211.ko`（mac80211 驱动）；
@@ -40,7 +39,7 @@ wifi/w1/
 
 ## 3. 能力审计结论
 
-详细能力、限制和逐项实机结果见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+详细能力、限制和逐项实机结果见 [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)。
 
 ### 3.1 实机审计结论（2026-12-19）
 
@@ -133,10 +132,10 @@ SDIO RX -> W1 RX descriptor
 
 ## 5. 实现状态与验证
 
-阶段 A–E 以及后续 VHT、LDPC/STBC 广告、硬件 CAM 和持续传输稳定性阶段（统称 Stage A–I）均已完成。详细能力矩阵和逐项实机结果见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+阶段 A–E 以及后续 VHT、LDPC/STBC 广告、硬件 CAM 和持续传输稳定性阶段（统称 Stage A–I）均已完成。详细能力矩阵和逐项实机结果见 [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)。
 
-已在 [wifi/w1/mac80211](../wifi/w1/mac80211) 创建驱动，详细能力矩阵见
-[wifi/w1/mac80211/CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+已在 [wifi/w1/mac80211](../../wifi/w1/mac80211) 创建驱动，详细能力矩阵见
+[CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)。
 
 已实现：
 

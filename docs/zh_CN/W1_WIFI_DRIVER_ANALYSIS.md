@@ -1,7 +1,7 @@
 # W1 WiFi 驱动现状详细分析（重构前基线，历史参考）
 
 > 记录日期：2026-12-18；历史标注：2026-12-20
-> **重要**：本文描述的是 **mac80211 重构前** 的旧 `vlsicomm`/vmac 驱动，相关 `vlsicomm.ko`、内嵌固件 `fucode_em4.h`、`crypto/`、`rc80211_minstrel*` 等已在 Stage E 删除。当前 W1 WiFi 实现请见 [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)；本文仅作为重构基线和历史对照保留。
+> **重要**：本文描述的是 **mac80211 重构前** 的旧 `vlsicomm`/vmac 驱动，相关 `vlsicomm.ko`、内嵌固件 `fucode_em4.h`、`crypto/`、`rc80211_minstrel*` 等已在 Stage E 删除。当前 W1 WiFi 实现请见 [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)；本文仅作为重构基线和历史对照保留。
 > 分析范围：重构前的 `aml_bt_modern/wifi/w1/`（重点 `wifi/w1/vmac`）。
 
 ---
@@ -590,7 +590,7 @@ netdev xmit
 
 ## 13. 重构前必须完成的确认项（历史清单）
 
-> 这些确认项已在后续 Stage A–I 中完成，结果见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。以下内容仅保留作为基线记录。
+> 这些确认项已在后续 Stage A–I 中完成，结果见 [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)。以下内容仅保留作为基线记录。
 
 - [ ] 在 W1 实机上确认当前 `fucode_em4.h` 对应的固件版本/下载流程可复现；
 - [ ] 确认 mac80211 最小 PoC 需要的固件命令集合（STA add/remove、channel、scan、key、TX/RX）；

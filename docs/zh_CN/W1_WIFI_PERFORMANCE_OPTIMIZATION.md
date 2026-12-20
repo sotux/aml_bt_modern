@@ -58,10 +58,10 @@ mac80211 / 网络栈
 
 主要代码位置：
 
-- [w1_tx.c](../wifi/w1/mac80211/w1_tx.c)：`w1_tx()`、`w1_tx_work()`、`w1_tx_send_frames()`、`w1_tx_complete_irq()`；
-- [w1_internal.h](../wifi/w1/mac80211/w1_internal.h)：`W1_MAX_AMPDU_FRAMES=6`、`W1_TX_MAX_INFLIGHT=16`、单 `tx_queue`/`tx_work`；
-- [w1_mac80211.c](../wifi/w1/mac80211/w1_mac80211.c)：只注册 `.tx`，没有 `.wake_tx_queue`；
-- [w1_sdio.c](../wifi/w1/mac80211/w1_sdio.c)：通过共享 `aml_sdio` 的 `w1_g_w1_hif_ops` 执行 SDIO 访问。
+- [w1_tx.c](../../wifi/w1/mac80211/w1_tx.c)：`w1_tx()`、`w1_tx_work()`、`w1_tx_send_frames()`、`w1_tx_complete_irq()`；
+- [w1_internal.h](../../wifi/w1/mac80211/w1_internal.h)：`W1_MAX_AMPDU_FRAMES=6`、`W1_TX_MAX_INFLIGHT=16`、单 `tx_queue`/`tx_work`；
+- [w1_mac80211.c](../../wifi/w1/mac80211/w1_mac80211.c)：只注册 `.tx`，没有 `.wake_tx_queue`；
+- [w1_sdio.c](../../wifi/w1/mac80211/w1_sdio.c)：通过共享 `aml_sdio` 的 `w1_g_w1_hif_ops` 执行 SDIO 访问。
 
 #### RX
 
@@ -75,7 +75,7 @@ SDIO GPIO/threaded IRQ
 
 主要代码位置：
 
-- [w1_rx.c](../wifi/w1/mac80211/w1_rx.c)：FIFO 回绕读取、per-frame skb 分配/拷贝、RX status 填充和上报。
+- [w1_rx.c](../../wifi/w1/mac80211/w1_rx.c)：FIFO 回绕读取、per-frame skb 分配/拷贝、RX status 填充和上报。
 
 ### 2.2 与 mt76 的关键差距
 

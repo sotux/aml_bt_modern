@@ -237,12 +237,12 @@ transport probe (usb/sdio/uart/pcie)
 
 ### 3.5 WiFi 驱动栈现状
 
-- **W1 WiFi**：Stage A–I mac80211 驱动位于 `wifi/w1/mac80211/`（`aml_w1_mac80211.ko`），共享 SDIO/PMU 模块位于 `wifi/w1/vmac/`（`aml_sdio.ko`）。Stage A–I 已实机验证 2.4/5 GHz HT/VHT80、硬件 CAM（WEP40/WEP104/TKIP/CCMP）、MFP 软件回退、A-MPDU/Block Ack、PS、WoWLAN/ARP agent、AP/P2P GO/monitor/Action、AP 5 GHz VHT80、TX 吞吐与持续传输/SFTP 稳定性（相关根因和 `w1_health` 诊断见 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)）。
+- **W1 WiFi**：Stage A–I mac80211 驱动位于 `wifi/w1/mac80211/`（`aml_w1_mac80211.ko`），共享 SDIO/PMU 模块位于 `wifi/w1/vmac/`（`aml_sdio.ko`）。Stage A–I 已实机验证 2.4/5 GHz HT/VHT80、硬件 CAM（WEP40/WEP104/TKIP/CCMP）、MFP 软件回退、A-MPDU/Block Ack、PS、WoWLAN/ARP agent、AP/P2P GO/monitor/Action、AP 5 GHz VHT80、TX 吞吐与持续传输/SFTP 稳定性（相关根因和 `w1_health` 诊断见 [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)）。
   - 旧 `vlsicomm` WiFi 协议栈（`wifi_mac_*.c`、`wifi_cfg80211.c`、`rc80211_minstrel*`、旧 `wifi_drv_*`/`wifi_hal.c`/`wifi_hal_cmd.c`/`wifi_hif.c`/`crypto`、Android/旧内核兼容代码和 `vmac1` hack）已在 Stage E 删除；
   - `wifi/w1/vmac/` 仅保留 `w1_sdio/w1_sdio.c`（导出 `w1_get_sdio_bus_ops()` GPL ops）、`wifi_hal_txdesc.c`、mac80211 编译所需 HAL 头文件和 RF/配置文件（约 46 个文件）；
   - `firmware/w1_wifi_fw.bin` 为 W1 WiFi 主固件（208 KiB 原始布局），驱动通过 `request_firmware("aml/w1_wifi_fw.bin")` 加载；
   - CoreELEC `package.mk` 依次构建 `aml_sdio.ko` 与 `aml_w1_mac80211.ko`，`modules-load.d` 加载 `wifi_dummy`、`aml_sdio`、`aml_w1_mac80211`；`modprobe.d` 的 `softdep aml_w1_mac80211 pre: wifi_dummy aml_sdio` 保证共享 SDIO 初始化顺序；
-  - 原先 `vlsicomm` 的 `bt_coexist`/`wifi_radio_disable`/`wifi_init_disable` 调试参数随旧栈移除；当前 W1 WiFi 能力、测试与限制见 [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+  - 原先 `vlsicomm` 的 `bt_coexist`/`wifi_radio_disable`/`wifi_init_disable` 调试参数随旧栈移除；当前 W1 WiFi 能力、测试与限制见 [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)。
 - W1 BT SDIO 上电与旧 `sdio_driver_bt/bt_hal_plateform.c` 对齐：
   - 通过 `symbol_get` 可选调用 `aml_sdio.ko` 导出的 `w1_set_wifi_bt_sdio_driver_bit()` 标记 BT alive（避免 WiFi 卸载时误注销共享 SDIO 驱动），并等待 `w1_wifi_in_insmod` 清零和 `w1_w1_sdio_after_porbe` 置位；
   - 置 `RG_BT_SDIO_PMU_HOST_REQ bit5` 后，在 `w1_aml_wifi_sdio_power_lock()` 保护下循环调用 `w1_host_wake_w1_req()`，确认 WiFi 固件处于 active 状态后再写 PMU 寄存器（旧驱动同顺序，带 5s 超时保护）；
@@ -419,7 +419,8 @@ aml_bt_modern/
 │   ├── w1_wifi_fw.bin
 │   └── btd, btiw
 ├── wifi/w1/（aml_sdio.ko + aml_w1_mac80211.ko）
-└── docs/（含 LEGACY_* 参考文档与 WiFi/固件分析文档）
+├── docs/zh_CN/（中文文档：核心文档 + LEGACY_* 参考文档 + WiFi/固件分析文档）
+└── docs/en/（`docs/zh_CN/` 的英文对应文档）
 ```
 
 ---
