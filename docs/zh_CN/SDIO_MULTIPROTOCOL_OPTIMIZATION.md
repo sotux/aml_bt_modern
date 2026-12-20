@@ -52,3 +52,4 @@ Silicon Labs `linux-sdio-driver` 的分层和总线处理有以下可借鉴点�
 | 步骤 | 状态 | 实测结果 |
 |---|---|---|
 | Step 1 | 已完成 | 机顶盒 Associate 正常；20 s 主机→盒子 TCP 199 Mbits/s，8 s 盒子→主机 TCP 224 Mbits/s；15 s 并发双向 157/94 Mbits/s、ping 120 包无丢失；20 s 主机→盒子期间 `aml_w1` IRQ 约 1.22k/s，GIC SDIO IRQ 从基线约 11.2k/s 降至约 5.06k/s，RX IRQ 共享层 host claim 由 3 次以上合并为 1 次；dmesg 无新增告警/parse reset/oops。 |
+| Step 2 | 已完成 | `w1_tx_complete_fetch()` 先读 8 字节状态头，再按 `txdoneframecounter` 增量只读取新增 `tx_status[]` 项（含环形回绕拆分读取，最多 128 项），`w1_tx_resume_sync()` 也改为只读头；单完成项 IRQ 的读取量由旧版 520 字节降为 8+4=12 字节。15 s 盒子→主机 TCP 213~216 Mbits/s（Step 1 同条件 217~219 Mbits/s，处于波动范围内），20 s 主机→盒子 TCP 197~199 Mbits/s，12 s 并发双向 155/92 Mbits/s；`w1_health` 显示 `infl` 正常回零、无卡死/漏报，dmesg 无 parse reset/oops/panic。 |

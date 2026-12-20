@@ -936,12 +936,12 @@ void w1_tx_resume_sync(struct w1_dev *w1)
 	struct hw_interface *hif = w1->hif;
 	struct tx_complete_status *txc = w1->tx_status_buf;
 
-	if (!txc || !hif)
+	if (!txc || !hif || !hif->hw_config.txcompleteaddress)
 		return;
 	hif->hif_ops.hi_read_sram((unsigned char *)txc,
 				  (unsigned char *)(SYS_TYPE)
 				  hif->hw_config.txcompleteaddress,
-				  sizeof(*txc));
+				  offsetof(struct tx_complete_status, tx_status));
 	spin_lock_bh(&w1->tx_slot_lock);
 	w1->tx_page_free = hif->hw_config.txpagenum;
 	w1->tx_inflight = 0;
@@ -982,13 +982,34 @@ void w1_tx_complete_fetch(struct w1_dev *w1)
 	struct hw_interface *hif = w1->hif;
 	struct tx_complete_status *txc = w1->tx_status_buf;
 	unsigned int txc_addr = hif->hw_config.txcompleteaddress;
+	unsigned int entry_len = sizeof(txc->tx_status[0]);
+	unsigned int start, first, pending;
 
 	if (!txc || !txc_addr)
 		return;
 
 	hif->hif_ops.hi_read_sram((unsigned char *)txc,
 				  (unsigned char *)(SYS_TYPE)txc_addr,
-				  sizeof(*txc));
+				  offsetof(struct tx_complete_status, tx_status));
+
+	pending = (u8)(txc->txdoneframecounter - w1->tx_done_counter);
+	if (!pending)
+		return;
+	if (pending > WIFI_MAX_TXFRAME)
+		pending = WIFI_MAX_TXFRAME;
+
+	start = w1->tx_done_counter % WIFI_MAX_TXFRAME;
+	first = min_t(unsigned int, pending, WIFI_MAX_TXFRAME - start);
+	hif->hif_ops.hi_read_sram((unsigned char *)&txc->tx_status[start],
+				  (unsigned char *)(SYS_TYPE)(txc_addr +
+					offsetof(struct tx_complete_status, tx_status) +
+					start * entry_len),
+				  first * entry_len);
+	if (pending > first)
+		hif->hif_ops.hi_read_sram((unsigned char *)&txc->tx_status[0],
+					  (unsigned char *)(SYS_TYPE)(txc_addr +
+						offsetof(struct tx_complete_status, tx_status)),
+					  (pending - first) * entry_len);
 }
 
 void w1_tx_complete_process(struct w1_dev *w1)
