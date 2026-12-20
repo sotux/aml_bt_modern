@@ -136,6 +136,7 @@ aml_bt_modern/
 | [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) | 故障排查 |
 | [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md) | WiFi 移植现状（W1 已移植、W2 未移植/暂不移植） |
 | [docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 架构、实现状态与验证记录 |
+| [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) | W1 WiFi 性能优化方案（对齐 mt76 TXQ/批处理/SDIO 架构） |
 | [wifi/w1/mac80211/CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md) | W1 mac80211 能力、实机验证和限制 |
 | [docs/W1_FIRMWARE_REVERSE.md](./docs/W1_FIRMWARE_REVERSE.md) | W1 蓝牙固件逆向分析 |
 | [docs/W1_WIFI_DRIVER_ANALYSIS.md](./docs/W1_WIFI_DRIVER_ANALYSIS.md) | 重构前旧 `vlsicomm` W1 WiFi 驱动基线（历史参考） |
@@ -167,6 +168,7 @@ hcitool scan
 ## 变更日志
 
 ### 2026-12-20 文档清理
+- 新增 `docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md`，规划 W1 WiFi 向 mt76 TXQ/批处理/SDIO 架构对齐的性能优化路线；
 - 删除过期的阶段/排查记录，统一 `README.md`、`docs/` 的当前实现、模块名、sysfs/字符设备、构建参数和验证状态；
 - 更正 PM 定时器、设备生命周期、平台检测、WiFi Stage 状态和 W2 WiFi 说明。
 

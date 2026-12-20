@@ -18,6 +18,7 @@
 |------|------|---------|
 | [WIFI_PORTING_STATUS.md](./WIFI_PORTING_STATUS.md) | WiFi 移植现状：W1 已移植，W2 未移植/暂不移植 | 2026-12-20 |
 | [W1_WIFI_MAC80211_PLAN.md](./W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 架构、实现状态、验证记录与剩余限制 | 2026-12-20 |
+| [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md) | W1 WiFi 性能优化方案（对齐 mt76 TXQ/批处理/SDIO 架构） | 2026-12-20 |
 | [CAPABILITY_MATRIX.md](../wifi/w1/mac80211/CAPABILITY_MATRIX.md) | W1 mac80211 已实现能力、实机验证与硬件/OS 限制 | 2026-12-19 |
 | [W1_WIFI_DRIVER_ANALYSIS.md](./W1_WIFI_DRIVER_ANALYSIS.md) | 重构前旧 W1 WiFi（vlsicomm）驱动基线分析（历史参考） | 2026-12-20 |
 | [W1_FIRMWARE_REVERSE.md](./W1_FIRMWARE_REVERSE.md) | W1 蓝牙固件逆向分析 | 2026-12-18 |
@@ -84,6 +85,7 @@ LEGACY_MODERN_MAPPING.md
 ## 文档更新历史
 
 ### 2026-12-20
+- 新增 [W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./W1_WIFI_PERFORMANCE_OPTIMIZATION.md)，按 mt76 架构规划 W1 WiFi TXQ、SDIO 热路径、completion 批处理和 RX 优化优先级；
 - 全面清理 README 与 docs 中过期的历史排障记录、旧 `vlsicomm`/`bt_coexist`/`wifi_radio_disable` 调试内容、旧镜像/未提交状态说明和陈旧阶段描述；
 - 对齐当前源码：生命周期/复位/固件、平台检测、PM 行为、模块参数默认值、W1 WiFi Stage A–I 状态、`firmware/w1_wifi_fw.bin`、`w1_health` 诊断和 `/dev/aml_thread`/`/dev/aml_zigbee` 字符设备与 sysfs 属性；
 - 将 `W1_WIFI_DRIVER_ANALYSIS.md` 明确为重构前历史基线。
