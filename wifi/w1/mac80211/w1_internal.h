@@ -25,12 +25,29 @@
 #define W1_TX_MAX_INFLIGHT		16
 #define W1_AMPDU_MINPLEN		256
 #define W1_AGGR_DELIM_SZ		4
+#define W1_MAX_TX_AGGS			32
+#define W1_NO_TX_AGG			0xff
 
 struct hw_interface;
 
 struct w1_tx_slot {
 	struct sk_buff *skb;
 	unsigned long cookie;
+	u8 agg_id;
+	u8 retry;
+	u8 ack_rssi;
+	bool used;
+	bool completed;
+	bool success;
+	bool acked;
+};
+
+struct w1_tx_agg {
+	u16 slots[W1_MAX_AMPDU_FRAMES];
+	u8 total;
+	u8 done;
+	u8 acked;
+	u8 max_retry;
 	bool used;
 };
 
@@ -72,6 +89,7 @@ struct w1_dev {
 	size_t tx_buf_size;
 
 	struct w1_tx_slot tx_slots[W1_TX_SLOTS];
+	struct w1_tx_agg tx_aggs[W1_MAX_TX_AGGS];
 	unsigned long tx_cookie;
 	struct w1_sta_entry sta_table[W1_MAX_STA];
 	struct w1_ba_entry ba_table[W1_MAX_BA_ENTRIES];

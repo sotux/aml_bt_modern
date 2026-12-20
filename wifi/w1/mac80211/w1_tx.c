@@ -243,8 +243,17 @@ static void w1_tx_assign_seq(struct w1_dev *w1, struct sk_buff *skb,
 
 static void w1_tx_free_slot(struct w1_dev *w1, int slot)
 {
-	w1->tx_slots[slot].skb = NULL;
-	w1->tx_slots[slot].used = false;
+	struct w1_tx_slot *s = &w1->tx_slots[slot];
+
+	s->skb = NULL;
+	s->cookie = 0;
+	s->agg_id = W1_NO_TX_AGG;
+	s->retry = 0;
+	s->ack_rssi = 0;
+	s->used = false;
+	s->completed = false;
+	s->success = false;
+	s->acked = false;
 }
 
 static int w1_tx_alloc_slot(struct w1_dev *w1, struct sk_buff *skb,
@@ -254,13 +263,58 @@ static int w1_tx_alloc_slot(struct w1_dev *w1, struct sk_buff *skb,
 
 	for (i = 0; i < W1_TX_SLOTS; i++) {
 		if (!w1->tx_slots[i].used) {
-			w1->tx_slots[i].used = true;
-			w1->tx_slots[i].skb = skb;
-			w1->tx_slots[i].cookie = ack_expected;
+			struct w1_tx_slot *s = &w1->tx_slots[i];
+
+			s->used = true;
+			s->skb = skb;
+			s->cookie = ack_expected;
+			s->agg_id = W1_NO_TX_AGG;
+			s->completed = false;
 			return i;
 		}
 	}
 	return -ENOSPC;
+}
+
+static void w1_tx_alloc_agg(struct w1_dev *w1, int *slots, int n)
+{
+	struct w1_tx_agg *agg;
+	int gid, i;
+
+	if (n < 2)
+		return;
+
+	for (gid = 0; gid < W1_MAX_TX_AGGS; gid++) {
+		if (!w1->tx_aggs[gid].used)
+			break;
+	}
+	if (gid == W1_MAX_TX_AGGS)
+		return;
+
+	agg = &w1->tx_aggs[gid];
+	agg->used = true;
+	agg->total = n;
+	agg->done = 0;
+	agg->acked = 0;
+	agg->max_retry = 1;
+	for (i = 0; i < n; i++) {
+		agg->slots[i] = slots[i];
+		w1->tx_slots[slots[i]].agg_id = gid;
+	}
+}
+
+static void w1_tx_abort_slots(struct w1_dev *w1, int *slots, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		u8 gid = w1->tx_slots[slots[i]].agg_id;
+
+		if (gid < W1_MAX_TX_AGGS)
+			w1->tx_aggs[gid].used = false;
+	}
+	for (i = 0; i < n; i++)
+		w1_tx_free_slot(w1, slots[i]);
 }
 
 static void w1_tx_failed(struct w1_dev *w1, struct sk_buff *skb)
@@ -462,6 +516,91 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 	return ret;
 }
 
+static void w1_tx_report_skb(struct w1_dev *w1, struct sk_buff *skb,
+			     bool success, bool acked, u8 retry, s8 ack_rssi,
+			     bool set_ampdu_status, u8 ampdu_len,
+			     u8 ampdu_ack_len)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+
+	ieee80211_tx_info_clear_status(info);
+	info->status.rates[0].count = max_t(u8, retry, 1);
+	info->status.rates[1].idx = -1;
+	info->flags &= ~(IEEE80211_TX_STAT_ACK |
+			 IEEE80211_TX_STAT_AMPDU |
+			 IEEE80211_TX_STAT_NOACK_TRANSMITTED);
+	if (success) {
+		if (acked) {
+			info->flags |= IEEE80211_TX_STAT_ACK;
+			if (ack_rssi) {
+				info->status.ack_signal = ack_rssi;
+				info->status.is_valid_ack_signal = true;
+			}
+		} else if (info->flags & IEEE80211_TX_CTL_NO_ACK) {
+			info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
+		}
+	}
+	if (set_ampdu_status) {
+		info->flags |= IEEE80211_TX_STAT_AMPDU;
+		info->status.ampdu_len = ampdu_len;
+		info->status.ampdu_ack_len = ampdu_ack_len;
+	}
+	ieee80211_tx_status_irqsafe(w1->hw, skb);
+}
+
+static void w1_tx_report_agg(struct w1_dev *w1, int gid)
+{
+	struct sk_buff *skbs[W1_MAX_AMPDU_FRAMES] = { NULL };
+	u8 retry[W1_MAX_AMPDU_FRAMES] = { 0 };
+	u8 ack_rssi[W1_MAX_AMPDU_FRAMES] = { 0 };
+	bool success[W1_MAX_AMPDU_FRAMES] = { false };
+	bool acked[W1_MAX_AMPDU_FRAMES] = { false };
+	struct w1_tx_agg *agg;
+	u8 total, acked_count, max_retry;
+	int i;
+
+	spin_lock_bh(&w1->tx_slot_lock);
+	agg = &w1->tx_aggs[gid];
+	if (!agg->used) {
+		spin_unlock_bh(&w1->tx_slot_lock);
+		return;
+	}
+	total = agg->total;
+	acked_count = agg->acked;
+	max_retry = agg->max_retry;
+	for (i = 0; i < total; i++) {
+		int sid = agg->slots[i];
+
+		if (sid >= W1_TX_SLOTS || !w1->tx_slots[sid].used ||
+		    !w1->tx_slots[sid].completed)
+			continue;
+		skbs[i] = w1->tx_slots[sid].skb;
+		success[i] = w1->tx_slots[sid].success;
+		acked[i] = w1->tx_slots[sid].acked;
+		retry[i] = w1->tx_slots[sid].retry;
+		ack_rssi[i] = w1->tx_slots[sid].ack_rssi;
+		w1_tx_free_slot(w1, sid);
+	}
+	agg->used = false;
+	spin_unlock_bh(&w1->tx_slot_lock);
+
+	for (i = 0; i < total; i++) {
+		struct sk_buff *skb = skbs[i];
+		bool leader = i == 0;
+
+		if (!skb) {
+			pr_warn_ratelimited("aml_w1: incomplete TX aggregate %d/%d\n",
+					    i, total);
+			continue;
+		}
+		w1_tx_report_skb(w1, skb, success[i],
+				 leader ? acked_count == total : acked[i],
+				 leader ? max_retry : retry[i],
+				 leader || !acked[i] ? ack_rssi[i] : 0,
+				 leader, total, acked_count);
+	}
+}
+
 static void w1_tx_work(struct work_struct *work)
 {
 	struct w1_dev *w1 = container_of(to_delayed_work(work),
@@ -572,10 +711,7 @@ static void w1_tx_work(struct work_struct *work)
 						      infos[i].ack_expected);
 
 			if (slot_id < 0) {
-				int j;
-
-				for (j = 0; j < i; j++)
-					w1_tx_free_slot(w1, slots[j]);
+				w1_tx_abort_slots(w1, slots, i);
 				spin_unlock_bh(&w1->tx_slot_lock);
 				ieee80211_queue_delayed_work(w1->hw, &w1->tx_work,
 							     msecs_to_jiffies(4));
@@ -583,6 +719,8 @@ static void w1_tx_work(struct work_struct *work)
 			}
 			slots[i] = slot_id;
 		}
+		if (ampdu)
+			w1_tx_alloc_agg(w1, slots, n);
 		w1->tx_page_free -= total_pages;
 		w1->tx_inflight += n;
 		w1->tx_wait_since = 0;
@@ -599,8 +737,7 @@ static void w1_tx_work(struct work_struct *work)
 		ret = w1_tx_send_frames(w1, frames, infos, slots, n, ampdu);
 		if (ret) {
 			spin_lock_bh(&w1->tx_slot_lock);
-			for (i = 0; i < n; i++)
-				w1_tx_free_slot(w1, slots[i]);
+			w1_tx_abort_slots(w1, slots, n);
 			w1->tx_page_free += total_pages;
 			w1->tx_inflight -= n;
 			spin_unlock_bh(&w1->tx_slot_lock);
@@ -619,11 +756,11 @@ void w1_tx_drop_queue(struct w1_dev *w1)
 		dev_kfree_skb_any(skb);
 
 	spin_lock_bh(&w1->tx_slot_lock);
+	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
 	for (i = 0; i < W1_TX_SLOTS; i++) {
 		if (w1->tx_slots[i].used) {
 			skb = w1->tx_slots[i].skb;
-			w1->tx_slots[i].used = false;
-			w1->tx_slots[i].skb = NULL;
+			w1_tx_free_slot(w1, i);
 			if (skb)
 				dev_kfree_skb_any(skb);
 		}
@@ -658,6 +795,7 @@ int w1_tx_init(struct w1_dev *w1)
 	skb_queue_head_init(&w1->tx_queue);
 	INIT_DELAYED_WORK(&w1->tx_work, w1_tx_work);
 	memset(w1->tx_slots, 0, sizeof(w1->tx_slots));
+	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
 	w1->tx_cookie = 0;
 	w1->tx_status_buf = kzalloc(1024, GFP_KERNEL);
 	if (!w1->tx_status_buf)
@@ -703,72 +841,68 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 		struct txdonestatus *status;
 		struct w1_tx_slot *slot = NULL;
 		struct sk_buff *skb = NULL;
-		unsigned long ack_expected = 0;
+		bool success = false, acked = false;
+		u8 retry = 1, ack_rssi = 0;
 		u8 id;
+		int gid = -1;
 		int i;
 
 		i = w1->tx_done_counter % WIFI_MAX_TXFRAME;
 		w1->tx_done_counter++;
 		status = &txc->tx_status[i].txstatus;
+		id = status->callbackid;
 
 		spin_lock_bh(&w1->tx_slot_lock);
-		id = status->callbackid;
-		if (id < W1_TX_SLOTS && w1->tx_slots[id].used) {
+		if (id < W1_TX_SLOTS && w1->tx_slots[id].used &&
+		    !w1->tx_slots[id].completed) {
 			slot = &w1->tx_slots[id];
-			skb = slot->skb;
-			ack_expected = slot->cookie;
-			w1_tx_free_slot(w1, id);
+			slot->completed = true;
+			slot->success =
+				status->txstatus == TX_DESCRIPTOR_STATUS_SUCCESS;
+			slot->acked = slot->success && slot->cookie;
+			slot->retry = ((status->txretrynum & 0xf) +
+				       (status->txsretrynum & 0xf)) + 1;
+			slot->ack_rssi = status->ack_rssi;
 			if (w1->tx_inflight)
 				w1->tx_inflight--;
+
+			if (slot->agg_id < W1_MAX_TX_AGGS &&
+			    w1->tx_aggs[slot->agg_id].used) {
+				struct w1_tx_agg *agg =
+					&w1->tx_aggs[slot->agg_id];
+
+				agg->done++;
+				if (slot->acked)
+					agg->acked++;
+				if (slot->retry > agg->max_retry)
+					agg->max_retry = slot->retry;
+				if (agg->done >= agg->total)
+					gid = slot->agg_id;
+			} else {
+				skb = slot->skb;
+				success = slot->success;
+				acked = slot->acked;
+				retry = slot->retry;
+				ack_rssi = slot->ack_rssi;
+				w1_tx_free_slot(w1, id);
+			}
 		}
 		spin_unlock_bh(&w1->tx_slot_lock);
 
-		if (!skb)
-			continue;
-
 		if (skb) {
 			struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-			bool acked = false;
+			bool is_ampdu =
+				!!(info->flags & IEEE80211_TX_CTL_AMPDU);
 
 			if (w1_debug)
 				pr_info("w1_tx: done id=%u status=%u retry=%u\n",
-					id, status->txstatus,
-					status->txretrynum);
-			ieee80211_tx_info_clear_status(info);
-			info->status.rates[0].count =
-				((status->txretrynum & 0xf) +
-				 (status->txsretrynum & 0xf)) + 1;
-			info->status.rates[1].idx = -1;
-			info->flags &= ~(IEEE80211_TX_STAT_ACK |
-					 IEEE80211_TX_STAT_AMPDU |
-					 IEEE80211_TX_STAT_NOACK_TRANSMITTED);
-			if (status->txstatus == TX_DESCRIPTOR_STATUS_SUCCESS) {
-				if (ack_expected) {
-					acked = true;
-					info->flags |= IEEE80211_TX_STAT_ACK;
-					if (status->ack_rssi) {
-						info->status.ack_signal =
-							(s8)status->ack_rssi;
-						info->status.is_valid_ack_signal =
-							true;
-					}
-				} else if (info->flags & IEEE80211_TX_CTL_NO_ACK) {
-					info->flags |=
-						IEEE80211_TX_STAT_NOACK_TRANSMITTED;
-				}
-			}
-			if (info->flags & IEEE80211_TX_CTL_AMPDU) {
-				/* Firmware reports every MPDU of an A-MPDU
-				 * separately.  Minstrel ignores aggregated TX
-				 * status unless TX_STAT_AMPDU is set.
-				 */
-				info->flags |= IEEE80211_TX_STAT_AMPDU;
-				info->status.ampdu_len = 1;
-				info->status.ampdu_ack_len = acked ? 1 : 0;
-			}
-
-			ieee80211_tx_status_irqsafe(w1->hw, skb);
+					id, status->txstatus, retry);
+			w1_tx_report_skb(w1, skb, success, acked, retry,
+					 ack_rssi, is_ampdu, 1,
+					 acked ? 1 : 0);
 		}
+		if (gid >= 0)
+			w1_tx_report_agg(w1, gid);
 	}
 	}
 
