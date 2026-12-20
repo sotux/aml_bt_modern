@@ -206,16 +206,15 @@ static void w1_rx_copy_frame(struct sk_buff *skb, const u8 *ring,
 		skb_put_data(skb, ring, len - first);
 }
 
-void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
+void w1_rx_copy_irq(struct w1_dev *w1, unsigned int fw_ptr)
 {
 	struct hw_interface *hif = w1->hif;
 	struct rx_share_fifo_ctrl *fifo = &hif->rx_fifo;
-	LIST_HEAD(rx_list);
 	u32 rxmax = hif->hw_config.rxpagenum * PAGE_LEN;
 	u32 rx_fw_bytes = fw_ptr * 4;
 	u32 rx_total_len;
 	u32 remain;
-	u32 fdh, fdt;
+	u32 fdt;
 
 	if (!w1->rx_buf || !rxmax)
 		return;
@@ -261,6 +260,17 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 		remain -= read_len;
 	}
 	fifo->FDT = fdt;
+}
+
+void w1_rx_process(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	struct rx_share_fifo_ctrl *fifo = &hif->rx_fifo;
+	LIST_HEAD(rx_list);
+	u32 fdh, fdt;
+
+	if (!w1->rx_buf || fifo->FDH == fifo->FDT)
+		return;
 
 	fdh = fifo->FDH;
 	fdt = fifo->FDT;
@@ -324,6 +334,11 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 	local_bh_enable();
 }
 
+void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
+{
+	w1_rx_copy_irq(w1, fw_ptr);
+	w1_rx_process(w1);
+}
 void w1_rx_flush(struct w1_dev *w1)
 {
 	if (w1->hif)

@@ -977,7 +977,7 @@ void w1_tx_deinit(struct w1_dev *w1)
 	w1->tx_buf_size = 0;
 }
 
-void w1_tx_complete_irq(struct w1_dev *w1)
+void w1_tx_complete_fetch(struct w1_dev *w1)
 {
 	struct hw_interface *hif = w1->hif;
 	struct tx_complete_status *txc = w1->tx_status_buf;
@@ -989,6 +989,16 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 	hif->hif_ops.hi_read_sram((unsigned char *)txc,
 				  (unsigned char *)(SYS_TYPE)txc_addr,
 				  sizeof(*txc));
+}
+
+void w1_tx_complete_process(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	struct tx_complete_status *txc = w1->tx_status_buf;
+	unsigned int txc_addr = hif->hw_config.txcompleteaddress;
+
+	if (!txc || !txc_addr)
+		return;
 
 	spin_lock_bh(&w1->tx_slot_lock);
 	w1->tx_page_free += (txc->txpagecounter -
@@ -1078,6 +1088,12 @@ void w1_tx_complete_irq(struct w1_dev *w1)
 		cancel_delayed_work(&w1->tx_work);
 		ieee80211_queue_delayed_work(w1->hw, &w1->tx_work, 0);
 	}
+}
+
+void w1_tx_complete_irq(struct w1_dev *w1)
+{
+	w1_tx_complete_fetch(w1);
+	w1_tx_complete_process(w1);
 }
 
 void w1_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,

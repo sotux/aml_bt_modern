@@ -46,3 +46,9 @@ Each step is committed and pushed only after an on-box stability regression (bid
 - The owner sentinel lets only the **current task** skip repeated claims; other tasks still take the full locks and `sdio_claim_host()` to serialize bus access.
 - All batch operations have a finite budget; no protocol-stack parsing or unbounded loops run in the interrupt thread.
 - Every step keeps the previous commit as a rollback point; if throughput regresses or stability issues appear, revert that step while keeping earlier verified state.
+
+## 5. Implementation Log
+
+| Step | Status | Measured Result |
+|---|---|---|
+| Step 1 | Done | Box associates normally; 20 s host→box TCP 199 Mbits/s, 8 s box→host TCP 224 Mbits/s; 15 s concurrent bidirectional 157/94 Mbits/s, 120 pings with no loss; during 20 s host→box, `aml_w1` IRQ ~1.22k/s and GIC SDIO IRQ dropped from ~11.2k/s baseline to ~5.06k/s; shared-layer host claims per RX IRQ reduced from 3+ to 1; no new dmesg warnings/parse reset/oops. |

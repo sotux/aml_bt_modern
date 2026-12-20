@@ -1,5 +1,6 @@
 #include "w1_sdio.h"
 #include <linux/mutex.h>
+#include <linux/sched.h>
 
 #include "chip_pmu_reg.h"
 #include "chip_intf_reg.h"
@@ -36,6 +37,20 @@ static DEFINE_MUTEX(wifi_bt_sdio_mutex);
 /* protect cmd53 and host sleep request */
 static DEFINE_MUTEX(wifi_sdio_power_mutex);
 
+/*
+ * Bus-owner scope modeled after the Silicon Labs SDIO host-claim pattern.
+ * The owner task may issue multiple SDIO transfers while holding the power
+ * mutex, BT/WiFi mutex and sdio_claim_host() once; other tasks still take
+ * the full locks/claim and therefore serialize behind the owner.
+ */
+static struct task_struct *aml_w1_sdio_bus_owner;
+static struct sdio_func *aml_w1_sdio_bus_claim_func;
+
+static bool aml_w1_sdio_bus_owned_by_current(void)
+{
+    return READ_ONCE(aml_w1_sdio_bus_owner) == current;
+}
+
 #define SDIO_DMA_BUF_SIZE    PAGE_SIZE
 static void *sdio_dma_buf[SDIO_MAX_FUNCS];
 
@@ -58,6 +73,44 @@ static struct sdio_func *aml_priv_to_func(int func_n)
 {
     ASSERT(func_n >= 0 &&  func_n < SDIO_FUNCNUM_MAX);
     return w1_g_w1_hwif_sdio.sdio_func_if[func_n];
+}
+
+static int aml_w1_sdio_bus_claim(void)
+{
+    struct sdio_func *func = aml_priv_to_func(SDIO_FUNC1);
+
+    if (!func || !func->card || func->num != SDIO_FUNC1)
+        return -1;
+    if (aml_w1_sdio_bus_owned_by_current())
+        return -1;
+
+    w1_aml_wifi_sdio_power_lock();
+    if (w1_host_wake_w1_req && w1_host_wake_w1_req() == 0) {
+        w1_aml_wifi_sdio_power_unlock();
+        ERROR_DEBUG_OUT("aml_w1_sdio_bus_claim, host wake w1 fail\n");
+        return -1;
+    }
+    AML_W1_BT_WIFI_MUTEX_ON();
+    sdio_claim_host(func);
+    WRITE_ONCE(aml_w1_sdio_bus_claim_func, func);
+    WRITE_ONCE(aml_w1_sdio_bus_owner, current);
+    return 0;
+}
+
+static void aml_w1_sdio_bus_release(void)
+{
+    struct sdio_func *func;
+
+    if (!aml_w1_sdio_bus_owned_by_current())
+        return;
+
+    func = READ_ONCE(aml_w1_sdio_bus_claim_func);
+    WRITE_ONCE(aml_w1_sdio_bus_owner, NULL);
+    WRITE_ONCE(aml_w1_sdio_bus_claim_func, NULL);
+    if (func)
+        sdio_release_host(func);
+    AML_W1_BT_WIFI_MUTEX_OFF();
+    w1_aml_wifi_sdio_power_unlock();
 }
 
 static void aml_w1_sdio_sync_bt_func(struct sdio_func *func)
@@ -204,6 +257,7 @@ static int _aml_w1_sdio_request_byte(unsigned char func_num,
     struct sdio_func * func = aml_priv_to_func(func_num);
     unsigned char *kmalloc_buf = NULL;
     unsigned char len = sizeof(unsigned char);
+    bool owned;
 
 #if defined(DBG_PRINT_COST_TIME)
     struct timespec now, before;
@@ -216,10 +270,14 @@ static int _aml_w1_sdio_request_byte(unsigned char func_num,
         return SDIOH_API_RC_FAIL;
     }
 
-    AML_W1_BT_WIFI_MUTEX_ON();
+    owned = aml_w1_sdio_bus_owned_by_current();
 
-    /* Claim host controller */
-    sdio_claim_host(func);
+    if (!owned) {
+        AML_W1_BT_WIFI_MUTEX_ON();
+
+        /* Claim host controller */
+        sdio_claim_host(func);
+    }
     kmalloc_buf = sdio_dma_buf[func_num];
     memcpy(kmalloc_buf, byte, len);
 
@@ -233,7 +291,8 @@ static int _aml_w1_sdio_request_byte(unsigned char func_num,
     }
 
     /* Release host controller */
-    sdio_release_host(func);
+    if (!owned)
+        sdio_release_host(func);
 
 #if defined(DBG_PRINT_COST_TIME)
     getnstimeofday(&now);
@@ -242,7 +301,8 @@ static int _aml_w1_sdio_request_byte(unsigned char func_num,
         now.tv_sec-before.tv_sec, now.tv_nsec/1000 - before.tv_nsec/1000);
 #endif /* End of DBG_PRINT_COST_TIME */
 
-    AML_W1_BT_WIFI_MUTEX_OFF();
+    if (!owned)
+        AML_W1_BT_WIFI_MUTEX_OFF();
     return (err_ret == 0) ? SDIOH_API_RC_SUCCESS : SDIOH_API_RC_FAIL;
 }
 
@@ -352,6 +412,7 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
     int result;
     struct sdio_func * func = aml_priv_to_func(func_num);
     bool need_free_buf = false;
+    bool owned, claimed_here = false;
 
     ASSERT(func_num != SDIO_FUNC0);
     if (!func || !func->card || func->num != func_num) {
@@ -378,25 +439,27 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
         }
     }
 
+    owned = aml_w1_sdio_bus_owned_by_current();
+    if (!owned) {
+        w1_aml_wifi_sdio_power_lock();
 
-    w1_aml_wifi_sdio_power_lock();
-
-    if (w1_host_wake_w1_req != NULL)
-    {
-        if (w1_host_wake_w1_req() == 0)
-        {
+        if (w1_host_wake_w1_req != NULL) {
+            if (w1_host_wake_w1_req() == 0) {
+                w1_aml_wifi_sdio_power_unlock();
+                ERROR_DEBUG_OUT("aml_w1_sdio_bottom_read, host wake w1 fail\n");
+                return -1;
+            }
+        }
+        if (aml_w1_sdio_check_alive()) {
             w1_aml_wifi_sdio_power_unlock();
-            ERROR_DEBUG_OUT("aml_w1_sdio_bottom_read, host wake w1 fail\n");
             return -1;
         }
-    }
-    if (aml_w1_sdio_check_alive()) {
-        w1_aml_wifi_sdio_power_unlock();
+        AML_W1_BT_WIFI_MUTEX_ON();
+        sdio_claim_host(func);
+        claimed_here = true;
+    } else if (aml_w1_sdio_check_alive()) {
         return -1;
     }
-    AML_W1_BT_WIFI_MUTEX_ON();
-
-    sdio_claim_host(func);
 
     /* read block mode */
     if (func_num != SDIO_FUNC6)
@@ -405,7 +468,6 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
 
         if (incr_addr == SDIO_OPMODE_INCREMENT)
         {
-            struct sdio_func * func = aml_priv_to_func(func_num);
             align_len = sdio_align_size(func, len);
         }
         else
@@ -426,11 +488,11 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
     if (kmalloc_buf == NULL)
     {
         ERROR_DEBUG_OUT("kmalloc buf fail\n");
-
-        sdio_release_host(func);
-
-        AML_W1_BT_WIFI_MUTEX_OFF();
-        w1_aml_wifi_sdio_power_unlock();
+        if (claimed_here) {
+            sdio_release_host(func);
+            AML_W1_BT_WIFI_MUTEX_OFF();
+            w1_aml_wifi_sdio_power_unlock();
+        }
         return SDIOH_API_RC_FAIL;
     }
 
@@ -443,13 +505,13 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
             kfree(kmalloc_buf);
     }
 
-    sdio_release_host(func);
-
-    AML_W1_BT_WIFI_MUTEX_OFF();
-    w1_aml_wifi_sdio_power_unlock();
+    if (claimed_here) {
+        sdio_release_host(func);
+        AML_W1_BT_WIFI_MUTEX_OFF();
+        w1_aml_wifi_sdio_power_unlock();
+    }
     return result;
 }
-
 
 static int aml_w1_sdio_check_fw_status_locked(void)
 {
@@ -480,7 +542,14 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
     int result;
     struct sdio_func * func = aml_priv_to_func(func_num);
     size_t sdio_aligned_len;
-    bool direct = false;
+    bool owned, claimed_here = false;
+    bool large_fixed;
+
+    ASSERT(func_num != SDIO_FUNC0);
+    if (!func || !func->card || func->num != func_num) {
+        ERROR_DEBUG_OUT("%s invalid sdio func:%u func=%p\n", __func__, func_num, func);
+        return SDIOH_API_RC_FAIL;
+    }
 
     if (!w1_wifi_sdio_access) {
         if (func_num == SDIO_FUNC5) {
@@ -501,85 +570,80 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
         }
     }
 
-    w1_aml_wifi_sdio_power_lock();
-    ASSERT(func_num != SDIO_FUNC0);
-    if (!func || !func->card || func->num != func_num) {
-        w1_aml_wifi_sdio_power_unlock();
-        ERROR_DEBUG_OUT("%s invalid sdio func:%u func=%p\n", __func__, func_num, func);
-        return SDIOH_API_RC_FAIL;
-    }
+    large_fixed = (func_num == SDIO_FUNC4 && incr_addr == SDIO_OPMODE_FIXED &&
+                   len > SDIO_DMA_BUF_SIZE);
+    owned = aml_w1_sdio_bus_owned_by_current();
 
-    if (w1_host_wake_w1_req != NULL)
-    {
-        if (w1_host_wake_w1_req() == 0)
-        {
+    if (!owned) {
+        w1_aml_wifi_sdio_power_lock();
+
+        if (w1_host_wake_w1_req != NULL) {
+            if (w1_host_wake_w1_req() == 0) {
+                w1_aml_wifi_sdio_power_unlock();
+                ERROR_DEBUG_OUT("aml_w1_sdio_bottom_write, host wake w1 fail\n");
+                return -1;
+            }
+        }
+
+        if (!large_fixed && aml_w1_sdio_check_alive()) {
             w1_aml_wifi_sdio_power_unlock();
-            ERROR_DEBUG_OUT("aml_w1_sdio_bottom_write, host wake w1 fail\n");
             return -1;
         }
-    }
 
-    if (func_num == SDIO_FUNC4 && incr_addr == SDIO_OPMODE_FIXED &&
-        len > SDIO_DMA_BUF_SIZE) {
         AML_W1_BT_WIFI_MUTEX_ON();
         sdio_claim_host(func);
+        claimed_here = true;
+    }
+
+    if (large_fixed) {
         if (aml_w1_sdio_check_fw_status_locked()) {
-            sdio_release_host(func);
-            AML_W1_BT_WIFI_MUTEX_OFF();
-            w1_aml_wifi_sdio_power_unlock();
+            if (claimed_here) {
+                sdio_release_host(func);
+                AML_W1_BT_WIFI_MUTEX_OFF();
+                w1_aml_wifi_sdio_power_unlock();
+            }
             return -1;
         }
         result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_WRITE,
                                              addr, buf, len);
-        sdio_release_host(func);
-        AML_W1_BT_WIFI_MUTEX_OFF();
-        w1_aml_wifi_sdio_power_unlock();
-        return result;
-    }
-
-    if (aml_w1_sdio_check_alive()) {
-        w1_aml_wifi_sdio_power_unlock();
-        return -1;
-    }
-
-    AML_W1_BT_WIFI_MUTEX_ON();
-    sdio_claim_host(func);
-
-    sdio_aligned_len = aml_w1_sdio_align_size(func, len, SDIO_WRITE, incr_addr);
-
-    /*
-     * Large WiFi TX aggregates are streamed to FUNC4 as a FIFO without SDIO
-     * block alignment.  sdio_writesb() can DMA the caller's buffer directly;
-     * avoid the per-aggregate GFP_DMA allocation and full-frame copy that
-     * the old bounce-buffer path performed for every >4K aggregate.
-     */
-    if (func_num == SDIO_FUNC4 && incr_addr == SDIO_OPMODE_FIXED &&
-        sdio_aligned_len > SDIO_DMA_BUF_SIZE) {
-        direct = true;
-    } else if (sdio_aligned_len > SDIO_DMA_BUF_SIZE) {
-        kmalloc_buf = kzalloc(sdio_aligned_len, GFP_DMA);
-        if (!kmalloc_buf) {
-            ERROR_DEBUG_OUT("kmalloc buf fail\n");
+        if (claimed_here) {
             sdio_release_host(func);
             AML_W1_BT_WIFI_MUTEX_OFF();
             w1_aml_wifi_sdio_power_unlock();
+        }
+        return result;
+    } else if (owned && aml_w1_sdio_check_alive()) {
+        return -1;
+    }
+
+    sdio_aligned_len = aml_w1_sdio_align_size(func, len, SDIO_WRITE, incr_addr);
+
+    if (sdio_aligned_len > SDIO_DMA_BUF_SIZE) {
+        kmalloc_buf = kzalloc(sdio_aligned_len, GFP_DMA);
+        if (!kmalloc_buf) {
+            ERROR_DEBUG_OUT("kmalloc buf fail\n");
+            if (claimed_here) {
+                sdio_release_host(func);
+                AML_W1_BT_WIFI_MUTEX_OFF();
+                w1_aml_wifi_sdio_power_unlock();
+            }
             return SDIOH_API_RC_FAIL;
         }
     } else {
         kmalloc_buf = sdio_dma_buf[func_num];
     }
-    if (!direct)
-        memcpy(kmalloc_buf, buf, len);
+    memcpy(kmalloc_buf, buf, len);
 
     result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_WRITE, addr,
-                                         direct ? buf : kmalloc_buf, len);
-    if (!direct && sdio_aligned_len > SDIO_DMA_BUF_SIZE)
+                                         kmalloc_buf, len);
+    if (sdio_aligned_len > SDIO_DMA_BUF_SIZE)
         kfree(kmalloc_buf);
 
-    sdio_release_host(func);
-
-    AML_W1_BT_WIFI_MUTEX_OFF();
-    w1_aml_wifi_sdio_power_unlock();
+    if (claimed_here) {
+        sdio_release_host(func);
+        AML_W1_BT_WIFI_MUTEX_OFF();
+        w1_aml_wifi_sdio_power_unlock();
+    }
     return result;
 }
 
@@ -963,6 +1027,8 @@ static void aml_w1_sdio_init_ops(void)
     ops->bt_hi_write_word = aml_w1_bt_hi_write_word;
     ops->bt_hi_read_word = aml_w1_bt_hi_read_word;
     ops->hif_suspend = aml_w1_sdio_suspend;
+    ops->hi_bus_claim = aml_w1_sdio_bus_claim;
+    ops->hi_bus_release = aml_w1_sdio_bus_release;
 
     //ops->hif_get_sts = hif_get_sts;
     //ops->hif_pt_rx_start = hif_pt_rx_start;

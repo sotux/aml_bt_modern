@@ -111,9 +111,16 @@ static irqreturn_t w1_irq_thread(int irq, void *data)
 	struct w1_dev *w1 = data;
 	struct hw_interface *hif = w1->hif;
 	unsigned int status;
+	bool bus_claimed = false;
+	bool rx_copied = false;
+	bool tx_fetched = false;
+	bool fw_event = false;
 
 	if (!READ_ONCE(w1->device_started))
 		return IRQ_HANDLED;
+
+	if (hif->hif_ops.hi_bus_claim && !hif->hif_ops.hi_bus_claim())
+		bus_claimed = true;
 
 	status = hif->hif_ops.hi_read_word(RG_WIFI_IF_HOST_IRQ_ST);
 	if (w1_health) {
@@ -147,29 +154,46 @@ static irqreturn_t w1_irq_thread(int irq, void *data)
 				w1->rx_pool_fallback);
 		}
 	}
-	if (!status)
-		goto clear;
 
-	if (status & GOTO_WAKEUP_VID0) {
-		if (w1->fw_ps_status == HAL_FW_IN_SLEEP)
-			w1->fw_ps_status = HAL_FW_IN_AWAKE;
+	if (status) {
+		if (status & GOTO_WAKEUP_VID0) {
+			if (w1->fw_ps_status == HAL_FW_IN_SLEEP)
+				w1->fw_ps_status = HAL_FW_IN_AWAKE;
+		}
+
+		if (status & RX_OK) {
+			w1_rx_copy_irq(w1,
+				       (status & FW_RX_PTR_MASK) >>
+				       FW_RX_PTR_OFFSET);
+			rx_copied = true;
+		}
+
+		if (status & TX_OK) {
+			w1_tx_complete_fetch(w1);
+			tx_fetched = true;
+		}
+
+		if (status & FW_EVENT)
+			fw_event = true;
+
+		if (status & (TX_ERROR_IRQ | RX_ERROR_IRQ))
+			pr_warn_ratelimited("aml_w1: irq error status=0x%08x\n",
+					    status);
 	}
 
-	if (status & RX_OK)
-		w1_rx_irq(w1, (status & FW_RX_PTR_MASK) >> FW_RX_PTR_OFFSET);
-
-	if (status & TX_OK)
-		w1_tx_complete_irq(w1);
-
-	if (status & FW_EVENT)
-		w1_fw_event_process(w1);
-
-	if (status & (TX_ERROR_IRQ | RX_ERROR_IRQ))
-		pr_warn_ratelimited("aml_w1: irq error status=0x%08x\n", status);
-
-clear:
 	/* RG_WIFI_IF_HOST_IRQ_ST is read-clear; BIT(31) re-enables host IRQ. */
 	hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_CLR, SDIO_FW2HOST_EN);
+
+	if (bus_claimed)
+		hif->hif_ops.hi_bus_release();
+
+	if (fw_event)
+		w1_fw_event_process(w1);
+	if (rx_copied)
+		w1_rx_process(w1);
+	if (tx_fetched)
+		w1_tx_complete_process(w1);
+
 	return IRQ_HANDLED;
 }
 

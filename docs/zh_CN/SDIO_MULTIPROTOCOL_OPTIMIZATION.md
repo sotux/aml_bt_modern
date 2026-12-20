@@ -46,3 +46,9 @@ Silicon Labs `linux-sdio-driver` 的分层和总线处理有以下可借鉴点�
 - 属主哨兵只允许**当前任务**跳过重复 claim；其他任务仍必须经过完整锁和 `sdio_claim_host()`，避免并发访问总线。
 - 任何批量操作都设置有限预算，不在中断线程内做协议栈解析或长循环。
 - 每个步骤保留前一提交作为回退点；若吞吐退化/出现稳定性问题，回退该步骤并保留已验证的中间状态。
+
+## 5. 实施记录
+
+| 步骤 | 状态 | 实测结果 |
+|---|---|---|
+| Step 1 | 已完成 | 机顶盒 Associate 正常；20 s 主机→盒子 TCP 199 Mbits/s，8 s 盒子→主机 TCP 224 Mbits/s；15 s 并发双向 157/94 Mbits/s、ping 120 包无丢失；20 s 主机→盒子期间 `aml_w1` IRQ 约 1.22k/s，GIC SDIO IRQ 从基线约 11.2k/s 降至约 5.06k/s，RX IRQ 共享层 host claim 由 3 次以上合并为 1 次；dmesg 无新增告警/parse reset/oops。 |

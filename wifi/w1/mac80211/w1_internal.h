@@ -246,12 +246,16 @@ void w1_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
 	   struct sk_buff *skb);
 void w1_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
 void w1_tx_complete_irq(struct w1_dev *w1);
+void w1_tx_complete_fetch(struct w1_dev *w1);
+void w1_tx_complete_process(struct w1_dev *w1);
 void w1_tx_drop_queue(struct w1_dev *w1);
 void w1_tx_resume_sync(struct w1_dev *w1);
 
 void w1_rx_init(struct w1_dev *w1);
 void w1_rx_deinit(struct w1_dev *w1);
 void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr);
+void w1_rx_copy_irq(struct w1_dev *w1, unsigned int fw_ptr);
+void w1_rx_process(struct w1_dev *w1);
 void w1_rx_flush(struct w1_dev *w1);
 
 unsigned int w1_sdio_rx_align(unsigned int len);

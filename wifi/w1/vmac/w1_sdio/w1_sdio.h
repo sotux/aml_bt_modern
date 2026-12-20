@@ -181,6 +181,10 @@ struct amlw1_hif_ops {
     void (*hif_pt_rx_stop)(void);
 
     int (*hif_suspend)(unsigned int suspend_enable);
+
+    /* Optional shared-bus owner scope used by the IRQ hot path. */
+    int (*hi_bus_claim)(void);
+    void (*hi_bus_release)(void);
 };
 
 void w1_aml_wifi_sdio_power_lock(void);
