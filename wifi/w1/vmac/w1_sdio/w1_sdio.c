@@ -309,6 +309,42 @@ static int _aml_w1_sdio_request_buffer(unsigned char func_num,
 
 unsigned char aml_w1_sdio_bottom_read8(unsigned char  func_num, int addr);
 
+#define AML_W1_PMU_CHECK_INTERVAL (HZ / 2)
+
+/*
+ * The PMU-status check was added to fail fast on a powered-off W1, but doing
+ * a CMD52 + host claim before every SDIO transfer adds an extra SDIO command
+ * to every RX IRQ and small TX frame.  Cache a successful check briefly and
+ * refresh it periodically so a dead chip still fails fast without paying two
+ * extra SDIO commands per hot-path transfer.
+ */
+static int aml_w1_sdio_check_alive(void)
+{
+    static bool checked;
+    static bool alive = true;
+    static unsigned long next_check;
+    unsigned char fw_st;
+
+    if (checked && time_before(jiffies, next_check))
+        return alive ? 0 : -1;
+
+    fw_st = aml_w1_sdio_bottom_read8(SDIO_FUNC1, 0x23c) & 0xF;
+    checked = true;
+    next_check = jiffies + AML_W1_PMU_CHECK_INTERVAL;
+
+    if (fw_st == 0xF) {
+        alive = false;
+        ERROR_DEBUG_OUT("aml_w1_sdio: W1 chip not responding (fw_st 0x%x)\n",
+                        fw_st);
+        return -1;
+    }
+
+    alive = true;
+    if (fw_st != 6)
+        pr_err_ratelimited("aml_w1_sdio: BUG! fw_st %x\n", fw_st);
+    return 0;
+}
+
 //cmd53
 static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, size_t len, int incr_addr)
 {
@@ -354,24 +390,9 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
             return -1;
         }
     }
-    {
-        unsigned char fw_st = aml_w1_sdio_bottom_read8(SDIO_FUNC1, 0x23c) & 0xF;
-        /*
-         * fw_st == 0xF: the PMU status register read back all ones, i.e. the
-         * W1 chip has no power / does not answer at all.  The original code
-         * only printed a warning and issued the transfer anyway, so on a
-         * powered-off chip every access turned into a CMD52/CMD53 timeout
-         * (-110) and the driver kept hammering the bus and the kernel log.
-         * A transfer can only fail in that state, so fail fast instead.
-         */
-        if (fw_st == 0xF) {
-            w1_aml_wifi_sdio_power_unlock();
-            ERROR_DEBUG_OUT("aml_w1_sdio_bottom_read, W1 chip not responding (fw_st 0x%x), func_num %x, addr %x\n",
-                            fw_st, func_num, addr);
-            return -1;
-        } else if (fw_st != 6) {
-            pr_err_ratelimited("%s:%d, BUG! fw_st %x, func_num %x, addr %x \n", __func__, __LINE__, fw_st, func_num, addr);
-        }
+    if (aml_w1_sdio_check_alive()) {
+        w1_aml_wifi_sdio_power_unlock();
+        return -1;
     }
     AML_W1_BT_WIFI_MUTEX_ON();
 
@@ -516,24 +537,9 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
         return result;
     }
 
-    {
-        unsigned char fw_st = aml_w1_sdio_bottom_read8(SDIO_FUNC1, 0x23c) & 0xF;
-        /*
-         * fw_st == 0xF: the PMU status register read back all ones, i.e. the
-         * W1 chip has no power / does not answer at all.  The original code
-         * only printed a warning and issued the transfer anyway, so on a
-         * powered-off chip every access turned into a CMD52/CMD53 timeout
-         * (-110) and the driver kept hammering the bus and the kernel log.
-         * A transfer can only fail in that state, so fail fast instead.
-         */
-        if (fw_st == 0xF) {
-            w1_aml_wifi_sdio_power_unlock();
-            ERROR_DEBUG_OUT("aml_w1_sdio_bottom_write, W1 chip not responding (fw_st 0x%x), func_num %x, addr %x\n",
-                            fw_st, func_num, addr);
-            return -1;
-        } else if (fw_st != 6) {
-            pr_err_ratelimited("%s:%d, BUG! fw_st %x, func_num %x, addr %x \n", __func__, __LINE__, fw_st, func_num, addr);
-        }
+    if (aml_w1_sdio_check_alive()) {
+        w1_aml_wifi_sdio_power_unlock();
+        return -1;
     }
 
     AML_W1_BT_WIFI_MUTEX_ON();
