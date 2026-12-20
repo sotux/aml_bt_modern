@@ -21,7 +21,7 @@
 #define W1_MAX_STA			32
 #define W1_MAX_KEYS			48
 #define W1_MAX_BA_ENTRIES		64
-#define W1_MAX_AMPDU_FRAMES		6
+#define W1_MAX_AMPDU_FRAMES		8
 #define W1_TX_MAX_INFLIGHT		16
 #define W1_AMPDU_MINPLEN		256
 #define W1_AGGR_DELIM_SZ		4
