@@ -29,6 +29,13 @@ unsigned int w1_health;
 module_param(w1_health, uint, 0644);
 MODULE_PARM_DESC(w1_health, "Periodic W1 IRQ/TX/RX health logging");
 
+/*
+ * The W1 RX ring is 224 * 512 = 112 KiB. Advertise 64 KiB A-MPDU
+ * (HT factor 3 / VHT exponent 3) so AP downlink is not capped at 8 KiB;
+ * 128 KiB was tested and regressed due to RX ring pressure.
+ */
+#define W1_VHT_MAX_AMPDU_EXP	3
+
 static struct ieee80211_channel w1_2ghz_channels[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1, .max_power = 20 },
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2, .max_power = 20 },
@@ -106,7 +113,7 @@ static struct ieee80211_supported_band w1_band_2ghz = {
 		       IEEE80211_HT_CAP_LDPC_CODING |
 		       IEEE80211_HT_CAP_MAX_AMSDU |
 		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
-		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
+		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
 		.mcs = {
 			.rx_mask = { 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -117,6 +124,8 @@ static struct ieee80211_supported_band w1_band_2ghz = {
 	.vht_cap = {
 		.vht_supported = true,
 		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
+		       (W1_VHT_MAX_AMPDU_EXP <<
+			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT) |
 		       IEEE80211_VHT_CAP_RXLDPC |
 		       IEEE80211_VHT_CAP_SHORT_GI_80 |
 		       IEEE80211_VHT_CAP_RXSTBC_1,
@@ -143,7 +152,7 @@ static struct ieee80211_supported_band w1_band_5ghz = {
 		       IEEE80211_HT_CAP_LDPC_CODING |
 		       IEEE80211_HT_CAP_MAX_AMSDU |
 		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
-		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
+		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
 		.mcs = {
 			.rx_mask = { 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -154,6 +163,8 @@ static struct ieee80211_supported_band w1_band_5ghz = {
 	.vht_cap = {
 		.vht_supported = true,
 		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
+		       (W1_VHT_MAX_AMPDU_EXP <<
+			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT) |
 		       IEEE80211_VHT_CAP_RXLDPC |
 		       IEEE80211_VHT_CAP_SHORT_GI_80 |
 		       IEEE80211_VHT_CAP_RXSTBC_1,
