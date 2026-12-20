@@ -203,7 +203,7 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 	u16 fc;
 	bool is_mgmt, is_data, is_qos;
 
-	if (frame_len < 10 || frame_len > 2304 + 64)
+	if (frame_len < 10 || frame_len > W1_MAX_TX_FRAME_LEN)
 		return -EINVAL;
 
 	fc = get_unaligned_le16(skb->data);

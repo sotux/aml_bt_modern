@@ -28,6 +28,9 @@
 #define W1_MAX_TX_AGGS			32
 #define W1_NO_TX_AGG			0xff
 #define W1_TX_META_SLOTS		256
+/* Legacy W1 A-MSDU aggregation cap; keeps 8-MPDU aggregate length in u16. */
+#define W1_MAX_AMSDU_LEN		3212
+#define W1_MAX_TX_FRAME_LEN		4096
 
 struct hw_interface;
 

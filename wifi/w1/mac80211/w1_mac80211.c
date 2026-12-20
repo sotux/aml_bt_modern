@@ -104,6 +104,7 @@ static struct ieee80211_supported_band w1_band_2ghz = {
 		       IEEE80211_HT_CAP_SGI_20 |
 		       IEEE80211_HT_CAP_SGI_40 |
 		       IEEE80211_HT_CAP_LDPC_CODING |
+		       IEEE80211_HT_CAP_MAX_AMSDU |
 		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
@@ -140,6 +141,7 @@ static struct ieee80211_supported_band w1_band_5ghz = {
 		       IEEE80211_HT_CAP_SGI_20 |
 		       IEEE80211_HT_CAP_SGI_40 |
 		       IEEE80211_HT_CAP_LDPC_CODING |
+		       IEEE80211_HT_CAP_MAX_AMSDU |
 		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
@@ -655,6 +657,10 @@ static int w1_op_sta_state(struct ieee80211_hw *hw,
 	struct w1_dev *w1 = hw->priv;
 	bool ap = w1_is_ap_vif(vif);
 
+	if (sta->max_amsdu_len &&
+	    sta->max_amsdu_len > W1_MAX_AMSDU_LEN)
+		sta->max_amsdu_len = W1_MAX_AMSDU_LEN;
+
 	if (old_state < IEEE80211_STA_ASSOC &&
 	    new_state >= IEEE80211_STA_ASSOC) {
 		u16 aid = ap ? sta->aid : 1;
@@ -1007,6 +1013,11 @@ static int __init w1_init(void)
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
 	ieee80211_hw_set(hw, SUPPORTS_PS);
 	ieee80211_hw_set(hw, PS_NULLFUNC_STACK);
+	/* W1 firmware handles PS; dynamic PS is required for STA fast-xmit. */
+	ieee80211_hw_set(hw, SUPPORTS_DYNAMIC_PS);
+	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+	ieee80211_hw_set(hw, TX_AMSDU);
+	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->max_rates = 4;
 	hw->max_rate_tries = 3;
