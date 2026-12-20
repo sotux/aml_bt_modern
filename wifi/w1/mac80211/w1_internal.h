@@ -91,10 +91,15 @@ struct w1_key_entry {
 	bool used;
 };
 
+struct page_pool;
+
 struct w1_dev {
 	struct ieee80211_hw *hw;
 	struct device *dev;
 	struct hw_interface *hif;
+	struct page_pool *rx_pool;
+	u32 rx_pool_hits;
+	u32 rx_pool_fallback;
 
 	struct mutex io_lock;
 	spinlock_t tx_slot_lock;
@@ -244,6 +249,8 @@ void w1_tx_complete_irq(struct w1_dev *w1);
 void w1_tx_drop_queue(struct w1_dev *w1);
 void w1_tx_resume_sync(struct w1_dev *w1);
 
+void w1_rx_init(struct w1_dev *w1);
+void w1_rx_deinit(struct w1_dev *w1);
 void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr);
 void w1_rx_flush(struct w1_dev *w1);
 

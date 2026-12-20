@@ -134,7 +134,7 @@ static irqreturn_t w1_irq_thread(int irq, void *data)
 			}
 
 			next_log = jiffies + 2 * HZ;
-			pr_info("aml_w1: health irq=%08x rxptr=%u rxhost=%u fdh=%u fdt=%u infl=%u free=%u qlen=%u done=%u pagedone=%u off=%u fwev=%u fwf=%u fwp=%u\n",
+			pr_info("aml_w1: health irq=%08x rxptr=%u rxhost=%u fdh=%u fdt=%u infl=%u free=%u qlen=%u done=%u pagedone=%u off=%u fwev=%u fwf=%u fwp=%u pool=%u/%u\n",
 				status,
 				(status & FW_RX_PTR_MASK) >> FW_RX_PTR_OFFSET,
 				w1->rx_host_offset,
@@ -143,7 +143,8 @@ static irqreturn_t w1_irq_thread(int irq, void *data)
 				skb_queue_len(&w1->tx_queue),
 				w1->tx_done_counter, w1->tx_page_done_counter,
 				w1->tx_page_offset, w1->fw_event_counter,
-				fwframe, fwpage);
+				fwframe, fwpage, w1->rx_pool_hits,
+				w1->rx_pool_fallback);
 		}
 	}
 	if (!status)
@@ -852,6 +853,8 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 		goto err_release;
 	}
 
+	w1_rx_init(w1);
+
 	hal_tx_desc_init();
 
 	ret = w1_tx_init(w1);
@@ -895,6 +898,7 @@ void w1_hw_remove(struct w1_dev *w1)
 	w1_irq_teardown(w1);
 	w1_tx_deinit(w1);
 	w1_rx_flush(w1);
+	w1_rx_deinit(w1);
 
 	if (w1->rx_buf && !w1->rx_buf_prealloc)
 		kvfree(w1->rx_buf);

@@ -14,12 +14,17 @@
 #include <linux/skbuff.h>
 #include <linux/ieee80211.h>
 #include <linux/netdevice.h>
+#include <linux/numa.h>
+#include <net/page_pool.h>
 
 #include "w1_internal.h"
 #include "wifi_hal_com.h"
 #include "wifi_hif.h"
 
 #define W1_RX_TMP_LEN	(RX_PRIV_HDR_LEN + 8)
+/* 7935-byte A-MSDU + headroom + skb_shared_info exceeds an 8 KiB page. */
+#define W1_RX_POOL_ORDER	2
+#define W1_RX_POOL_SIZE	256
 
 static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 			      const HW_RxDescripter_bit *rxd)
@@ -131,6 +136,60 @@ static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
 
 	w1_rx_fill_status(w1, skb, rxd);
 	ieee80211_rx_list(w1->hw, NULL, skb, rx_list);
+}
+
+static struct sk_buff *w1_rx_alloc_skb(struct w1_dev *w1, u32 len)
+{
+	unsigned int size = SKB_DATA_ALIGN(len + NET_SKB_PAD) +
+			    SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+	unsigned int max_frag = PAGE_SIZE << W1_RX_POOL_ORDER;
+	unsigned int offset = 0;
+	struct sk_buff *skb;
+	struct page *page;
+
+	if (w1->rx_pool && size <= max_frag) {
+		page = page_pool_alloc_frag(w1->rx_pool, &offset, size,
+					    GFP_ATOMIC);
+		if (page) {
+			skb = build_skb(page_address(page) + offset, size);
+			if (skb) {
+				skb_mark_for_recycle(skb);
+				skb_reserve(skb, NET_SKB_PAD);
+				w1->rx_pool_hits++;
+				return skb;
+			}
+			page_pool_put_full_page(w1->rx_pool, page, false);
+		}
+	}
+
+	w1->rx_pool_fallback++;
+	return dev_alloc_skb(len);
+}
+
+void w1_rx_init(struct w1_dev *w1)
+{
+	struct page_pool_params params = {
+		.flags = PP_FLAG_PAGE_FRAG,
+		.order = W1_RX_POOL_ORDER,
+		.pool_size = W1_RX_POOL_SIZE,
+		.nid = NUMA_NO_NODE,
+		.dma_dir = DMA_FROM_DEVICE,
+	};
+
+	w1->rx_pool = page_pool_create(&params);
+	if (IS_ERR(w1->rx_pool)) {
+		pr_warn("aml_w1: RX page pool unavailable: %ld\n",
+			PTR_ERR(w1->rx_pool));
+		w1->rx_pool = NULL;
+	}
+}
+
+void w1_rx_deinit(struct w1_dev *w1)
+{
+	if (w1->rx_pool) {
+		page_pool_destroy(w1->rx_pool);
+		w1->rx_pool = NULL;
+	}
 }
 
 static void w1_rx_copy_frame(struct sk_buff *skb, const u8 *ring,
@@ -247,7 +306,7 @@ void w1_rx_irq(struct w1_dev *w1, unsigned int fw_ptr)
 			continue;
 		}
 
-		skb = dev_alloc_skb(rxd.RxLength);
+		skb = w1_rx_alloc_skb(w1, rxd.RxLength);
 		if (!skb) {
 			fdh = CIRCLE_Addition2(fdh, aligned_len, fifo->FDN);
 			continue;
