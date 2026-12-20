@@ -3,7 +3,7 @@
 > 创建日期：2026-12-20  
 > 适用范围：`wifi/w1/mac80211/`（`aml_w1_mac80211.ko`）及必要的 `wifi/w1/vmac/w1_sdio/` 共享接口  
 > 参考实现：OpenWrt / Linux `mt76` mac80211 驱动的 TXQ、TX/RX 数据路径和 SDIO 传输设计  
-> 当前状态：Phase 1A/1B、Phase 2（mac80211 TXQ 接入）、Phase 2B（8-MPDU 聚合）、Phase 3.1（RX 批量提交）和 Phase 3.2（A-MSDU，CCMP/硬件 CAM 路径）已实现并实机验证；固件 scan 及完整 per-AC/station 队列仅完成调研/部分接入，详见第 8 节
+> 当前状态：Phase 1A/1B、Phase 2（mac80211 TXQ 接入）、Phase 2B（8-MPDU 聚合）、Phase 3.1（RX 批量提交）和 Phase 3.2（A-MSDU，CCMP/硬件 CAM，7935 字节 + page-aware A-MPDU）已实现并实机验证；固件 scan 及完整 per-AC/station 队列仅完成调研/部分接入，详见第 8 节
 
 ---
 
@@ -414,10 +414,11 @@ struct w1_sta {
 | `11cbada` | `wifi: keep BH disabled during RX list processing`：把 `netif_receive_skb_list()` 保持在 `local_bh_disable()+rcu_read_lock()` 内调用，修复高负载 TX 时 RX IRQ 线程中协议栈/定时器软中断竞争导致的 soft lockup/panic | 固定 VHT-MCS4：512 MB 盒子→主机 53 s、主机→盒子 30 s；无 soft lockup/panic，`w1_health` 正常 |
 | `5c01a14` | `wifi: fold shared SDIO status check into large FUNC4 write`：共享层对 FUNC4 FIFO 大聚合把 PMU 状态 CMD52 检查合并进同一次 `sdio_claim_host()`/BT-WiFi mutex 临界区，去掉每聚合额外一次 mutex + host claim/release | 固定 VHT-MCS4：TCP ~80.6 Mbit/s、UDP ~107 Mbit/s；上述双向 512 MB 回归通过，无 SDIO/fw_st 错误 |
 | `0ea3d22` | `wifi: enable W1 A-MSDU transmission and reception`：广告 `HT_CAP_MAX_AMSDU`、`TX_AMSDU`、`SUPPORT_FAST_XMIT`、`SUPPORTS_AMSDU_IN_AMPDU`，STA 动态 PS 标志满足 fast-xmit 条件；`sta_state` 将 A-MSDU 上限限制到 legacy W1 已验证的 3212 字节；TX/RX 帧长上限放宽到 4096；硬件 CAM 按 A-MSDU MPDU 使用单个 PN/描述符 | 固定 VHT-MCS4：TCP ~94.1 Mbit/s、UDP ~121 Mbit/s；自动速率 30 s TCP ~91.8 Mbit/s、UDP ~125 Mbit/s；512 MB 盒子→主机 45 s、主机→盒子 43 s；WPA2-CCMP 下 TX `len=3072 enc=4`、RX `len=3072 decrypt=4 mic=0 keymiss=0` |
+| `3655e06` | `wifi: extend W1 A-MSDU to 7935 bytes`：将 `W1_MAX_AMSDU_LEN` 从 3212 提升到 legacy BW80 的 7935 字节（VHT `MAX_MPDU_LENGTH_7991` 内），`W1_MAX_TX_FRAME_LEN` 4096 → 8192；A-MPDU 聚合按 TX page pool 半池（`txpagenum/2`，224/2=112 页）限制 MPDU 数，避免 7935 字节 A-MSDU 的 8-MPDU 聚合（约 125–136 页）只留下一个在途聚合而串行化 TX；增加 `aggr_page_num`/`AGGR_len` 越界保护 | 主机 AX210 VHT80 直连（独立网段 10.10.10.0/24，主机 AP 通告 `MAX-MPDU-7991`）：TX 调试 `len=7644 enc=4`、`n=7 total_pages=112`；30 s 盒子→主机 TCP ~235 Mbit/s、20 s UDP ~284 Mbit/s（0% loss）；512 MB 19 s（~226 Mbit/s），主机→盒子 512 MB 49 s；`w1_health` infl=0/free=224，无 parse reset/panic/聚合越界。对比上一版 3212 字节直连 TCP ~169–171 Mbit/s、UDP ~199 Mbit/s |
 
 测试约束与注意事项（复现时请保持）：
 
-- 测试时主机用有线 `eno1`，机顶盒用 `wlan0`，必须通过策略路由强制测试流量走 `wlan0`（机顶盒 `eth0` 只有 100 Mbps，否则会测到 100 Mbps 假上限）：
+- 直连主机 WiFi 测试时（主机 `wlp2s0` 做 AP、盒子 `wlan0` 做 STA），主机和盒子都保留有线连接用于 SSH/控制，但把 WiFi 数据放到独立网段 `10.10.10.0/24`：主机 `10.10.10.1/24`，盒子 `10.10.10.2/24`；确认两端 `ip route get` 分别走 `wlp2s0`/`wlan0`，iperf3 客户端用 `-B 10.10.10.1`，盒子 server 用 `-B 10.10.10.2`，即可避免 `192.168.12.0/24` 双链路 ARP/路由歧义和 `eth0` 100 Mbps 假上限。若使用同一网段测 `SOTUX-AP`，则按下面策略路由强制走 `wlan0`：
   ```bash
   ip rule del from 192.168.12.11 table 100 2>/dev/null || true
   ip route flush table 100 2>/dev/null || true
@@ -427,14 +428,16 @@ struct w1_sta {
   ```
 - `rmmod/insmod`、`connmanctl connect` 后要重新添加 table 100；仅修改 mac80211 模块时用 `rmmod aml_w1_mac80211`，不要使用会递归卸载 `aml_sdio/mac80211/cfg80211` 的 `modprobe -r`。
 - 该 AP/链路上自动 minstrel 仍可能探测到 MCS7-9 并产生较多重传（自动速率 TCP 会随链路波动，实测约 56–79 Mbit/s；固定 VHT-MCS4 约 73–80 Mbit/s、UDP 约 100–103 Mbit/s）。聚合级 A-MPDU status 已提供正确反馈，但 minstrel 的探测策略和 AP 重传特性不属于驱动强制限速范围；没有把“固定 MCS4”固化为默认行为。
-- 8-MPDU 聚合、16 inflight 是当前稳定上限；12-MPDU 和历史上的 32/64 inflight 均出现吞吐下降或固件风险，未保留。
+- 8-MPDU 聚合、16 inflight 是当前稳定上限；12-MPDU 和历史上的 32/64 inflight 均出现吞吐下降或固件风险，未保留。大 A-MSDU 场景下按 TX page pool 半池限制单聚合 MPDU 数，以保持 2 个聚合在途。
 
 ### 8.1 尚需后续确认/未实施项
 
 > A-MSDU 支持确认依据（实现前核对）：legacy `w1-aml/project_w1/vmac` 中 `DEFAULT_TXAMSDU_EN=1`、`WIFINET_BA_AMSDU_SUPPORTED=1`，`wifi_mac_amsdu.c` 在 host 构建 A-MSDU 子帧，`wifi_mac_xmit.c` 设置 QoS A-MSDU 位，RX `wifi_mac_amsdu_input()` 在硬件解密后拆分；legacy `assign_tx_desc_pn()` 在 `hal_txdesc.c` 按 TX descriptor/MPDU 分配一次 PN，`wifi_mac_recv.c`/CAM 不按 A-MSDU 子帧分配 PN。W1 硬件 CAM 将 A-MSDU 作为一个 MPDU 加密/解密，现有 CCMP 实测 TX `enc=4`、RX `decrypt=4` 且 0 错误，确认固件/硬件和 CAM PN 路径支持该用法。
 
 - **完整 per-AC/per-station 内部 TX 队列**：当前已接入 mac80211 TXQ 调度和背压（不再由 `.tx` 单队列直接丢帧），内部仍复用共享聚合 FIFO 按 mac80211 调度顺序取帧；多 station 公平性/AQL/airtime 细粒度控制可继续演进。
-- **A-MSDU 后续扩展**：已实现并验证 WPA2-CCMP 下的 TX/RX A-MSDU（上限 3212 字节，匹配 legacy W1 默认聚合上限）；硬件 CAM 把整个 A-MSDU MPDU 作为一个 MPDU 加密/解密，驱动 `assign_tx_desc_pn()` 对每个 A-MSDU MPDU 只分配一个 PN（与 legacy `assign_tx_desc_pn` 行为一致，不需要逐子帧 PN）。WEP/TKIP + A-MSDU 及更大的 7935 字节 A-MSDU 未在本轮实机验证，mac80211 RX 也会丢弃 WEP/TKIP A-MSDU，后续如有需要应单独做兼容性和长帧稳定性回归。
+- **A-MSDU 后续扩展（已完成 7935 字节 TX 扩展）**：A-MSDU 上限由 3212 字节提升到 legacy W1 BW80 的 7935 字节；硬件 CAM 仍把整个 A-MSDU MPDU 作为一个 MPDU 加密/解密，驱动 `assign_tx_desc_pn()` 对每个 A-MSDU MPDU 只分配一个 PN（与 legacy `assign_tx_desc_pn` 一致）。7935 字节 A-MSDU 与 8-MPDU 聚合会产生约 125–136 页的聚合，超过 224-page TX 池的一半，只能有 1 个在途聚合而拉低吞吐；因此 `w1_tx_work()` 将每个 A-MPDU 限制在 `txpagenum/2` 页内（保持 2 个聚合在途），并对 `aggr_page_num`/`AGGR_len` 做边界检查。主机 AX210 VHT80 直连实测（hostapd 需在 `vht_capab` 通告 `MAX-MPDU-7991`，并配置 `ht_capab` 的 `[MAX-AMSDU-7935]`，否则 AP 默认 VHT 3895 会把 STA 的 A-MSDU 限制在约 3072 字节）：TX `len=7644 enc=4`、`n=7 total_pages=112`；30 s TCP 235 Mbit/s、20 s UDP 284 Mbit/s、512 MB 反向 19 s（226 Mbit/s），`w1_health` 正常、无 parse reset/panic。
+  - **WEP/TKIP + A-MSDU 不支持**：mac80211 `ieee80211_rx_h_amsdu()` 对 WEP40/WEP104/TKIP 明确返回 `RX_DROP_UNUSABLE`，hostapd 对 WEP/TKIP 也禁用 HT/VHT（实测日志 `HT (IEEE 802.11n) with WEP is not allowed` / `HT with WPA/WPA2 requires CCMP/GCMP`）；Linux 802.11n/ac 栈下不能建立可用的 WEP/TKIP A-MSDU 链路。本轮未修改 mac80211，W1 驱动只在 CCMP 硬件 CAM 路径启用 A-MSDU；WEP/TKIP 维持非 A-MSDU 路径。
+  - **RX 7935 残余验证项**：本轮主机 `iwlwifi` AP 不发送 A-MSDU（W1 RX 调试观测最大仍为 1534 字节普通 MPDU），因此只验证了 W1 TX 7935 → 主机 RX；W1 RX 驱动没有 3212 字节硬限制，RX descriptor 使用 `rxd.RxLength`，硬件 HT/VHT 通告上限为 7991，后续可用支持 TX A-MSDU 的对端（如 mt76/OpenWrt AP）补测 RX 7935 长帧。
 - **固件 scan**：当前 SW scan 稳定；`MAC_SCAN_CMD` 未启用，固件 scan 仅对扫描耗时/功耗有价值，对连接后持续吞吐无直接收益，保持低优先级。
 - **共享层 scatter/batch**：当前 FUNC4 大聚合已直接流式写入；共享层 `hi_scat_rw()` 的多聚合提交未替换（W1 固件 TX 描述符需要严格的页/子描述符对齐，直接改写风险高），后续如实现需先补固件/硬件级回归。
 - **RX skb 池/零拷贝**：本次完成 RX 批量提交；FIFO 回绕仍需要连续 buffer 拷贝到 skb，skb 池和直接从 FIFO 构造 skb 留作后续 CPU 剖析后的优化项。
