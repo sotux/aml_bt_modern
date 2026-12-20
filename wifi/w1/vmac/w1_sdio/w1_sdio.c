@@ -433,10 +433,11 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
 //cmd53
 static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf, size_t len, int incr_addr)
 {
-    void *kmalloc_buf;
+    void *kmalloc_buf = NULL;
     int result;
     struct sdio_func * func = aml_priv_to_func(func_num);
     size_t sdio_aligned_len;
+    bool direct = false;
 
     if (!w1_wifi_sdio_access) {
         if (func_num == SDIO_FUNC5) {
@@ -500,7 +501,16 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
 
     sdio_aligned_len = aml_w1_sdio_align_size(func, len, SDIO_WRITE, incr_addr);
 
-    if (sdio_aligned_len > SDIO_DMA_BUF_SIZE) {
+    /*
+     * Large WiFi TX aggregates are streamed to FUNC4 as a FIFO without SDIO
+     * block alignment.  sdio_writesb() can DMA the caller's buffer directly;
+     * avoid the per-aggregate GFP_DMA allocation and full-frame copy that
+     * the old bounce-buffer path performed for every >4K aggregate.
+     */
+    if (func_num == SDIO_FUNC4 && incr_addr == SDIO_OPMODE_FIXED &&
+        sdio_aligned_len > SDIO_DMA_BUF_SIZE) {
+        direct = true;
+    } else if (sdio_aligned_len > SDIO_DMA_BUF_SIZE) {
         kmalloc_buf = kzalloc(sdio_aligned_len, GFP_DMA);
         if (!kmalloc_buf) {
             ERROR_DEBUG_OUT("kmalloc buf fail\n");
@@ -512,10 +522,12 @@ static int aml_w1_sdio_bottom_write(unsigned char func_num, int addr, void *buf,
     } else {
         kmalloc_buf = sdio_dma_buf[func_num];
     }
-    memcpy(kmalloc_buf, buf, len);
+    if (!direct)
+        memcpy(kmalloc_buf, buf, len);
 
-    result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_WRITE, addr, kmalloc_buf, len);
-    if (sdio_aligned_len > SDIO_DMA_BUF_SIZE)
+    result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_WRITE, addr,
+                                         direct ? buf : kmalloc_buf, len);
+    if (!direct && sdio_aligned_len > SDIO_DMA_BUF_SIZE)
         kfree(kmalloc_buf);
 
     sdio_release_host(func);
@@ -1408,7 +1420,8 @@ static int aml_init_wlan_mem(void)
 
     wlan_preallocated_rx_buf = kvmalloc(RX_BUF_LEN, GFP_KERNEL | __GFP_NOFAIL);
     if (!wlan_preallocated_rx_buf) {
-        vfree(wlan_preallocated_tx_desc_buf);
+        kfree(wlan_preallocated_tx_desc_buf);
+        wlan_preallocated_tx_desc_buf = NULL;
         return -ENOMEM;
     }
     return 0;
@@ -1416,8 +1429,10 @@ static int aml_init_wlan_mem(void)
 
 static void aml_deinit_wlan_mem(void)
 {
-    kfree(wlan_preallocated_rx_buf);
-    vfree(wlan_preallocated_tx_desc_buf);
+    kvfree(wlan_preallocated_rx_buf);
+    kfree(wlan_preallocated_tx_desc_buf);
+    wlan_preallocated_rx_buf = NULL;
+    wlan_preallocated_tx_desc_buf = NULL;
 }
 
 int w1_aml_w1_sdio_init(void)
