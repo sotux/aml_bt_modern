@@ -27,7 +27,7 @@
   - PCIe：重写为 W2-only UART HCI 侧带驱动，BAR2/BAR4 按旧 `w2_pcie_ep_addr_range` 表映射；不再虚构 W2L PCIe/PCIe ring/PCIe 固件下载；
   - 核心/共存：`read_reg/write_reg/read_mem/write_mem` 与 transport PM 回调；`input_btrcu` 与 `RG_AON_A17` 按键上报；`/dev/aml_thread`、`/dev/aml_zigbee` 字符设备与 `aml_rclist`/`bt_logctrl` sysfs 属性；UART `HCI_15P4_PKT` 分帧分流；
   - W1 A2DP：`acl_pace_ms=10` + 强制/自动恢复 CENTRAL 链路角色；EDR 默认启用，支持 `br_only_addrs` 静态按地址禁用 EDR，以及 `auto_br_only` 自动检测 completion 停顿并原地降级该地址为 BR-only（ECH-E9 音箱自动降级，QCY/Redmi 耳机保持 EDR），实测播放稳定（详见 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)）。
-- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（STA/AP/P2P、HT/VHT80、硬件 CAM/WEP/TKIP/CCMP/PMF、A-MPDU、PS、WoL/ARP agent 映射、monitor/Action 注入、TX 吞吐与持续传输稳定性修正均已实现并完成实机验证），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)、[docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md) 和 [CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
+- **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（STA/AP/P2P、HT/VHT80、硬件 CAM/WEP/TKIP/CCMP/PMF、A-MPDU、PS、WoL/ARP agent 映射、monitor/Action 注入、TX 吞吐与持续传输稳定性修正均已实现并完成实机验证；已完成 TX buffer 复用、SDIO 大聚合直写、聚合级 A-MPDU status、8-MPDU 聚合、mac80211 TXQ 调度和 RX 批量提交性能优化），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md)、[docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md)、[docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 和 [CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md)。
 - **剩余验证项**（详见 [docs/LEGACY_MODERN_MAPPING.md](./docs/LEGACY_MODERN_MAPPING.md) 和 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
   - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
@@ -136,7 +136,7 @@ aml_bt_modern/
 | [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) | 故障排查 |
 | [docs/WIFI_PORTING_STATUS.md](./docs/WIFI_PORTING_STATUS.md) | WiFi 移植现状（W1 已移植、W2 未移植/暂不移植） |
 | [docs/W1_WIFI_MAC80211_PLAN.md](./docs/W1_WIFI_MAC80211_PLAN.md) | W1 WiFi mac80211 架构、实现状态与验证记录 |
-| [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) | W1 WiFi 性能优化方案（对齐 mt76 TXQ/批处理/SDIO 架构） |
+| [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) | W1 WiFi 性能优化方案、实施记录与实测结果（对齐 mt76 TXQ/批处理/SDIO 架构） |
 | [wifi/w1/mac80211/CAPABILITY_MATRIX.md](./wifi/w1/mac80211/CAPABILITY_MATRIX.md) | W1 mac80211 能力、实机验证和限制 |
 | [docs/W1_FIRMWARE_REVERSE.md](./docs/W1_FIRMWARE_REVERSE.md) | W1 蓝牙固件逆向分析 |
 | [docs/W1_WIFI_DRIVER_ANALYSIS.md](./docs/W1_WIFI_DRIVER_ANALYSIS.md) | 重构前旧 `vlsicomm` W1 WiFi 驱动基线（历史参考） |
@@ -166,6 +166,10 @@ hcitool scan
 ---
 
 ## 变更日志
+
+### 2026-12-20 W1 WiFi 性能优化
+- 完成 7 个独立优化提交：TX buffer 复用、SDIO FUNC4 大聚合跳过 bounce copy、completion 即时唤醒、聚合级 A-MPDU TX status、8-MPDU 聚合、mac80211 TXQ 调度和 RX 批量提交；每步均通过 iperf3/512 MB 稳定性回归并 push。
+- 实测参考：固定 VHT-MCS4 约 TCP 73–80 Mbit/s、UDP 100–103 Mbit/s，主机→盒子 TCP 约 115 Mbit/s；512 MB 双向传输均完成且无 `infl` 卡死、无 `rx parse reset`/beacon loss。详见 [docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 第 8 节。
 
 ### 2026-12-20 文档清理
 - 新增 `docs/W1_WIFI_PERFORMANCE_OPTIMIZATION.md`，规划 W1 WiFi 向 mt76 TXQ/批处理/SDIO 架构对齐的性能优化路线；

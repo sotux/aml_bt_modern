@@ -3,7 +3,7 @@
 > 创建日期：2026-12-20  
 > 适用范围：`wifi/w1/mac80211/`（`aml_w1_mac80211.ko`）及必要的 `wifi/w1/vmac/w1_sdio/` 共享接口  
 > 参考实现：OpenWrt / Linux `mt76` mac80211 驱动的 TXQ、TX/RX 数据路径和 SDIO 传输设计  
-> 当前状态：性能分析与优化方案，尚未修改驱动代码
+> 当前状态：Phase 1A/1B、Phase 2（mac80211 TXQ 接入）、Phase 2B（8-MPDU 聚合）和 Phase 3.1（RX 批量提交）已实现并实机验证；A-MSDU、固件 scan 及完整 per-AC/station 队列仅完成调研/部分接入，详见第 8 节
 
 ---
 
@@ -33,7 +33,7 @@ W1 的硬件能力是 1x1 802.11ac VHT80（PHY 最高 390 Mbps long GI，标准�
 
 ---
 
-## 2. 当前实现基线
+## 2. 优化前实现基线（后续改动见第 8 节）
 
 ### 2.1 当前数据路径
 
@@ -395,3 +395,41 @@ struct w1_sta {
 7. **Phase 3**：RX 批处理、A-MSDU 调研、速率控制与共存调优。
 
 每一步单独提交、单独回归；若某一步导致固件不稳定，保留前一阶段已通过测试的代码作为回退点。
+
+---
+
+## 8. 实施记录与实测结果
+
+以下改动均已在 W1 机顶盒（CoreELEC 5.15.196、W1 WiFi + BT `hci0`）上加载验证并 push 到 `aml_bt_modern` master；每一步都先做 iperf3/512 MB 传输稳定性回归，再提交：
+
+| 提交 | 内容 | 关键实测 |
+|---|---|---|
+| `9f5938c` | `wifi: reuse TX aggregate buffer`：`struct w1_dev` 维护 grow-only TX 聚合缓冲，去掉每聚合 `kzalloc/kfree` | 固定 VHT-MCS4：UDP ~86.6 Mbit/s、TCP ~67.7 Mbit/s |
+| `97a8c7f` | `wifi: avoid bounce copy for large W1 SDIO TX aggregates`：共享 `aml_w1_sdio_bottom_write()` 对 FUNC4 FIFO 大聚合直接 `sdio_writesb()`，跳过 `GFP_DMA` bounce buffer + memcpy；同时修复 `aml_deinit_wlan_mem()` 的 `kfree/kvfree` 释放类型错误 | 固定 VHT-MCS4：UDP ~92.2 Mbit/s（0% loss）、TCP ~73.8 Mbit/s；512 MB 上传 60 s，无断连/beacon loss |
+| `c210906` | `wifi: wake TX work immediately on completion`：`w1_tx_complete_irq()` 唤醒队列前清零 `tx_wait_since`，避免完成 IRQ 后仍等待 4 ms fallback | 固定 VHT-MCS4 30 s TCP ~72.2 Mbit/s；512 MB 上传 61 s |
+| `67a58e4` | `wifi: report aggregate A-MPDU TX status`：按 A-MPDU 聚合组等待所有 MPDU 完成后上报一次聚合级 `TX_STAT_AMPDU`（`ampdu_len`/`ampdu_ack_len`），非 leader MPDU 保留 `TX_CTL_AMPDU` 但不重复喂给 minstrel | 512 MB 上传 65 s；`w1_health` 无 `infl` 卡死；无 incomplete aggregate 警告 |
+| `d9dea33` | `wifi: allow 8 MPDU A-MPDU aggregation`：将稳定上限从 6 提升到 8（12 实测吞吐下降，已回退） | 固定 VHT-MCS4：TCP ~80.3 Mbit/s、UDP ~103 Mbit/s；30 s TCP ~75.6 Mbit/s；512 MB 上传 62 s；自动速率 15 s TCP ~76.6 Mbit/s、UDP ~100 Mbit/s |
+| `287c24b` | `wifi: use mac80211 TXQ scheduling`：注册 `.wake_tx_queue`，`w1_tx_work()` 通过 `ieee80211_txq_schedule_start/next_txq/tx_dequeue/return_txq` 从 mac80211 per-TID/AC TXQ 取帧；在 RCU 临界区内缓存 `hw_key` 元数据到 `w1_tx_meta[]`，解决 TXQ 帧延迟解析时 key 指针生命周期问题；保留 `.tx` 给管理/控制帧 | 固定 VHT-MCS4：TCP ~78.3 Mbit/s、UDP ~100 Mbit/s；自动速率 15 s TCP ~78.8 Mbit/s、UDP ~104 Mbit/s；512 MB 上传 55 s；`w1_health` 正常 |
+| `fd100f1` | `wifi: batch RX delivery with ieee80211_rx_list`：RX IRQ 线程在 `local_bh_disable()+rcu_read_lock()` 下用 `ieee80211_rx_list()` 处理一批 FIFO 帧，退出临界区后 `netif_receive_skb_list()` 批量送入网络栈 | 固定 VHT-MCS4：盒子→主机 TCP ~76.6 Mbit/s、UDP ~102 Mbit/s；主机→盒子 TCP ~115 Mbit/s；主机→盒子 512 MB 54 s；`w1_health` 正常 |
+
+测试约束与注意事项（复现时请保持）：
+
+- 测试时主机用有线 `eno1`，机顶盒用 `wlan0`，必须通过策略路由强制测试流量走 `wlan0`（机顶盒 `eth0` 只有 100 Mbps，否则会测到 100 Mbps 假上限）：
+  ```bash
+  ip rule del from 192.168.12.11 table 100 2>/dev/null || true
+  ip route flush table 100 2>/dev/null || true
+  ip rule add from 192.168.12.11 table 100
+  ip route add 192.168.12.0/24 dev wlan0 src 192.168.12.11 table 100
+  ip route get <host-wired-ip> from 192.168.12.11   # 必须显示 dev wlan0
+  ```
+- `rmmod/insmod`、`connmanctl connect` 后要重新添加 table 100；仅修改 mac80211 模块时用 `rmmod aml_w1_mac80211`，不要使用会递归卸载 `aml_sdio/mac80211/cfg80211` 的 `modprobe -r`。
+- 该 AP/链路上自动 minstrel 仍可能探测到 MCS7-9 并产生较多重传（自动速率 TCP 会随链路波动，实测约 56–79 Mbit/s；固定 VHT-MCS4 约 73–80 Mbit/s、UDP 约 100–103 Mbit/s）。聚合级 A-MPDU status 已提供正确反馈，但 minstrel 的探测策略和 AP 重传特性不属于驱动强制限速范围；没有把“固定 MCS4”固化为默认行为。
+- 8-MPDU 聚合、16 inflight 是当前稳定上限；12-MPDU 和历史上的 32/64 inflight 均出现吞吐下降或固件风险，未保留。
+
+### 8.1 尚需后续确认/未实施项
+
+- **完整 per-AC/per-station 内部 TX 队列**：当前已接入 mac80211 TXQ 调度和背压（不再由 `.tx` 单队列直接丢帧），内部仍复用共享聚合 FIFO 按 mac80211 调度顺序取帧；多 station 公平性/AQL/airtime 细粒度控制可继续演进。
+- **A-MSDU**：`wifi/w1/vmac` 的旧配置/协议头保留 `TXAMSDU`/`QOS_CONTROL_AMSDU` 定义，但当前 mac80211 路径未广告 `TX_AMSDU/MAX_AMSDU`，也未验证 W1 硬件 CAM 对 A-MSDU 子帧 PN/加密扩展的处理；本次未启用，避免混合 A-MSDU/A-MPDU 破坏 CAM 重放计数和固件稳定性。
+- **固件 scan**：当前 SW scan 稳定；`MAC_SCAN_CMD` 未启用，固件 scan 仅对扫描耗时/功耗有价值，对连接后持续吞吐无直接收益，保持低优先级。
+- **共享层 scatter/batch**：当前 FUNC4 大聚合已直接流式写入；共享层 `hi_scat_rw()` 的多聚合提交未替换（W1 固件 TX 描述符需要严格的页/子描述符对齐，直接改写风险高），后续如实现需先补固件/硬件级回归。
+- **RX skb 池/零拷贝**：本次完成 RX 批量提交；FIFO 回绕仍需要连续 buffer 拷贝到 skb，skb 池和直接从 FIFO 构造 skb 留作后续 CPU 剖析后的优化项。
