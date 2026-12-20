@@ -26,6 +26,7 @@
 
 - `docs/ARCHITECTURE.md`
 - `docs/IMPLEMENTATION.md`
+- `docs/API.md`
 - `docs/LEGACY_MODERN_MAPPING.md`
 - 对应的 `docs/LEGACY_*.md` 参考文档
 
@@ -119,7 +120,8 @@ make -C wifi/w1/mac80211 M="$PWD/wifi/w1/mac80211" \
 - 涉及寄存器/共享内存地址时注明来源旧文件或 `docs/LEGACY_*.md`，避免魔法数无依据。
 - 不要在驱动中引入阻塞操作到原子上下文；使用已有的锁/队列/工作队列约定。
 - 所有模块导出符号统一使用 `EXPORT_SYMBOL_GPL`；Linux 5.15 的 `symbol_get()` 仅接受 `GPL_ONLY` 导出符号，使用 `EXPORT_SYMBOL` 会导致跨模块动态获取返回 NULL。
-- 修改行为后同步更新相关文档（`README.md`、`docs/ARCHITECTURE.md`、`docs/IMPLEMENTATION.md`、`docs/LEGACY_MODERN_MAPPING.md`）。
+- 修改行为后同步更新相关文档（`README.md`、`docs/ARCHITECTURE.md`、`docs/IMPLEMENTATION.md`、`docs/LEGACY_MODERN_MAPPING.md`、`docs/API.md`）。
+- **每次更新源码后必须同步核对 `docs/API.md`**：凡涉及 `core/*.h`、`platform/*.h`、`firmware/*.h`、`transport/sdio/*.h`、`transport/uart/*.h`、导出符号（`EXPORT_SYMBOL_GPL`）、结构体字段/枚举/配置字段、函数签名或回调约定，都必须在同一提交或紧随的文档提交中更新 `docs/API.md`，避免 API 参考与源码不一致。
 
 ## 8. 提交与 CoreELEC 集成
 
@@ -155,10 +157,11 @@ sha256sum /tmp/aml_bt_modern-<FULL_SHA>.tar.gz
 1. `docs/INDEX.md`：文档导航
 2. `docs/ARCHITECTURE.md`：当前架构与硬件访问模型
 3. `docs/IMPLEMENTATION.md`：模块、传输、固件与时序实现
-4. `docs/LEGACY_MODERN_MAPPING.md`：旧驱动映射、已修正项与剩余验证项
-5. `docs/LEGACY_POWER_SEQUENCE.md`、`docs/LEGACY_FIRMWARE_LOADING.md`、`docs/LEGACY_TRANSPORT_*.md`：旧驱动硬件细节
-6. `docs/TESTING.md`、`docs/TROUBLESHOOTING.md`：测试步骤与排障记录
-7. `docs/W1_FIRMWARE_REVERSE.md`：W1 固件逆向分析
-8. `docs/WIFI_PORTING_STATUS.md`：WiFi 栈移植现状
-9. `docs/W1_WIFI_MAC80211_PLAN.md` 与 `wifi/w1/mac80211/CAPABILITY_MATRIX.md`：W1 mac80211 架构、验证记录与当前实现能力
-10. `docs/W1_WIFI_DRIVER_ANALYSIS.md`：重构前旧 `vlsicomm` 驱动的历史基线（非当前实现）
+4. `docs/API.md`：实际源码 API 参考（结构体、函数、导出符号、回调约定）；每次修改源码后必须同步更新
+5. `docs/LEGACY_MODERN_MAPPING.md`：旧驱动映射、已修正项与剩余验证项
+6. `docs/LEGACY_POWER_SEQUENCE.md`、`docs/LEGACY_FIRMWARE_LOADING.md`、`docs/LEGACY_TRANSPORT_*.md`：旧驱动硬件细节
+7. `docs/TESTING.md`、`docs/TROUBLESHOOTING.md`：测试步骤与排障记录
+8. `docs/W1_FIRMWARE_REVERSE.md`：W1 固件逆向分析
+9. `docs/WIFI_PORTING_STATUS.md`：WiFi 栈移植现状
+10. `docs/W1_WIFI_MAC80211_PLAN.md` 与 `wifi/w1/mac80211/CAPABILITY_MATRIX.md`：W1 mac80211 架构、验证记录与当前实现能力
+11. `docs/W1_WIFI_DRIVER_ANALYSIS.md`：重构前旧 `vlsicomm` 驱动的历史基线（非当前实现）
