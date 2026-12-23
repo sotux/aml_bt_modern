@@ -298,8 +298,8 @@ const char *aml_bt_platform_name(enum aml_bt_platform_type type);
 
 - `aml_bt_platform_detect_type()`: returns `-ENODEV` if there is no `of_node`; first reads `aml,platform` (`w1`/`w1u`/`w2`/`w2l`); otherwise determines by `aml,hw-rev` (≥0x30 W2L, ≥0x20 W2, ≥0x10 W1), defaulting to W2.
 - `aml_bt_platform_get_config()`: detects the platform type, reads the physical address of `IORESOURCE_MEM` but **does not ioremap** (`reg_base=NULL`; if an MMIO resource exists it prints a warning suggesting transport-layer register access), reads IRQ (warns and sets 0 when missing), `aml,features`, `aml,fw-version`.
-- The header additionally declares `struct aml_bt_platform_ops`, `struct aml_bt_platform_device`, and the `AML_BT_FEAT_*`, `AML_BT_POWER_*`, `AML_BT_FLAG_*` constants; the active probe/transport paths only use the configuration helpers above, and the legacy MMIO model in the platform-private files is not involved in real hardware access.
-- Note: the MMIO register model such as 0xc1000000 defined in the platform drivers `platform/aml_bt_w1/w2/w2l.c` is not the real BT PMU/AON address of the combo chip; real registers must be accessed via transport-layer commands; see Sections 3/5 of [ARCHITECTURE.md](./ARCHITECTURE.md).
+- The header now only keeps the platform type, configuration structure (`aml_bt_platform_config`), and configuration helpers; the unused `struct aml_bt_platform_ops`, `struct aml_bt_platform_device`, and platform-header `AML_BT_FEAT_*`, `AML_BT_POWER_*`, `AML_BT_FLAG_*` constants were removed.
+- Note: the fictional MMIO/IRQ/power and HW-acceleration/DMA/cache code in `platform/aml_bt_w1/w2/w2l.c` has been removed; these drivers now only manage the optional `bififo` clock. Real BT PMU/AON registers must be accessed via transport-layer commands; see Sections 3/5 of [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 ---
 

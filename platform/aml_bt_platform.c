@@ -52,8 +52,8 @@ EXPORT_SYMBOL_GPL(aml_bt_platform_name);
  * aml_bt_platform_detect_type - Detect platform type from device tree
  * @pdev: Platform device
  *
- * Analyzes device tree and hardware registers to determine which
- * Amlogic platform (W1/W2/W2L) this device is running on.
+ * Analyzes device-tree properties to determine which Amlogic platform
+ * (W1/W1U/W2/W2L) this device is running on.
  *
  * Returns: Platform type enum value, or error code
  */
@@ -101,9 +101,9 @@ EXPORT_SYMBOL_GPL(aml_bt_platform_detect_type);
  * @pdev: Platform device
  * @cfg: Configuration structure to fill
  *
- * Reads platform configuration from device tree and hardware registers.
- * This function maps device tree properties to platform configuration
- * structure for use by core driver.
+ * Reads platform configuration from device tree.  This function maps
+ * device-tree properties to the platform configuration structure for use
+ * by the core driver; MMIO resources are recorded for diagnostics only.
  *
  * Returns: 0 on success, negative error code on failure
  */

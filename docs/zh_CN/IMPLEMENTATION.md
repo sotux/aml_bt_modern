@@ -61,7 +61,7 @@ transport/: usb/aml_bt_usb.c   sdio/aml_bt_sdio.c
 | `transport/uart/aml_bt_uart.ko` | `transport/uart/aml_bt_uart.c` | ttyS1 H4 + TCI 固件下载 |
 | `transport/pci/aml_bt_pcie.ko` | `transport/pci/aml_bt_pcie.c` | W2-only PCIe 侧带；HCI 走 UART |
 | `platform/aml_bt_platform.ko` | `platform/aml_bt_platform.c` | 平台检测/配置抽象 |
-| `platform/aml_bt_w1.ko` / `aml_bt_w2.ko` / `aml_bt_w2l.ko` | `platform/aml_bt_w*.c` | 平台识别/配置；`dev->base=NULL`，残留 MMIO/DMA 代码不执行 |
+| `platform/aml_bt_w1.ko` / `aml_bt_w2.ko` / `aml_bt_w2l.ko` | `platform/aml_bt_w*.c` | 平台辅助：可选 `bififo` 时钟；无 MMIO/IRQ/DMA 代码 |
 | `firmware/aml_bt_firmware.ko` | `firmware/aml_bt_firmware.c` | 固件加载/校验框架（已支持真实裸头与平台固件名） |
 
 > 模块间导出符号统一使用 `EXPORT_SYMBOL_GPL`，确保其它 GPL 模块通过 `symbol_get()` 获取符号时可用；Linux 5.15 的 `__symbol_get()` 会拒绝非 `GPL_ONLY` 符号。
@@ -311,7 +311,7 @@ transport probe (usb/sdio/uart/pcie)
 | SDIO func1 `0x231` | - | `RG_BT_SDIO_PMU_HOST_REQ`：bit5 保活，bit0 请求有效，bit[4:1] 目标 PMU 状态（`PMU_PWR_OFF=0`, `PMU_SLEEP_MODE=8`） |
 | `REG_FW_PC` | `0x200034` | FW PC 采样（右移 6 位），调试用 |
 
-- `aml_bt_platform_get_config()` 读取 `IORESOURCE_MEM` 时只记录物理地址（`reg_base=NULL`）并打印警告，不进行 ioremap；`platform/aml_bt_w*.c` 中 `AML_W*_REG_*`（0xc1000000 等）是自创寄存器模型，与真实芯片不符且 `dev->base=NULL`，不会执行；combo 芯片的 PMU/AON 应经传输层访问（usb/sdio/pci/uart）。
+- `aml_bt_platform_get_config()` 读取 `IORESOURCE_MEM` 时只记录物理地址（`reg_base=NULL`）并打印警告，不进行 ioremap；`platform/aml_bt_w*.c` 中虚构的 `AML_W*_REG_*`/MMIO、IRQ、电源和 W2L HW 加速/DMA/cache 代码已移除，平台驱动仅管理可选 `bififo` 时钟；combo 芯片的 PMU/AON 应经传输层访问（usb/sdio/pci/uart）。
 - W1/W1U SDIO 上电/下电完整时序（含 0x231 host_req、A12/A14/A15/A17/A18/A20/A22、FSM 等待与解锁）见 [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md) 第 2/3 节。
 
 ---

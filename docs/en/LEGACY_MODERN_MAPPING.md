@@ -47,7 +47,7 @@ Platform firmware names: W1 `aml/w1_bt_fw_uart.bin`, W1U `aml/w1u_bt_fw_uart.bin
 
 ### 2.2 Power-On and PMU/PM Model
 
-- `platform/aml_bt_w1.c`/`w2.c`/`w2l.c` retain only platform identification/configuration information; modern probe forces `dev->base = NULL` and no longer ioremaps or writes fictional MMIO such as `AML_W1_REG_POWER_CTRL`/`0xc1000000`. Residual DMA/cache/HW-acceleration code will not execute.
+- `platform/aml_bt_w1.c`/`w2.c`/`w2l.c` only manage the optional `bififo` clock and log the transport mode; the fictional MMIO/IRQ/power and DMA/cache/HW-acceleration code has been removed, and they no longer ioremap or access fictional registers such as `AML_W1_REG_POWER_CTRL`/`0xc1000000`.
 - All real AON/PMU access goes through the transport layer's `read_reg/write_reg/read_mem/write_mem`:
   - W1/W1U SDIO: func1 `0x231` host_req + func5 register window; PMU A11-A22/AON; W1 power on/off fully ported.
   - W1U/W2/W2L USB: CBW access to `0xf030xx`, AON, and SRAM.
@@ -102,7 +102,7 @@ Platform firmware names: W1 `aml/w1_bt_fw_uart.bin`, W1U `aml/w1u_bt_fw_uart.bin
 2. USB: W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` and `cbw_inline` are disabled by default and need hardware testing to confirm; the data path is fixed as CBW/SRAM polling.
 3. W2L 15.4 USB FIFO record alignment/flow control needs hardware verification.
 4. PM/power coordination between W2/W2L SDIO/PCIe and the corresponding WiFi common driver.
-5. Residual unexecuted HW-acceleration/DMA/cache dead code in `platform/aml_bt_w*.c` can be cleaned up later.
+5. (Cleaned up) Residual HW-acceleration/DMA/cache/MMIO/IRQ dead code in `platform/aml_bt_w*.c` has been removed; only optional `bififo` clock management remains.
 6. SCO TX remains unimplemented as in the legacy driver state (legacy USB/SDIO `case HCI_SCODATA_PKT` is empty).
 
 ---

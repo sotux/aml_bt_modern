@@ -61,7 +61,7 @@ Each `.c` in `Kbuild` is built as an independent module:
 | `transport/uart/aml_bt_uart.ko` | `transport/uart/aml_bt_uart.c` | ttyS1 H4 + TCI firmware download |
 | `transport/pci/aml_bt_pcie.ko` | `transport/pci/aml_bt_pcie.c` | W2-only PCIe sideband; HCI goes over UART |
 | `platform/aml_bt_platform.ko` | `platform/aml_bt_platform.c` | Platform detection/configuration abstraction |
-| `platform/aml_bt_w1.ko` / `aml_bt_w2.ko` / `aml_bt_w2l.ko` | `platform/aml_bt_w*.c` | Platform identification/configuration; `dev->base=NULL`, residual MMIO/DMA code does not execute |
+| `platform/aml_bt_w1.ko` / `aml_bt_w2.ko` / `aml_bt_w2l.ko` | `platform/aml_bt_w*.c` | Platform helper: optional `bififo` clock; no MMIO/IRQ/DMA code |
 | `firmware/aml_bt_firmware.ko` | `firmware/aml_bt_firmware.c` | Firmware loading/validation framework (now supports real raw headers and platform firmware names) |
 
 > Inter-module exported symbols uniformly use `EXPORT_SYMBOL_GPL` to ensure other GPL modules can obtain symbols via `symbol_get()`; Linux 5.15's `__symbol_get()` rejects non-`GPL_ONLY` symbols.
@@ -311,7 +311,7 @@ Note: The legacy driver also does not start the hardware at probe time; the lega
 | SDIO func1 `0x231` | - | `RG_BT_SDIO_PMU_HOST_REQ`: bit5 keep-alive, bit0 request valid, bit[4:1] target PMU state (`PMU_PWR_OFF=0`, `PMU_SLEEP_MODE=8`) |
 | `REG_FW_PC` | `0x200034` | FW PC sampling (shift right 6 bits), for debugging |
 
-- When `aml_bt_platform_get_config()` reads `IORESOURCE_MEM`, it only records the physical address (`reg_base=NULL`) and prints a warning, without ioremapping; `AML_W*_REG_*` (0xc1000000 etc.) in `platform/aml_bt_w*.c` are self-invented register models that do not match the real chip, and with `dev->base=NULL` they will not execute; combo-chip PMU/AON should be accessed via the transport layer (usb/sdio/pci/uart).
+- When `aml_bt_platform_get_config()` reads `IORESOURCE_MEM`, it only records the physical address (`reg_base=NULL`) and prints a warning, without ioremapping; the fictional `AML_W*_REG_*`/MMIO, IRQ, power, and W2L HW-acceleration/DMA/cache code in `platform/aml_bt_w*.c` has been removed, and the platform drivers now only manage the optional `bififo` clock; combo-chip PMU/AON should be accessed via the transport layer (usb/sdio/pci/uart).
 - For the complete W1/W1U SDIO power-on/off sequence (including 0x231 host_req, A12/A14/A15/A17/A18/A20/A22, FSM waits and unlock), see Sections 2/3 of [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md).
 
 ---

@@ -30,7 +30,7 @@
 - **WiFi 栈现状**：`wifi/w1` 使用 mac80211 驱动 `aml_w1_mac80211.ko`（STA/AP/P2P、HT/VHT80、硬件 CAM/WEP/TKIP/CCMP/PMF、A-MPDU、PS、WoL/ARP agent 映射、monitor/Action 注入、TX 吞吐与持续传输稳定性修正均已实现并完成实机验证；已完成 TX buffer 复用、SDIO 大聚合直写、聚合级 A-MPDU status、8-MPDU 聚合、mac80211 TXQ 调度、RX 批量提交和 RX `page_pool`/`build_skb` skb 缓冲池/回收性能优化），共享 SDIO/PMU 层为 `aml_sdio.ko`；旧 `vlsicomm` WiFi 栈已移除；`wifi/w2` 尚未移植，**W2 WiFi 当前暂不移植**，详见 [docs/zh_CN/WIFI_PORTING_STATUS.md](./docs/zh_CN/WIFI_PORTING_STATUS.md)、[docs/zh_CN/W1_WIFI_MAC80211_PLAN.md](./docs/zh_CN/W1_WIFI_MAC80211_PLAN.md)、[docs/zh_CN/W1_WIFI_PERFORMANCE_OPTIMIZATION.md](./docs/zh_CN/W1_WIFI_PERFORMANCE_OPTIMIZATION.md) 和 [CAPABILITY_MATRIX.md](./docs/zh_CN/CAPABILITY_MATRIX.md)。
 - **剩余验证项**（详见 [docs/zh_CN/LEGACY_MODERN_MAPPING.md](./docs/zh_CN/LEGACY_MODERN_MAPPING.md) 和 [docs/zh_CN/ARCHITECTURE.md](./docs/zh_CN/ARCHITECTURE.md) 第 10 节）：
   - **W1U/W2/W2L USB/SDIO/UART 与 W2 PCIe 均无硬件验证**（仅 W1 实机验证）；
-  - `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base=NULL` 且不会访问 MMIO，后续可清理；
+  - 已清理：`platform/aml_bt_w*.c` 的 AI 生成 HW 加速/DMA/cache/MMIO/IRQ 死代码已移除，仅保留可选 `bififo` 时钟管理；
   - USB：W2 `BT_INTR_TRANS_FLAG`/`rxrd` 与 `cbw_inline` 默认关闭需实测；W2L 15.4 记录对齐待验证；
   - SDIO/PCIe 与未移植的 W2/W2L WiFi 驱动之间的 PM/电源协调（`w2_g_wifi_pm`/`g_wifi_pm` 通过 `symbol_get()` 运行时查找，缺失时跳过并告警）；
   - SCO TX 按旧驱动状态仍未实现。

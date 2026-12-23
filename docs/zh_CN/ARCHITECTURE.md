@@ -127,14 +127,14 @@
 ## 3. 平台层 `platform/`
 
 - `aml_bt_platform.c`：`aml_bt_platform_detect_type()`（优先 `aml,platform`，否则 `aml,hw-rev`：≥0x30 W2L、≥0x20 W2、≥0x10 W1，默认 W2）、`aml_bt_platform_get_config()`（读取 IRQ、features、fw_version；MMIO resource 仅记录物理地址，`reg_base=NULL` 并警告，不 ioremap）、`aml_bt_platform_name()`。
-- `aml_bt_w1.c` / `aml_bt_w2.c` / `aml_bt_w2l.c`：独立 platform driver，仅记录平台识别/配置信息；现代代码中 `dev->base` 始终为 NULL，不再 ioremap 或读写虚构的 `AML_W*_REG_*`/`0xc1000000` MMIO 模型（残留的硬件加速/DMA/cache 代码不会执行，属于平台抽象层的死代码，不能当作真实硬件能力）。
+- `aml_bt_w1.c` / `aml_bt_w2.c` / `aml_bt_w2l.c`：独立 platform driver，仅管理可选的 `bififo` 时钟并记录传输模式；已移除虚构的 `AML_W*_REG_*`/`0xc1000000` MMIO、平台 IRQ、电源控制及 W2L HW 加速/DMA/cache 死代码，不再访问 SoC MMIO。
 - `aml_bt_platform_type` 已补充 `AML_BT_PLATFORM_W1U=4`，`aml_bt_platform_name()` 同步支持。
 - **重要约束**：真实 BT 控制/状态为芯片 AHB 域（`0xf03000` PMU、`0xf00000` AON、`0x00300000` ICCM、`0x00400000` DCCM），只能通过传输层命令访问（由 `struct aml_bt_dev` 的 `read_reg/write_reg/read_mem/write_mem` 回调提供）：
   - USB：CBW `CMD_READ_REG/CMD_WRITE_REG/CMD_READ_SRAM/CMD_WRITE_SRAM`；
   - SDIO：func5（W1/W1U）或 func7（W2/W2L）的寄存器/SRAM 窗口（`RG_SCFG_FUNCx_BADDR_A` 配置高 15 位地址）；
   - PCIe：BAR 映射后的 AON/CPU 域；
   - UART：TCI `0xfef0/0xfef1` 厂商命令。
-  - 因此平台驱动中基于 `ioremap` 的 PMU/IRQ 寄存器实现仅适用于旧 SoC 集成式 BT，不适用于 combo 芯片；W1 SDIO 真正的上电时序已在 `transport/sdio/aml_bt_sdio.c: aml_bt_sdio_w1_power_on()` 中移植。
+  - 平台驱动不再包含基于 `ioremap` 的 PMU/IRQ 寄存器实现；W1 SDIO 真正的上电时序已在 `transport/sdio/aml_bt_sdio.c: aml_bt_sdio_w1_power_on()` 中移植。
 
 ## 4. 传输层 `transport/`
 
@@ -271,7 +271,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
   - bit5 = POWER 键，bit6 = NETFLIX 键，清位后通过 input 设备 `input_btdrv` 上报 `KEY_POWER`/`KEY_NETFLIX`；
   - `irq_handle` 控制是否处理（suspend/resume 时切换）。
 - 现代 `aml_bt_dt.c` 已注册 `input_btrcu`，`aml_bt_wakeup_isr` → `aml_bt_wake_work` 会激活 `wakeup_source`、读取并清理 `RG_AON_A17` bit5/6、上报按键，然后调用 `aml_bt_wakeup_irq()` 退出睡眠。
-- 平台/传输层 IRQ（`aml_bt_irq_handler`、`aml_bt_w1/w2/w2l_irq_handler`）存在但数据面不依赖它们；对于 combo 芯片，真实中断状态应通过 AON 寄存器查询。
+- 核心 `aml_bt_irq_handler` 存在但数据面不依赖它；平台驱动中的虚构 `aml_bt_w1/w2/w2l_irq_handler` 已随死代码移除。对于 combo 芯片，真实中断状态应通过 AON 寄存器查询。
 
 ## 7. 功耗与休眠时序（真实硬件）
 
@@ -288,7 +288,7 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 | WiFi/BT 协同 | WiFi USB suspend 等待 BT 清 `AON_A24 bit25`（最长 8s），再等 WiFi `drv_suspend_cnt`（12s）；BT 读 `bus_suspend_cnt` 决定是否等待 |
 | shutdown | 写 rclist → 置 AON_A24 bit27（W2L 额外 AON_A16 bit28）；WiFi 侧调用 `g_bt_shutdown_func` 后写 AON_A16 bit28 |
 
-**当前现代 PM 状态**：`core/aml_bt_pm.c` 在 suspend/resume 中调用传输层 `transport_suspend/transport_resume`；真实 AON/PMU 操作由 SDIO/USB/PCIe 传输层通过各自寄存器/共享内存回调完成，`platform/aml_bt_w1/w2/w2l.c` 仅保留平台识别信息且 `dev->base=NULL`，不访问虚构 MMIO 寄存器。
+**当前现代 PM 状态**：`core/aml_bt_pm.c` 在 suspend/resume 中调用传输层 `transport_suspend/transport_resume`；真实 AON/PMU 操作由 SDIO/USB/PCIe 传输层通过各自寄存器/共享内存回调完成，`platform/aml_bt_w1/w2/w2l.c` 仅管理可选 `bififo` 时钟，不包含 MMIO/电源寄存器操作。
 
 ## 8. 错误恢复
 
@@ -337,8 +337,8 @@ Event/指针区偏移：`+0x00` type r，`+0x04` event r，`+0x0c` data r，`+0x
 3. SDIO/USB/PCIe 的 W2 WiFi 挂起握手弱引用 `w2_g_wifi_pm`；W2L SDIO 使用 `g_wifi_pm`；若对应 WiFi 驱动未加载则跳过握手并告警。
 4. W2L 15.4 USB FIFO 帧格式/环形指针偏移按旧 `w2l_usb_bt.c` 实现，仍需 W2L 硬件验证。
 5. RF 参数仍以 `aml_bt.conf` 的 `BtAntenna`/`BtSink` 为准；旧 `#if 0` 的 `aml_bt_rf.txt`/`a2dp_mode_cfg.txt` 解析未启用。
-6. `platform/aml_bt_w*.c` 仍残留未执行的 AI 生成 HW 加速/DMA/cache 死代码，`dev->base` 为 NULL 且不会访问 MMIO，后续可清理。
+6. 已清理：`platform/aml_bt_w*.c` 已移除未执行的 AI 生成 HW 加速/DMA/cache、虚构 MMIO/IRQ/电源代码；平台驱动现在仅管理可选 `bififo` 时钟，不再访问 SoC MMIO。
 
 ---
 
-**最后更新**: 2026-12-20（对齐当前生命周期、PM、平台层、W1 WiFi 状态与 W1 实机验证范围）
+**最后更新**: 2026-12-23（清理平台层虚构 MMIO/HW 加速/DMA/cache 死代码）

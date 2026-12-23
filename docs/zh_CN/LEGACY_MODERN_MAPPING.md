@@ -47,7 +47,7 @@
 
 ### 2.2 上电与 PMU/PM 模型
 
-- `platform/aml_bt_w1.c`/`w2.c`/`w2l.c` 仅保留平台识别/配置信息；现代 probe 强制 `dev->base = NULL`，不再 ioremap 或写 `AML_W1_REG_POWER_CTRL`/`0xc1000000` 等虚构 MMIO。残留的 DMA/cache/HW 加速代码不会执行。
+- `platform/aml_bt_w1.c`/`w2.c`/`w2l.c` 仅管理可选 `bififo` 时钟并记录传输模式；已移除虚构的 MMIO/IRQ/电源及 DMA/cache/HW 加速代码，不再 ioremap 或访问 `AML_W1_REG_POWER_CTRL`/`0xc1000000` 等虚构寄存器。
 - 真实 AON/PMU 访问一律通过传输层的 `read_reg/write_reg/read_mem/write_mem`：
   - W1/W1U SDIO：func1 `0x231` host_req + func5 寄存器窗口；PMU A11-A22/AON；W1 上电/下电完整移植。
   - W1U/W2/W2L USB：CBW 访问 `0xf030xx`、AON 与 SRAM。
@@ -102,7 +102,7 @@
 2. USB：W2 `BT_INTR_TRANS_FLAG`/`w2_auc_cmd_rxrd_set` 与 `cbw_inline` 默认关闭，需实测确认；数据面固定为 CBW/SRAM 轮询。
 3. W2L 15.4 USB FIFO 记录对齐/流控需硬件验证。
 4. W2/W2L SDIO/PCIe 与对应 WiFi 公共驱动的 PM/电源协调。
-5. `platform/aml_bt_w*.c` 残留未执行的 HW 加速/DMA/cache 死代码，可在后续清理。
+5. （已清理）`platform/aml_bt_w*.c` 的 HW 加速/DMA/cache/MMIO/IRQ 死代码已移除，仅保留可选 `bififo` 时钟管理。
 6. SCO TX 仍按旧驱动状态保持未实现（旧 USB/SDIO `case HCI_SCODATA_PKT` 为空）。
 
 ---

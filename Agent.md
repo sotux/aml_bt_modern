@@ -37,7 +37,7 @@
 3. **W1U SDIO ADD patch 顺序**：UART 流程为 `update_baudrate -> dev->uart_prepare -> download_fw`；`uart_prepare` 回调执行 W1U ADD patch，对应旧 `hciattach` 的 `/dev/stpbt` 顺序。
 4. **W2L 15.4 数据面仅存在于 USB**：`HCI_15P4_PKT(0x10)` 的独立 RX/TX FIFO 只对 W2L USB 生效；W2 不应误走 15.4 路径。
 5. **固件格式为真实裸头**：W1/W2/W2L 8 字节头；W1U 12 字节头含 ADD 区；W2L ROM 384K。固件名必须按平台选择，不要恢复虚构 magic/segment 格式。
-6. **PMU/AON 只能通过传输层访问**：`platform/aml_bt_w*.c` 仅保存平台识别信息，现代 probe 中 `dev->base = NULL`，残留的 MMIO/DMA/cache 代码不会执行。不要重新引入虚构的 SoC MMIO 寄存器模型。
+6. **PMU/AON 只能通过传输层访问**：`platform/aml_bt_w*.c` 仅管理可选 `bififo` 时钟并记录传输模式；虚构的 MMIO/IRQ/电源/DMA/cache/HW 加速代码已移除。不要重新引入虚构的 SoC MMIO 寄存器模型。
 7. **PM 符号按平台区分**：W2 使用 `w2_g_wifi_pm.bus_suspend_cnt`；W2L SDIO 旧代码使用 `g_wifi_pm.drv_suspend_cnt`；W2L USB 不依赖 `w2_g_wifi_pm`。不要直接引用未定义/弱数据符号（clang 会生成 GOT 重定位，arm64 5.15 模块加载器不支持）；统一用 `symbol_get()`/`symbol_put()` 运行时查找，符号缺失时跳过并告警。
 8. **RC list 地址**：W1U SDIO `0xa163c0`，W1U USB `0x93bba0`，W2/W2L `0x514940`。
 9. **配置字段分离**：`ManfData` 解析到独立 `manf_data[48]`（W2 USB 下载后写 `0x514970`），`APCF_config_manf_data` 使用独立缓冲区。UART `0xFC22` wakeup 参数按旧 `hciattach` 语义处理，不要混用这两个配置。
@@ -51,7 +51,7 @@
 | `transport/sdio/` | SDIO 侧带、PMU/AON、RC list、W2/W2L 功能号路由 |
 | `transport/uart/` | TCI 固件下载、H4/15.4 ldisc、hci_dev 注册 |
 | `transport/pci/` | W2-only PCIe 侧带 + UART HCI 启动 |
-| `platform/` | 平台识别与配置；不要依赖其虚构 MMIO 模型 |
+| `platform/` | 平台识别与配置；`aml_bt_w*.c` 仅管理可选 `bififo` 时钟，无 MMIO 模型 |
 | `firmware/` | 固件名称选择、裸头解析、`aml_bt.conf` 与固件文件 |
 | `wifi/w1/` | W1 WiFi：`vmac/` 仅保留共享 SDIO/PMU 层（`aml_sdio.ko`）、mac80211 所需 HAL 头文件、`wifi_hal_txdesc.c` 与 RF 配置；`mac80211/` 是实机验证的 `aml_w1_mac80211.ko`（HT/VHT80、WPA2/WEP/TKIP/PMF、P2P、A-MPDU、PS/WoWLAN 等）；旧 `vlsicomm` 栈已删除；W2 WiFi 未移植且暂不移植 |
 | `docs/zh_CN/` | 中文文档：架构、实现、测试、排障、旧驱动分析与 WiFi/固件分析文档 |

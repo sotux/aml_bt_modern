@@ -132,14 +132,14 @@ Notes:
 ## 3. Platform Layer `platform/`
 
 - `aml_bt_platform.c`: `aml_bt_platform_detect_type()` (prefers `aml,platform`, otherwise `aml,hw-rev`: ≥0x30 W2L, ≥0x20 W2, ≥0x10 W1, default W2), `aml_bt_platform_get_config()` (reads IRQ, features, fw_version; the MMIO resource only records the physical address, sets `reg_base=NULL` with a warning, and does not ioremap), `aml_bt_platform_name()`.
-- `aml_bt_w1.c` / `aml_bt_w2.c` / `aml_bt_w2l.c`: independent platform drivers that only record platform identification/configuration information; in the modern code `dev->base` is always NULL, and they no longer ioremap or read/write fictional `AML_W*_REG_*`/`0xc1000000` MMIO models (residual hardware acceleration/DMA/cache code never executes and is dead code in the platform abstraction layer; it must not be treated as real hardware capability).
+- `aml_bt_w1.c` / `aml_bt_w2.c` / `aml_bt_w2l.c`: independent platform drivers that only manage the optional `bififo` clock and log the transport mode; fictional `AML_W*_REG_*`/`0xc1000000` MMIO, platform IRQ, power-control, and W2L HW-acceleration/DMA/cache dead code has been removed, and they no longer access SoC MMIO.
 - `aml_bt_platform_type` has `AML_BT_PLATFORM_W1U=4` added, with `aml_bt_platform_name()` updated accordingly.
 - **Important constraint**: real BT control/status is in the chip AHB domain (`0xf03000` PMU, `0xf00000` AON, `0x00300000` ICCM, `0x00400000` DCCM) and can only be accessed through transport-layer commands (provided by the `read_reg/write_reg/read_mem/write_mem` callbacks of `struct aml_bt_dev`):
   - USB: CBW `CMD_READ_REG/CMD_WRITE_REG/CMD_READ_SRAM/CMD_WRITE_SRAM`;
   - SDIO: func5 (W1/W1U) or func7 (W2/W2L) register/SRAM window (`RG_SCFG_FUNCx_BADDR_A` configures the upper 15 address bits);
   - PCIe: BAR-mapped AON/CPU domain;
   - UART: TCI `0xfef0/0xfef1` vendor commands.
-  - Therefore, the ioremap-based PMU/IRQ register implementations in the platform drivers apply only to legacy SoC-integrated BT, not combo chips; the real W1 SDIO power-on sequence has been ported in `transport/sdio/aml_bt_sdio.c: aml_bt_sdio_w1_power_on()`.
+  - The platform drivers no longer contain ioremap-based PMU/IRQ register implementations; the real W1 SDIO power-on sequence has been ported in `transport/sdio/aml_bt_sdio.c: aml_bt_sdio_w1_power_on()`.
 
 ## 4. Transport Layer `transport/`
 
@@ -276,7 +276,7 @@ Notes:
   - bit5 = POWER key, bit6 = NETFLIX key; after clearing the bits, report `KEY_POWER`/`KEY_NETFLIX` through the input device `input_btdrv`;
   - `irq_handle` controls whether to handle it (toggled during suspend/resume).
 - The modern `aml_bt_dt.c` registers `input_btrcu`; `aml_bt_wakeup_isr` → `aml_bt_wake_work` activates the `wakeup_source`, reads and clears `RG_AON_A17` bit5/6, reports the keys, then calls `aml_bt_wakeup_irq()` to exit sleep.
-- Platform/transport IRQs (`aml_bt_irq_handler`, `aml_bt_w1/w2/w2l_irq_handler`) exist, but the data path does not depend on them; for combo chips, real interrupt status should be queried via AON registers.
+- The core `aml_bt_irq_handler` exists, but the data path does not depend on it; the fictional `aml_bt_w1/w2/w2l_irq_handler` callbacks were removed with the dead code. For combo chips, real interrupt status should be queried via AON registers.
 
 ## 7. Power and Sleep Sequencing (Real Hardware)
 
@@ -293,7 +293,7 @@ See [LEGACY_POWER_SEQUENCE.md](./LEGACY_POWER_SEQUENCE.md) for details. Key poin
 | WiFi/BT coordination | WiFi USB suspend waits for BT to clear `AON_A24 bit25` (up to 8s), then waits for WiFi `drv_suspend_cnt` (12s); BT reads `bus_suspend_cnt` to decide whether to wait |
 | shutdown | write rclist → set AON_A24 bit27 (W2L additionally AON_A16 bit28); the WiFi side calls `g_bt_shutdown_func` then writes AON_A16 bit28 |
 
-**Current modern PM state**: `core/aml_bt_pm.c` calls the transport layer's `transport_suspend/transport_resume` during suspend/resume; real AON/PMU operations are performed by the SDIO/USB/PCIe transport layers through their respective register/shared-memory callbacks; `platform/aml_bt_w1/w2/w2l.c` only retains platform identification information with `dev->base=NULL` and does not access fictional MMIO registers.
+**Current modern PM state**: `core/aml_bt_pm.c` calls the transport layer's `transport_suspend/transport_resume` during suspend/resume; real AON/PMU operations are performed by the SDIO/USB/PCIe transport layers through their respective register/shared-memory callbacks; `platform/aml_bt_w1/w2/w2l.c` only manage the optional `bififo` clock and contain no MMIO/power-register operations.
 
 ## 8. Error Recovery
 
@@ -342,8 +342,8 @@ Still requiring hardware verification / kept differences:
 3. SDIO/USB/PCIe weakly reference `w2_g_wifi_pm` for the W2 WiFi suspend handshake; W2L SDIO uses `g_wifi_pm`; if the corresponding WiFi driver is not loaded, the handshake is skipped with a warning.
 4. The W2L 15.4 USB FIFO frame format/ring pointer offsets follow legacy `w2l_usb_bt.c` and still require W2L hardware verification.
 5. RF parameters still follow `BtAntenna`/`BtSink` from `aml_bt.conf`; the legacy `#if 0` `aml_bt_rf.txt`/`a2dp_mode_cfg.txt` parsing is not enabled.
-6. `platform/aml_bt_w*.c` still contains unexecuted AI-generated HW acceleration/DMA/cache dead code; `dev->base` is NULL and MMIO is never accessed, and it can be cleaned up later.
+6. Cleaned up: `platform/aml_bt_w*.c` no longer contains the unexecuted AI-generated HW-acceleration/DMA/cache or fictional MMIO/IRQ/power dead code; the platform drivers now only manage the optional `bififo` clock and do not access SoC MMIO.
 
 ---
 
-**Last Updated**: 2026-12-20 (aligned with current lifecycle, PM, platform layer, W1 WiFi status, and W1 hardware verification scope)
+**Last Updated**: 2026-12-23 (platform layer fictional MMIO/HW-acceleration/DMA/cache dead code removed)

@@ -298,8 +298,8 @@ const char *aml_bt_platform_name(enum aml_bt_platform_type type);
 
 - `aml_bt_platform_detect_type()`：无 `of_node` 返回 `-ENODEV`；先读 `aml,platform`（`w1`/`w1u`/`w2`/`w2l`）；否则按 `aml,hw-rev` 判断（≥0x30 W2L，≥0x20 W2，≥0x10 W1），默认 W2。
 - `aml_bt_platform_get_config()`：检测平台类型、读取 `IORESOURCE_MEM` 的物理地址但**不 ioremap**（`reg_base=NULL`，如存在 MMIO resource 会打印警告，提示使用传输层寄存器访问）、读取 IRQ（缺失时告警并设为 0）、`aml,features`、`aml,fw-version`。
-- 头文件另外声明 `struct aml_bt_platform_ops`、`struct aml_bt_platform_device` 以及 `AML_BT_FEAT_*`、`AML_BT_POWER_*`、`AML_BT_FLAG_*` 常量；活跃的 probe/传输路径仅使用上述配置 helper，平台私有文件中的旧 MMIO 模型不参与真实硬件访问。
-- 注意：平台驱动 `platform/aml_bt_w1/w2/w2l.c` 中定义的 0xc1000000 等 MMIO 寄存器模型不是 combo 芯片真实 BT PMU/AON 地址；真实寄存器需经传输层命令访问，详见 [ARCHITECTURE.md](./ARCHITECTURE.md) 第 3/5 节。
+- 头文件仅保留平台类型、配置结构（`aml_bt_platform_config`）和配置 helper；已移除未使用的 `struct aml_bt_platform_ops`、`struct aml_bt_platform_device` 及平台头文件中的 `AML_BT_FEAT_*`、`AML_BT_POWER_*`、`AML_BT_FLAG_*` 常量。
+- 注意：平台驱动 `platform/aml_bt_w1/w2/w2l.c` 中虚构的 MMIO/IRQ/电源及 HW 加速/DMA/cache 代码已移除，现仅管理可选 `bififo` 时钟；真实 BT PMU/AON 寄存器需经传输层命令访问，详见 [ARCHITECTURE.md](./ARCHITECTURE.md) 第 3/5 节。
 
 ---
 
