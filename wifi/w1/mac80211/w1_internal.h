@@ -51,10 +51,10 @@ struct w1_tx_slot {
 
 struct w1_tx_agg {
 	u16 slots[W1_MAX_AMPDU_FRAMES];
+	u16 total_retry;
 	u8 total;
 	u8 done;
 	u8 acked;
-	u8 max_retry;
 	bool used;
 };
 

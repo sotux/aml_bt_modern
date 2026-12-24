@@ -378,7 +378,7 @@ static void w1_tx_alloc_agg(struct w1_dev *w1, int *slots, int n)
 	agg->total = n;
 	agg->done = 0;
 	agg->acked = 0;
-	agg->max_retry = 1;
+	agg->total_retry = 0;
 	for (i = 0; i < n; i++) {
 		agg->slots[i] = slots[i];
 		w1->tx_slots[slots[i]].agg_id = gid;
@@ -649,7 +649,8 @@ static void w1_tx_report_agg(struct w1_dev *w1, int gid)
 	bool success[W1_MAX_AMPDU_FRAMES] = { false };
 	bool acked[W1_MAX_AMPDU_FRAMES] = { false };
 	struct w1_tx_agg *agg;
-	u8 total, acked_count, max_retry;
+	u16 total_retry;
+	u8 total, acked_count, avg_retry;
 	int i;
 
 	spin_lock_bh(&w1->tx_slot_lock);
@@ -660,7 +661,7 @@ static void w1_tx_report_agg(struct w1_dev *w1, int gid)
 	}
 	total = agg->total;
 	acked_count = agg->acked;
-	max_retry = agg->max_retry;
+	total_retry = agg->total_retry;
 	for (i = 0; i < total; i++) {
 		int sid = agg->slots[i];
 
@@ -677,6 +678,16 @@ static void w1_tx_report_agg(struct w1_dev *w1, int gid)
 	agg->used = false;
 	spin_unlock_bh(&w1->tx_slot_lock);
 
+	/* mac80211/minstrel multiplies rates[0].count by ampdu_len for the
+	 * rate-control attempt count.  W1 reports the retry count per MPDU,
+	 * so report the mean per-MPDU attempts on the leader rather than the
+	 * single worst MPDU, which would overstate attempts for the whole
+	 * aggregate and skew minstrel's rate statistics.
+	 */
+	avg_retry = DIV_ROUND_UP(total_retry, total);
+	if (!avg_retry)
+		avg_retry = 1;
+
 	for (i = 0; i < total; i++) {
 		struct sk_buff *skb = skbs[i];
 		bool leader = i == 0;
@@ -688,7 +699,7 @@ static void w1_tx_report_agg(struct w1_dev *w1, int gid)
 		}
 		w1_tx_report_skb(w1, skb, success[i],
 				 leader ? acked_count == total : acked[i],
-				 leader ? max_retry : retry[i],
+				 leader ? avg_retry : retry[i],
 				 leader || !acked[i] ? ack_rssi[i] : 0,
 				 leader, total, acked_count);
 	}
@@ -1066,10 +1077,9 @@ void w1_tx_complete_process(struct w1_dev *w1)
 					&w1->tx_aggs[slot->agg_id];
 
 				agg->done++;
+				agg->total_retry += slot->retry;
 				if (slot->acked)
 					agg->acked++;
-				if (slot->retry > agg->max_retry)
-					agg->max_retry = slot->retry;
 				if (agg->done >= agg->total)
 					gid = slot->agg_id;
 			} else {
