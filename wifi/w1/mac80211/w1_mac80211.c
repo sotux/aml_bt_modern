@@ -237,6 +237,9 @@ static int w1_op_start(struct ieee80211_hw *hw)
 	struct w1_dev *w1 = hw->priv;
 	int ret;
 
+	/* the interrupt is requested in w1_hw_start() */
+	w1_tx_resume_sync(w1);
+
 	ret = w1_hw_start(w1);
 	if (ret)
 		return ret;
@@ -247,11 +250,22 @@ static int w1_op_start(struct ieee80211_hw *hw)
 	return 0;
 }
 
+static void w1_rx_level_work(struct work_struct *work)
+{
+	struct w1_dev *w1 = container_of(work, struct w1_dev, rx_level_work);
+	u8 level = w1_wanted_rx_level(w1);
+
+	if (READ_ONCE(w1->device_started) && !w1->suspended &&
+	    !w1_set_rx_level(w1, level))
+		WRITE_ONCE(w1->rx_level, level);
+}
+
 static void w1_op_stop(struct ieee80211_hw *hw)
 {
 	struct w1_dev *w1 = hw->priv;
 
 	w1_set_power_save(w1, false);
+	cancel_work_sync(&w1->rx_level_work);
 	cancel_delayed_work_sync(&w1->roc_work);
 	w1->roc_active = false;
 	w1->roc_saved_valid = false;
@@ -580,6 +594,10 @@ static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
 			w1_set_power_save(w1, false);
 			w1->sta_id = 0;
 		}
+		if (w1->associated != was_associated) {
+			WRITE_ONCE(w1->bcn_level, 0);
+			schedule_work(&w1->rx_level_work);
+		}
 	}
 
 	if (changed & BSS_CHANGED_ERP_PREAMBLE)
@@ -798,6 +816,7 @@ static void w1_op_sw_scan_start(struct ieee80211_hw *hw,
 	struct w1_dev *w1 = hw->priv;
 
 	w1->scan_in_progress = true;
+	schedule_work(&w1->rx_level_work);
 }
 
 static void w1_op_sw_scan_complete(struct ieee80211_hw *hw,
@@ -808,15 +827,39 @@ static void w1_op_sw_scan_complete(struct ieee80211_hw *hw,
 	w1->scan_in_progress = false;
 	if (hw->conf.chandef.chan)
 		w1_set_channel(w1, &hw->conf.chandef, 0);
+	schedule_work(&w1->rx_level_work);
+}
+
+#define W1_FLUSH_TIMEOUT_MS	200
+
+static bool w1_tx_idle(struct w1_dev *w1)
+{
+	bool idle;
+
+	/* tx_work counts a frame in flight before it leaves tx_queue */
+	if (!skb_queue_empty_lockless(&w1->tx_queue))
+		return false;
+	spin_lock_bh(&w1->tx_slot_lock);
+	idle = !w1->tx_inflight;
+	spin_unlock_bh(&w1->tx_slot_lock);
+	return idle;
 }
 
 static void w1_op_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			u32 queues, bool drop)
 {
 	struct w1_dev *w1 = hw->priv;
+	ktime_t end;
 
-	if (drop)
+	if (drop) {
 		w1_tx_drop_queue(w1);
+		return;
+	}
+
+	end = ktime_add_ms(ktime_get(), W1_FLUSH_TIMEOUT_MS);
+	while (!w1_tx_idle(w1) && READ_ONCE(w1->device_started) &&
+	       ktime_before(ktime_get(), end))
+		usleep_range(500, 1000);
 }
 
 static void w1_update_arp_agent(struct w1_dev *w1,
@@ -921,6 +964,7 @@ static int w1_op_suspend(struct ieee80211_hw *hw,
 	}
 
 	w1_update_arp_agent(w1, w1->vif, true);
+	cancel_work_sync(&w1->rx_level_work);
 	ret = w1_set_suspend(w1, true, 1, filters);
 	if (ret) {
 		w1_update_arp_agent(w1, w1->vif, false);
@@ -946,7 +990,9 @@ static int w1_op_resume(struct ieee80211_hw *hw)
 		pr_warn("aml_w1: wow resume failed: %d\n", ret);
 	w1_update_arp_agent(w1, w1->vif, false);
 	w1->suspended = false;
+	disable_irq(w1->irq);
 	w1_tx_resume_sync(w1);
+	enable_irq(w1->irq);
 	return 0;
 }
 
@@ -1004,6 +1050,8 @@ static int __init w1_init(void)
 	w1->hw = hw;
 	spin_lock_init(&w1->sta_lock);
 	INIT_DELAYED_WORK(&w1->roc_work, w1_roc_work);
+	INIT_WORK(&w1->rx_level_work, w1_rx_level_work);
+	w1->rx_level = W1_RX_LEVEL_DEFAULT;
 	hw->queues = 4;
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 		BIT(NL80211_IFTYPE_MONITOR) |

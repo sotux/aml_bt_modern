@@ -1546,7 +1546,7 @@ static int aml_init_wlan_mem(void)
     if (!wlan_preallocated_tx_desc_buf)
         return -ENOMEM;
 
-    wlan_preallocated_rx_buf = kvmalloc(RX_BUF_LEN, GFP_KERNEL | __GFP_NOFAIL);
+    wlan_preallocated_rx_buf = kmalloc(RX_BUF_LEN, GFP_KERNEL | __GFP_RETRY_MAYFAIL);
     if (!wlan_preallocated_rx_buf) {
         kfree(wlan_preallocated_tx_desc_buf);
         wlan_preallocated_tx_desc_buf = NULL;

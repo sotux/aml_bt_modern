@@ -91,6 +91,11 @@ struct w1_key_entry {
 	bool used;
 };
 
+/* Expected receive level, 256 + dBm */
+#define W1_RX_LEVEL_DEFAULT	174	/* -82 dBm, most sensitive */
+#define W1_RX_LEVEL_MAX		212	/* -44 dBm */
+#define W1_RX_LEVEL_STEP	5
+
 struct page_pool;
 
 struct w1_dev {
@@ -102,6 +107,7 @@ struct w1_dev {
 	u32 rx_pool_fallback;
 
 	struct mutex io_lock;
+	struct mutex tx_lock;		/* tx_work against w1_tx_drop_queue() */
 	spinlock_t tx_slot_lock;
 	spinlock_t tx_meta_lock;
 	spinlock_t sta_lock;
@@ -157,6 +163,9 @@ struct w1_dev {
 	u8 band;
 	u8 bssid[ETH_ALEN];
 	bool associated;
+	int bcn_level;		/* AP beacon level, 1/8 dBm, 0 = unknown */
+	u8 rx_level;		/* level the receiver is set for, 256 + dBm */
+	struct work_struct rx_level_work;
 	u8 sta_id;
 	u8 mac_addr[ETH_ALEN];
 	u8 tx_seq[8];
@@ -179,6 +188,8 @@ void w1_get_mac_addr(struct w1_dev *w1, u8 *addr);
 
 int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
 		   u8 vid);
+int w1_set_rx_level(struct w1_dev *w1, u8 level);
+u8 w1_wanted_rx_level(struct w1_dev *w1);
 int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr);
 int w1_set_bssid(struct w1_dev *w1, const u8 *bssid);
 int w1_register_sta(struct w1_dev *w1, u8 vid, u16 sta_id,

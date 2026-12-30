@@ -744,7 +744,8 @@ static void w1_fill_rx_fifo(struct w1_dev *w1)
 		if (w1->rx_buf) {
 			w1->rx_buf_prealloc = true;
 		} else {
-			w1->rx_buf = kvmalloc(w1->rx_buf_size, GFP_KERNEL);
+			w1->rx_buf = kmalloc(w1->rx_buf_size,
+					     GFP_KERNEL | __GFP_RETRY_MAYFAIL);
 			w1->rx_buf_prealloc = false;
 		}
 	}

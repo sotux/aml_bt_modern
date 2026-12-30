@@ -760,11 +760,8 @@ void w1_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
 	ieee80211_queue_delayed_work(hw, &w1->tx_work, 0);
 }
 
-static void w1_tx_work(struct work_struct *work)
+static void w1_tx_send_queue(struct w1_dev *w1)
 {
-	struct w1_dev *w1 = container_of(to_delayed_work(work),
-					 struct w1_dev, tx_work);
-
 	if (!READ_ONCE(w1->device_started))
 		return;
 
@@ -918,14 +915,35 @@ static void w1_tx_work(struct work_struct *work)
 	}
 }
 
+static void w1_tx_work(struct work_struct *work)
+{
+	struct w1_dev *w1 = container_of(to_delayed_work(work),
+					 struct w1_dev, tx_work);
+
+	mutex_lock(&w1->tx_lock);
+	w1_tx_send_queue(w1);
+	mutex_unlock(&w1->tx_lock);
+}
+
+/* Drop the frames not sent yet.  The chip still owns the others: their slots
+ * stay in use until it reports them.
+ */
 void w1_tx_drop_queue(struct w1_dev *w1)
 {
 	struct sk_buff *skb;
-	int i;
 
+	mutex_lock(&w1->tx_lock);
 	while ((skb = skb_dequeue(&w1->tx_queue)) != NULL)
 		dev_kfree_skb_any(skb);
 	w1_tx_meta_clear(w1);
+	mutex_unlock(&w1->tx_lock);
+}
+
+/* The chip is stopped for good, nothing will be reported any more */
+static void w1_tx_free_all_slots(struct w1_dev *w1)
+{
+	struct sk_buff *skb;
+	int i;
 
 	spin_lock_bh(&w1->tx_slot_lock);
 	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
@@ -942,23 +960,16 @@ void w1_tx_drop_queue(struct w1_dev *w1)
 	spin_unlock_bh(&w1->tx_slot_lock);
 }
 
+/* Collect what the chip finished while its interrupt was off.  Call it with
+ * the interrupt off: the handler uses the same buffer and counters.
+ */
 void w1_tx_resume_sync(struct w1_dev *w1)
 {
-	struct hw_interface *hif = w1->hif;
-	struct tx_complete_status *txc = w1->tx_status_buf;
-
-	if (!txc || !hif || !hif->hw_config.txcompleteaddress)
+	if (!w1->tx_status_buf || !w1->hif->hw_config.txcompleteaddress)
 		return;
-	hif->hif_ops.hi_read_sram((unsigned char *)txc,
-				  (unsigned char *)(SYS_TYPE)
-				  hif->hw_config.txcompleteaddress,
-				  offsetof(struct tx_complete_status, tx_status));
+	w1_tx_complete_irq(w1);
 	spin_lock_bh(&w1->tx_slot_lock);
-	w1->tx_page_free = hif->hw_config.txpagenum;
-	w1->tx_inflight = 0;
 	w1->tx_wait_since = 0;
-	w1->tx_done_counter = txc->txdoneframecounter;
-	w1->tx_page_done_counter = txc->txpagecounter;
 	spin_unlock_bh(&w1->tx_slot_lock);
 }
 
@@ -966,6 +977,7 @@ int w1_tx_init(struct w1_dev *w1)
 {
 	skb_queue_head_init(&w1->tx_queue);
 	INIT_DELAYED_WORK(&w1->tx_work, w1_tx_work);
+	mutex_init(&w1->tx_lock);
 	spin_lock_init(&w1->tx_meta_lock);
 	memset(w1->tx_slots, 0, sizeof(w1->tx_slots));
 	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
@@ -981,6 +993,7 @@ void w1_tx_deinit(struct w1_dev *w1)
 {
 	cancel_delayed_work_sync(&w1->tx_work);
 	w1_tx_drop_queue(w1);
+	w1_tx_free_all_slots(w1);
 	kfree(w1->tx_status_buf);
 	w1->tx_status_buf = NULL;
 	kfree(w1->tx_buf);

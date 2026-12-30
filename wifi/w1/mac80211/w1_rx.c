@@ -101,6 +101,27 @@ static void w1_rx_fill_status(struct w1_dev *w1, struct sk_buff *skb,
 	}
 }
 
+/* Follow the level of our AP's beacons */
+static void w1_rx_track_beacon(struct w1_dev *w1, struct sk_buff *skb,
+			       const HW_RxDescripter_bit *rxd)
+{
+	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+	int rssi = (s8)rxd->RxRSSI_ant0;
+	int level;
+
+	if (skb->len < sizeof(struct ieee80211_hdr_3addr) || !rssi ||
+	    !w1->associated || w1->ap_mode ||
+	    !ieee80211_is_beacon(hdr->frame_control) ||
+	    !ether_addr_equal(hdr->addr3, w1->bssid))
+		return;
+
+	level = READ_ONCE(w1->bcn_level);
+	WRITE_ONCE(w1->bcn_level, level ? level + rssi - level / 8 : rssi * 8);
+	if (abs(w1_wanted_rx_level(w1) - READ_ONCE(w1->rx_level)) >=
+	    W1_RX_LEVEL_STEP)
+		schedule_work(&w1->rx_level_work);
+}
+
 static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
 			  const HW_RxDescripter_bit *rxd,
 			  struct list_head *rx_list)
@@ -135,6 +156,7 @@ static void w1_rx_deliver(struct w1_dev *w1, struct sk_buff *skb,
 	}
 
 	w1_rx_fill_status(w1, skb, rxd);
+	w1_rx_track_beacon(w1, skb, rxd);
 	ieee80211_rx_list(w1->hw, NULL, skb, rx_list);
 }
 
