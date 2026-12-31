@@ -25,6 +25,7 @@
 #include "wifi_hal_txdesc.h"
 #include "patch_fi_cmd.h"
 #include "wifi_aon_addr.h"
+#include "chip_intf_reg.h"
 #include "w1_sdio_bus_ops.h"
 
 #define W1_WIFI_FW_NAME "aml/w1_wifi_fw.bin"
@@ -94,6 +95,12 @@ static void w1_fw_event_process(struct w1_dev *w1)
 			/* Beacons are delivered through the normal RX path. */
 		} else if (normal->basic_info.event == DPD_CALIBRATION_EVENT) {
 			w1_dpd_calibration(w1);
+		} else if (normal->basic_info.event == TX_ERROR_EVENT) {
+			struct tx_error_event *err = (void *)normal;
+
+			pr_warn_ratelimited("aml_w1: tx error 0x%x, frame 0x%x\n",
+					    err->error_type, err->frame_type);
+			w1_tx_error_recover(w1);
 		}
 
 		event->event_data[0].data[28] = counter;
@@ -203,7 +210,50 @@ static unsigned char w1_pmu_status(struct w1_dev *w1)
 						RG_SDIO_PMU_STATUS);
 }
 
-static void w1_pmu_power_on(struct w1_dev *w1)
+/* Power the Wi-Fi part off, as the vendor recovery does: PHY, MAC and CPU in
+ * reset, PMU forced to sleep. The Bluetooth part has its own PMU registers.
+ */
+static void w1_pmu_power_off(struct w1_dev *w1)
+{
+	struct hw_interface *hif = w1->hif;
+	RG_BG_A16_FIELD_T reg_bg16;
+	RG_BG_A12_FIELD_T reg_bg12;
+	unsigned int reg;
+
+	/* rf dig back to dvdd09_ao, then its ldo and bg ldo off */
+	reg_bg16.data = hif->hif_ops.hi_read_word(RG_BG_A16);
+	reg_bg16.b.RG_WF_SLEEP_ENB = 0;
+	hif->hif_ops.hi_write_word(RG_BG_A16, reg_bg16.data);
+	reg_bg16.b.RG_WF_DVDD_LDO_EN = 0;
+	hif->hif_ops.hi_write_word(RG_BG_A16, reg_bg16.data);
+	msleep(2);
+	reg_bg12.data = hif->hif_ops.hi_read_word(RG_BG_A12);
+	reg_bg12.b.RG_WF_BG_EN = 0;
+	hif->hif_ops.hi_write_word(RG_BG_A12, reg_bg12.data);
+
+	reg = hif->hif_ops.hi_read_word(RG_AON_A29);
+	hif->hif_ops.hi_write_word(RG_AON_A29, reg | BIT(1) | BIT(0));
+
+	hif->hif_ops.hi_write_word(RG_PMU_A12, 0xbea2e);
+	hif->hif_ops.hi_write_word(RG_PMU_A14, 0x1);
+	hif->hif_ops.hi_write_word(RG_PMU_A16, 0x0);
+	msleep(2);
+	hif->hif_ops.hi_write_word(RG_PMU_A18, 0x8700);
+	hif->hif_ops.hi_write_word(RG_PMU_A20, 0x3ff01ff);
+	hif->hif_ops.hi_write_word(RG_PMU_A17, 0x703);
+
+	/* rf idle */
+	reg = hif->hif_ops.hi_read_word(RG_AON_A30);
+	hif->hif_ops.hi_write_word(RG_AON_A30, reg | BIT(12));
+
+	hif->hif_ops.hi_write_word(RG_PMU_A22, 0x707);
+	hif->hif_ops.hi_write_word(RG_INTF_CPU_CLK, 0x4f070001);
+	hif->hif_ops.hi_bottom_write8(SDIO_FUNC1, RG_SDIO_PMU_HOST_REQ,
+				      (PMU_SLEEP_MODE << 1) | BIT(0));
+	msleep(50);
+}
+
+static void w1_pmu_power_on(struct w1_dev *w1, bool restart)
 {
 	struct hw_interface *hif = w1->hif;
 	unsigned char host_req_status;
@@ -238,7 +288,7 @@ static void w1_pmu_power_on(struct w1_dev *w1)
 	hif->hif_ops.hi_write_word(RG_BG_A16, reg_bg16.data);
 	msleep(2);
 
-	hif->hif_ops.hi_write_word(RG_PMU_A12, 0x2a2c);
+	hif->hif_ops.hi_write_word(RG_PMU_A12, restart ? 0x16a2c : 0x2a2c);
 	hif->hif_ops.hi_write_word(RG_PMU_A14, 0x1);
 	hif->hif_ops.hi_write_word(RG_PMU_A17, 0x700);
 	hif->hif_ops.hi_write_word(RG_PMU_A20, 0x0);
@@ -271,6 +321,24 @@ static void w1_pmu_power_on(struct w1_dev *w1)
 	}
 
 	pr_debug("aml_w1: PMU powered on (0x%x)\n", wifi_pmu_status);
+}
+
+/* The Wi-Fi firmware clears this bit when it starts.  It is set again later in a
+ * cold start, but not when only the Wi-Fi part is started again: the wake-up
+ * pulse on gpioA18 then does not get out of the chip.
+ */
+static bool w1_wake_pin_get(struct w1_dev *w1)
+{
+	return w1->hif->hif_ops.hi_read_word(RG_AON_A8) & BIT(0);
+}
+
+static void w1_wake_pin_restore(struct w1_dev *w1, bool set)
+{
+	struct hw_interface *hif = w1->hif;
+
+	if (set)
+		hif->hif_ops.hi_write_word(RG_AON_A8,
+			hif->hif_ops.hi_read_word(RG_AON_A8) | BIT(0));
 }
 
 static void w1_sdio_calibration(struct w1_dev *w1)
@@ -669,6 +737,10 @@ int w1_send_cmd(struct w1_dev *w1, void *cmd, size_t len)
 	struct _FIFO_SHARE_CTRL *fifo = &hif->CmdDownFifo;
 	unsigned int loop = 0;
 
+	if (READ_ONCE(w1->powering_off))
+		return -ENODEV;
+	if (READ_ONCE(w1->suspended))
+		return -EBUSY;
 	if (!w1_sdio_ops()->wifi_sdio_access())
 		return -EIO;
 	if (!fifo->FDN || len > fifo->FDL)
@@ -690,6 +762,7 @@ int w1_send_cmd(struct w1_dev *w1, void *cmd, size_t len)
 			break;
 		}
 		if (loop++ > 10000) {
+			WRITE_ONCE(w1->cmd_timeout, true);
 			mutex_unlock(&w1->io_lock);
 			return -ETIMEDOUT;
 		}
@@ -726,6 +799,7 @@ int w1_send_cmd_sync(struct w1_dev *w1, void *cmd, size_t len)
 			return ((u8 *)cmd)[0] == cmd_id ? 0 : -EIO;
 		}
 		if (loop++ > 10000) {
+			WRITE_ONCE(w1->cmd_timeout, true);
 			mutex_unlock(&w1->io_lock);
 			return -ETIMEDOUT;
 		}
@@ -826,6 +900,7 @@ static int w1_sdio_pm_resume(struct device *dev)
 int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 {
 	struct hw_interface *hif;
+	bool wake_pin;
 	int ret;
 	int i;
 
@@ -863,6 +938,7 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 	w1->hif = hif;
 
 	mutex_init(&w1->io_lock);
+	mutex_init(&w1->chan_lock);
 	spin_lock_init(&w1->tx_slot_lock);
 
 	bus->set_in_insmod(true);
@@ -871,7 +947,8 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 			    WIFI_POWER_CHANGE_SHIFT);
 
 	w1_sdio_calibration(w1);
-	w1_pmu_power_on(w1);
+	w1_pmu_power_on(w1, false);
+	wake_pin = w1_wake_pin_get(w1);
 
 	ret = w1_download_firmware(w1);
 	if (ret)
@@ -902,6 +979,7 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev)
 	 * host init and before the first data frame. */
 	w1_rf_init(w1);
 	w1_set_coexist_en(w1, 1);
+	w1_wake_pin_restore(w1, wake_pin);
 
 	/* Wake callback used by aml_sdio.ko for every shared SDIO access. */
 	bus->set_wake_cb(w1_wake_fw_req);
@@ -943,8 +1021,15 @@ void w1_hw_remove(struct w1_dev *w1)
 
 	if (w1->ps_enabled)
 		w1_set_power_save(w1, false);
-	if (w1->suspended)
+	if (w1->suspended) {
+		w1->suspended = false;
 		w1_set_suspend(w1, false, 0, 0);
+	}
+
+	/* The next load must not find the old firmware running: it does not
+	 * always start the new one, and the SDIO bus is then lost.
+	 */
+	w1_pmu_power_off(w1);
 
 	if (bus) {
 		bus->clear_wake_cb(w1_wake_fw_req);
@@ -956,6 +1041,56 @@ void w1_hw_remove(struct w1_dev *w1)
 
 	kfree(w1->hif);
 	w1->hif = NULL;
+}
+
+/* Open the host interrupt again, in case one was only missed */
+void w1_reopen_irq(struct w1_dev *w1)
+{
+	w1->hif->hif_ops.hi_write_word(RG_WIFI_IF_FW2HST_CLR, SDIO_FW2HOST_EN);
+}
+
+/* Same sequence as w1_hw_probe(), on a chip that stopped answering */
+int w1_restart_chip(struct w1_dev *w1)
+{
+	const struct w1_sdio_bus_ops *bus = w1_sdio_ops();
+	bool wake_pin = false;
+	int try, ret = -EIO;
+
+	for (try = 1; try <= 3; try++) {
+		w1->fw_ps_status = HAL_FW_IN_ACTIVE;
+		w1->ps_enabled = false;
+		w1->suspended = false;
+		bus->set_in_insmod(true);
+		bus->set_probe_done(false);
+
+		w1_sdio_calibration(w1);
+		w1_pmu_power_off(w1);
+		w1_pmu_power_on(w1, true);
+		wake_pin |= w1_wake_pin_get(w1);
+		ret = w1_download_firmware(w1);
+		if (!ret)
+			ret = w1_wait_device_id(w1);
+		if (!ret) {
+			w1_host_init(w1);
+			w1_set_mac_control_default(w1);
+			w1_fill_rx_fifo(w1);
+			w1_rx_flush(w1);
+			WRITE_ONCE(w1->cmd_timeout, false);
+			w1_rf_init(w1);
+			w1_set_coexist_en(w1, 1);
+			w1_wake_pin_restore(w1, wake_pin);
+			if (READ_ONCE(w1->cmd_timeout))
+				ret = -ETIMEDOUT;
+		}
+		bus->set_probe_done(true);
+		bus->set_in_insmod(false);
+		pr_warn("aml_w1: chip restart, try %d: %d\n", try, ret);
+		if (!ret)
+			return 0;
+		/* longer than the cached PMU check of aml_sdio */
+		msleep(600);
+	}
+	return ret;
 }
 
 int w1_hw_start(struct w1_dev *w1)
@@ -999,6 +1134,8 @@ unsigned char w1_wake_fw_req(void)
 
 	if (w1->fw_ps_status == HAL_FW_IN_ACTIVE)
 		return 1;
+	if (READ_ONCE(w1->suspended))
+		return 0;
 
 	while (loop++ < 1000) {
 		unsigned char fw_st;

@@ -1,4 +1,7 @@
+#include <linux/completion.h>
+#include <linux/workqueue.h>
 #include "w1_sdio.h"
+#include <asm/unaligned.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 
@@ -53,6 +56,10 @@ static bool aml_w1_sdio_bus_owned_by_current(void)
 
 #define SDIO_DMA_BUF_SIZE    PAGE_SIZE
 static void *sdio_dma_buf[SDIO_MAX_FUNCS];
+
+#define W1_SHUTDOWN_TIMEOUT_MS 3000
+static const char *w1_shutdown_step = "queued";
+static bool w1_shutdown_aborted;
 
 void w1_aml_wifi_sdio_power_lock(void)
 {
@@ -401,6 +408,9 @@ static int aml_w1_sdio_check_alive(void)
     static unsigned long next_check;
     unsigned char fw_st;
 
+    if (READ_ONCE(w1_shutdown_aborted))
+        return -1;
+
     if (checked && time_before(jiffies, next_check))
         return alive ? 0 : -1;
 
@@ -416,12 +426,44 @@ static int aml_w1_sdio_check_alive(void)
     }
 
     alive = true;
-    if (fw_st != 6)
+    /* asleep is normal until the start sequence wakes the chip */
+    if (fw_st != 6 && !w1_wifi_in_insmod)
         pr_err_ratelimited("aml_w1_sdio: BUG! fw_st %x\n", fw_st);
     return 0;
 }
 
 //cmd53
+/*
+ * Checked read. A marker is put in the first and last word before the
+ * transfer: if it is still there afterwards, the data did not reach memory.
+ */
+#define W1_READ_MARKER 0x5ac3913cU
+#define W1_READ_TRIES 3
+
+static int w1_sdio_checked_read(unsigned char func_num, int incr_addr, int addr, void *buf, size_t len)
+{
+    bool marked = len >= sizeof(u32);
+    int try, result;
+
+    for (try = 1; try <= W1_READ_TRIES; try++) {
+        bool stale = false;
+
+        if (marked) {
+            put_unaligned(W1_READ_MARKER, (u32 *)buf);
+            put_unaligned(W1_READ_MARKER, (u32 *)(buf + len - sizeof(u32)));
+        }
+        result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_READ, addr, buf, len);
+        if (marked && result == SDIOH_API_RC_SUCCESS)
+            stale = get_unaligned((u32 *)buf) == W1_READ_MARKER ||
+                    get_unaligned((u32 *)(buf + len - sizeof(u32))) == W1_READ_MARKER;
+        if (result == SDIOH_API_RC_SUCCESS && !stale)
+            return result;
+        pr_err_ratelimited("aml_w1: sdio read %s, func %d addr 0x%x len %zu, try %d\n",
+                           stale ? "returned old data" : "failed", func_num, addr, len, try);
+    }
+    return SDIOH_API_RC_FAIL;
+}
+
 static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, size_t len, int incr_addr)
 {
     void *kmalloc_buf = NULL;
@@ -512,11 +554,12 @@ static int aml_w1_sdio_bottom_read(unsigned char func_num, int addr, void *buf, 
         return SDIOH_API_RC_FAIL;
     }
 
-    result = _aml_w1_sdio_request_buffer(func_num, incr_addr, SDIO_READ, addr, kmalloc_buf, len);
+    result = w1_sdio_checked_read(func_num, incr_addr, addr, kmalloc_buf, len);
 
     if (func_num != SDIO_FUNC6)
     {
-        memcpy(buf, kmalloc_buf, len);
+        if (result == SDIOH_API_RC_SUCCESS)
+            memcpy(buf, kmalloc_buf, len);
         if (need_free_buf)
             kfree(kmalloc_buf);
     }
@@ -546,7 +589,7 @@ static int aml_w1_sdio_check_fw_status_locked(void)
                         fw_st);
         return -1;
     }
-    if (fw_st != 6)
+    if (fw_st != 6 && !w1_wifi_in_insmod)
         pr_err_ratelimited("aml_w1_sdio_bottom_write: BUG! fw_st %x\n", fw_st);
     return 0;
 }
@@ -845,7 +888,7 @@ static void   aml_w1_sdio_write_reg8(unsigned long sram_addr, unsigned long sram
 
 static unsigned long  aml_w1_sdio_read_reg32(unsigned long sram_addr)
 {
-    unsigned long sramdata;
+    unsigned long sramdata = 0;
 
     w1_g_w1_hif_ops.hi_bottom_read(SDIO_FUNC1, sram_addr&SDIO_ADDR_MASK, &sramdata, 4, SDIO_OPMODE_INCREMENT);
     return sramdata;
@@ -1180,7 +1223,7 @@ static void write_byte_8ba(unsigned char Bus, unsigned char SlaveAddr,
             pr_err("-------[ERR]-----> i2c[W] err\n");
             break;
         }
-    } while (tmp & (1 << 2));
+    } while ((tmp & (1 << 2)) && !READ_ONCE(w1_shutdown_aborted));
 
 }
 
@@ -1224,7 +1267,7 @@ static unsigned char read_byte_8ba(unsigned char Bus, unsigned char SlaveAddr, u
             pr_err("-------[ERR]-----> i2c[W] err\n");
             break;
         }
-    } while (tmp & (1 << 2));
+    } while ((tmp & (1 << 2)) && !READ_ONCE(w1_shutdown_aborted));
 
     tmp  = aml_w1_sdio_read_word(I2C_TOKEN_RDATA_REG0) & 0xff;
     return (unsigned char)tmp;
@@ -1278,7 +1321,7 @@ static void write_word_32ba(unsigned char Bus, unsigned char SlaveAddr,
             ERROR_DEBUG_OUT("-------[ERR]-----> i2c[W] err\n");
             break;
         }
-    } while (tmp & (1 << 2));
+    } while ((tmp & (1 << 2)) && !READ_ONCE(w1_shutdown_aborted));
 }
 
 static unsigned int read_word_32ba(unsigned int SlaveAddr, unsigned int RegAddr)
@@ -1328,7 +1371,7 @@ static unsigned int read_word_32ba(unsigned int SlaveAddr, unsigned int RegAddr)
             ERROR_DEBUG_OUT("-------[ERR]-----> i2c[R] err\n");
             break;
         }
-    } while( tmp & (1 << 2));
+    } while ((tmp & (1 << 2)) && !READ_ONCE(w1_shutdown_aborted));
 
     tmp = aml_w1_sdio_read_word(I2C_TOKEN_RDATA_REG0);
     return tmp;
@@ -1452,35 +1495,57 @@ static void config_pmu_reg_off(void)
 }
 
 extern int wifi_irq_num(void);
-static void aml_sdio_shutdown(struct device *device)
+static DECLARE_COMPLETION(w1_shutdown_done);
+
+static void w1_shutdown_work_fn(struct work_struct *work)
 {
-    pr_debug("===>>> enter %s <<<===\n", __func__);
+    unsigned char awake = 1;
+
     if (w1_wifi_irq_enable == 1) {
+        WRITE_ONCE(w1_shutdown_step, "irq");
 #if (USE_SDIO_IRQ==1)
         struct sdio_func *func = w1_g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC1];
         sdio_claim_host(func);
         sdio_release_irq(func);
         sdio_release_host(func);
 #elif (USE_GPIO_IRQ==1)
-        unsigned int irq_num = wifi_irq_num();
-        disable_irq(irq_num);
+        disable_irq(wifi_irq_num());
 #endif
         w1_wifi_irq_enable = 0;
     }
-    shutdown_i += 1;
-    if (shutdown_i == 1) {
-        if (w1_wifi_hal_probe_done) {
+    if (w1_wifi_hal_probe_done) {
+        /* Wake it once. A chip that does not answer is left as it is, the
+         * next boot resets it.
+         */
+        WRITE_ONCE(w1_shutdown_step, "lock");
+        w1_aml_wifi_sdio_power_lock();
+        WRITE_ONCE(w1_shutdown_step, "wake");
+        if (w1_host_wake_w1_req != NULL)
+            awake = w1_host_wake_w1_req();
+        w1_aml_wifi_sdio_power_unlock();
+        if (awake) {
+            WRITE_ONCE(w1_shutdown_step, "power off");
             config_pmu_reg_off();
+        } else {
+            pr_warn("aml_sdio: chip asleep, power off skipped\n");
         }
-    } else if (shutdown_i == 7) {
-        shutdown_i = 0;
-        pr_debug("===>>> end <<<===\n");
-    } else {
-        ;
     }
-    pr_debug("=== shutdown_i:%d ===\n", shutdown_i);
+    complete(&w1_shutdown_done);
 }
+static DECLARE_WORK(w1_shutdown_work, w1_shutdown_work_fn);
 
+/* called once per SDIO function: the first call does it all */
+static void aml_sdio_shutdown(struct device *device)
+{
+    shutdown_i += 1;
+    if (shutdown_i != 1)
+        return;
+    queue_work(system_unbound_wq, &w1_shutdown_work);
+    if (!wait_for_completion_timeout(&w1_shutdown_done, msecs_to_jiffies(W1_SHUTDOWN_TIMEOUT_MS))) {
+        pr_warn("aml_sdio: shutdown stuck at step \"%s\", going on\n", READ_ONCE(w1_shutdown_step));
+        WRITE_ONCE(w1_shutdown_aborted, true);
+    }
+}
 
 static SIMPLE_DEV_PM_OPS(aml_sdio_pm_ops, aml_sdio_pm_suspend,
                      aml_sdio_pm_resume);
