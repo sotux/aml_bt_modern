@@ -13,6 +13,7 @@
 #include <net/addrconf.h>
 #include <net/mac80211.h>
 #include <asm/unaligned.h>
+#include <linux/reboot.h>
 
 #include "w1_internal.h"
 #include "wifi_hal_com.h"
@@ -232,17 +233,160 @@ static const u32 w1_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_BIP_GMAC_256,
 };
 
+#define W1_BEACON_MISS_MS	2500	/* as the vendor driver */
+#define W1_REOPEN_IRQ_MS	3000
+#define W1_CHIP_MUTE_MS		6000
+#define W1_RESTART_GAP_MS	15000
+#define W1_TX_FAIL_FRAMES	200	/* as the vendor driver */
+#define W1_TX_FAIL_MS		4000
+#define W1_TX_FAIL_CONNECT	9	/* same, while connecting */
+#define W1_TX_FAIL_HEARD_MS	3000
+#define W1_TX_FAIL_LEVEL	-75	/* dBm */
+
+static bool restart_now;
+module_param(restart_now, bool, 0644);
+MODULE_PARM_DESC(restart_now, "Test: restart the chip now");
+static unsigned int restarts;
+module_param(restarts, uint, 0444);
+MODULE_PARM_DESC(restarts, "Chip restarts since the driver was loaded");
+
+/* The chip gives the frames back, but none of them gets through.  An AP that is
+ * off or too far away looks the same, so also require that it is still heard, at
+ * a good level.  When the connection drops for that reason, the few frames of the
+ * next attempts are enough.  Try once, until a frame is acked again.
+ */
+static bool w1_tx_all_fail(struct w1_dev *w1)
+{
+	unsigned long since = READ_ONCE(w1->tx_fail_since);
+	unsigned long heard = READ_ONCE(w1->ap_heard);
+	unsigned int frames = w1->associated ? W1_TX_FAIL_FRAMES :
+					       W1_TX_FAIL_CONNECT;
+
+	return since && READ_ONCE(w1->tx_fail_run) >= frames &&
+	       time_after(jiffies, since + msecs_to_jiffies(W1_TX_FAIL_MS)) &&
+	       !READ_ONCE(w1->tx_fail_restarted) && !w1->ap_mode &&
+	       !w1->scan_in_progress && !w1->roc_active &&
+	       heard && READ_ONCE(w1->ap_heard_level) >= W1_TX_FAIL_LEVEL &&
+	       time_before(jiffies, heard + msecs_to_jiffies(W1_TX_FAIL_HEARD_MS));
+}
+
+static void w1_watchdog_work(struct work_struct *work)
+{
+	struct w1_dev *w1 = container_of(to_delayed_work(work),
+					 struct w1_dev, watchdog);
+	unsigned long since;
+	const char *reason = NULL;
+
+	if (!READ_ONCE(w1->device_started) || READ_ONCE(w1->powering_off))
+		return;
+	if (w1->suspended)
+		goto out;
+
+	spin_lock_bh(&w1->tx_slot_lock);
+	/* nothing can be sent any more: count that as waiting too */
+	if (!w1->tx_pending_since && w1->tx_inflight &&
+	    !skb_queue_empty_lockless(&w1->tx_queue))
+		w1->tx_pending_since = jiffies | 1;
+	since = w1->tx_pending_since;
+	spin_unlock_bh(&w1->tx_slot_lock);
+
+	if (!since)
+		w1->irq_reopened = false;
+	if (restart_now) {
+		reason = "test";
+	} else if (READ_ONCE(w1->cmd_timeout)) {
+		reason = "command timeout";
+	} else if (since && time_after(jiffies, since +
+				       msecs_to_jiffies(W1_CHIP_MUTE_MS))) {
+		reason = "no TX completion";
+	} else if (w1_tx_all_fail(w1)) {
+		reason = "no frame acked";
+	} else if (since && !w1->irq_reopened &&
+		   time_after(jiffies, since +
+			      msecs_to_jiffies(W1_REOPEN_IRQ_MS))) {
+		w1->irq_reopened = true;
+		w1_reopen_irq(w1);
+	}
+
+	if (!reason ||
+	    (w1->last_restart &&
+	     time_before(jiffies, w1->last_restart +
+			 msecs_to_jiffies(W1_RESTART_GAP_MS))))
+		goto out;
+
+	pr_warn("aml_w1: chip restart needed (%s), inflight %u, queue %u\n",
+		reason, w1->tx_inflight, skb_queue_len(&w1->tx_queue));
+	restarts++;
+	restart_now = false;
+	if (w1_tx_all_fail(w1))
+		WRITE_ONCE(w1->tx_fail_restarted, true);
+	w1->restart_pending = true;
+	w1_hw_stop(w1);
+	cancel_delayed_work_sync(&w1->tx_work);
+	cancel_delayed_work_sync(&w1->roc_work);
+	w1->roc_active = false;
+	w1->roc_saved_valid = false;
+	w1->beacon_enabled = false;
+	w1_tx_return_all(w1);
+	/* op_start() then runs with the chip stopped */
+	ieee80211_restart_hw(w1->hw);
+	return;
+out:
+	queue_delayed_work(system_wq, &w1->watchdog, HZ);
+}
+
+static int w1_reboot_notify(struct notifier_block *nb, unsigned long action,
+			    void *data)
+{
+	struct w1_dev *w1 = container_of(nb, struct w1_dev, reboot_nb);
+
+	WRITE_ONCE(w1->powering_off, true);
+	cancel_delayed_work_sync(&w1->watchdog);
+	w1_hw_stop(w1);
+	cancel_delayed_work_sync(&w1->tx_work);
+	cancel_delayed_work_sync(&w1->roc_work);
+	return NOTIFY_DONE;
+}
+
 static int w1_op_start(struct ieee80211_hw *hw)
 {
 	struct w1_dev *w1 = hw->priv;
+	bool restarted = w1->restart_pending;
 	int ret;
 
+	if (READ_ONCE(w1->powering_off))
+		return -ENODEV;
+
+	if (restarted) {
+		ret = w1_restart_chip(w1);
+		w1->last_restart = jiffies | 1;
+		if (ret)
+			return ret;
+		w1->restart_pending = false;
+	}
+	w1->irq_reopened = false;
+	w1->cal_channel = 0;
+	WRITE_ONCE(w1->cmd_timeout, false);
+	WRITE_ONCE(w1->tx_pending_since, 0);
+	WRITE_ONCE(w1->tx_fail_run, 0);
+	WRITE_ONCE(w1->tx_fail_since, 0);
 	/* the interrupt is requested in w1_hw_start() */
 	w1_tx_resume_sync(w1);
 
 	ret = w1_hw_start(w1);
 	if (ret)
 		return ret;
+	if (restarted) {
+		w1_clear_sta_table(w1);
+		w1_ba_clear_all(w1);
+		/* TX packet numbers restart at 1 with the keys: a new
+		 * connection is needed, the AP would drop our frames.
+		 */
+		if (w1->vif && w1->associated &&
+		    w1->vif->type == NL80211_IFTYPE_STATION)
+			ieee80211_hw_restart_disconnect(w1->vif);
+	}
+	queue_delayed_work(system_wq, &w1->watchdog, HZ);
 
 	w1_remove_all_keys(w1);
 	if (!w1->ap_mode)
@@ -254,16 +398,21 @@ static void w1_rx_level_work(struct work_struct *work)
 {
 	struct w1_dev *w1 = container_of(work, struct w1_dev, rx_level_work);
 	u8 level = w1_wanted_rx_level(w1);
+	u8 power = w1_wanted_tx_power(w1);
 
-	if (READ_ONCE(w1->device_started) && !w1->suspended &&
-	    !w1_set_rx_level(w1, level))
+	if (!READ_ONCE(w1->device_started) || w1->suspended)
+		return;
+	if (!w1_set_rx_level(w1, level))
 		WRITE_ONCE(w1->rx_level, level);
+	if (power != w1->tx_power)
+		w1_set_tx_power(w1, power);
 }
 
 static void w1_op_stop(struct ieee80211_hw *hw)
 {
 	struct w1_dev *w1 = hw->priv;
 
+	cancel_delayed_work_sync(&w1->watchdog);
 	w1_set_power_save(w1, false);
 	cancel_work_sync(&w1->rx_level_work);
 	cancel_delayed_work_sync(&w1->roc_work);
@@ -277,6 +426,23 @@ static void w1_op_stop(struct ieee80211_hw *hw)
 	w1_ba_clear_all(w1);
 	w1_remove_all_keys(w1);
 	w1_hw_stop(w1);
+}
+
+static void w1_setup_interface(struct w1_dev *w1, struct ieee80211_vif *vif,
+			       bool ap)
+{
+	w1->vif = vif;
+	w1_remove_all_keys(w1);
+	w1_set_mac_addr(w1, vif->addr);
+	w1->ap_mode = ap;
+	if (ap) {
+		w1_clear_sta_table(w1);
+		w1_set_bssid(w1, vif->addr);
+		w1_set_cam_mode(w1, 0, MODE_AP);
+	} else {
+		w1_set_cam_mode(w1, 0, MODE_STA);
+	}
+	w1_interface_enable(w1, 0, true);
 }
 
 static int w1_op_add_interface(struct ieee80211_hw *hw,
@@ -294,18 +460,7 @@ static int w1_op_add_interface(struct ieee80211_hw *hw,
 	    vif->type != NL80211_IFTYPE_P2P_GO)
 		return -EOPNOTSUPP;
 
-	w1->vif = vif;
-	w1_remove_all_keys(w1);
-	w1_set_mac_addr(w1, vif->addr);
-	w1->ap_mode = w1_is_ap_vif(vif);
-	if (w1->ap_mode) {
-		w1_clear_sta_table(w1);
-		w1_set_bssid(w1, vif->addr);
-		w1_set_cam_mode(w1, 0, MODE_AP);
-	} else {
-		w1_set_cam_mode(w1, 0, MODE_STA);
-	}
-	w1_interface_enable(w1, 0, true);
+	w1_setup_interface(w1, vif, w1_is_ap_vif(vif));
 	return 0;
 }
 
@@ -344,6 +499,11 @@ static int w1_op_change_interface(struct ieee80211_hw *hw,
 	    new_type != NL80211_IFTYPE_P2P_CLIENT &&
 	    new_type != NL80211_IFTYPE_P2P_GO)
 		return -EOPNOTSUPP;
+
+	/* The interface stays up: mac80211 does not remove it and add it again */
+	w1_op_remove_interface(hw, vif);
+	w1_setup_interface(hw->priv, vif, new_type == NL80211_IFTYPE_AP ||
+					  new_type == NL80211_IFTYPE_P2P_GO);
 	return 0;
 }
 
@@ -588,9 +748,19 @@ static void w1_op_bss_info_changed(struct ieee80211_hw *hw,
 		w1->associated = info->assoc;
 		if (info->assoc) {
 			w1->sta_id = 1;
-			if (!was_associated)
+			if (!was_associated) {
 				w1_connect_channel(w1);
+				w1_set_tx_lifetime(w1, 999);
+				w1_set_beacon_miss(w1, 0, W1_BEACON_MISS_MS);
+				w1_set_sta_beacon(w1, 0, info->beacon_int ?: 100,
+						  false);
+				w1_set_keep_alive(w1, 0, info->bssid, true);
+			}
 		} else {
+			if (was_associated) {
+				w1_set_beacon_miss(w1, 0, 0);
+				w1_set_keep_alive(w1, 0, NULL, false);
+			}
 			w1_set_power_save(w1, false);
 			w1->sta_id = 0;
 		}
@@ -743,13 +913,24 @@ static int w1_op_ampdu_action(struct ieee80211_hw *hw,
 	u16 buf_size = params->buf_size;
 	int ret = 0;
 
-	if (!READ_ONCE(w1->device_started))
-		return -ENODEV;
 	if (!sta || tid >= 8)
 		return -EINVAL;
 	sta_id = w1_sta_id_for_mac(w1, sta->addr);
-	if (!sta_id)
-		return -ENOENT;
+	if (!READ_ONCE(w1->device_started) || !sta_id) {
+		switch (params->action) {
+		case IEEE80211_AMPDU_TX_STOP_CONT:
+			ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+			fallthrough;
+		case IEEE80211_AMPDU_TX_STOP_FLUSH:
+		case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+			w1_ba_clear(w1, sta->addr, tid);
+			return 0;
+		case IEEE80211_AMPDU_RX_STOP:
+			return 0;
+		default:
+			return sta_id ? -ENODEV : -ENOENT;
+		}
+	}
 
 	switch (params->action) {
 	case IEEE80211_AMPDU_TX_START:
@@ -816,7 +997,6 @@ static void w1_op_sw_scan_start(struct ieee80211_hw *hw,
 	struct w1_dev *w1 = hw->priv;
 
 	w1->scan_in_progress = true;
-	schedule_work(&w1->rx_level_work);
 }
 
 static void w1_op_sw_scan_complete(struct ieee80211_hw *hw,
@@ -919,6 +1099,12 @@ static void w1_update_arp_agent(struct w1_dev *w1,
 	w1_set_arp_agent(w1, 0, true, ipv4, ipv6);
 }
 
+static int w1_suspend_refused(struct w1_dev *w1, int ret)
+{
+	queue_delayed_work(system_wq, &w1->watchdog, HZ);
+	return ret;
+}
+
 static int w1_op_suspend(struct ieee80211_hw *hw,
 			 struct cfg80211_wowlan *wow)
 {
@@ -930,10 +1116,15 @@ static int w1_op_suspend(struct ieee80211_hw *hw,
 		pr_info("aml_w1: suspend wow=%s assoc=%d ap=%d\n",
 			wow ? "on" : "off", w1->associated, w1->ap_mode);
 
+	cancel_delayed_work_sync(&w1->watchdog);
+	if (w1->restart_pending || READ_ONCE(w1->cmd_timeout))
+		return w1_suspend_refused(w1, -EBUSY);
+
 	w1_set_power_save(w1, false);
 	if (!wow || !w1->associated || w1->ap_mode)
-		return 1;
+		return w1_suspend_refused(w1, 1);
 
+	cancel_delayed_work_sync(&w1->tx_work);
 	w1_tx_drop_queue(w1);
 
 	if (wow->any)
@@ -959,19 +1150,31 @@ static int w1_op_suspend(struct ieee80211_hw *hw,
 					 wow->patterns[i].mask, len);
 		if (ret) {
 			pr_warn("aml_w1: wow pattern %d failed: %d\n", i, ret);
-			return ret;
+			return w1_suspend_refused(w1, ret);
 		}
 	}
 
 	w1_update_arp_agent(w1, w1->vif, true);
+	w1_set_sta_beacon(w1, 0, (w1->vif->bss_conf.beacon_int ?: 100) *
+			  (w1->vif->bss_conf.dtim_period ?: 1), true);
+	/* a few missed beacons must not wake the host */
+	w1_set_beacon_miss(w1, 0, 0);
+	/* The IRQ thread reads the chip: silent until resume. It also queues
+	 * rx_level_work, so stop it first.
+	 */
+	disable_irq(w1->irq);
 	cancel_work_sync(&w1->rx_level_work);
 	ret = w1_set_suspend(w1, true, 1, filters);
 	if (ret) {
+		enable_irq(w1->irq);
 		w1_update_arp_agent(w1, w1->vif, false);
+		w1_set_sta_beacon(w1, 0, w1->vif->bss_conf.beacon_int ?: 100,
+				  false);
+		w1_set_beacon_miss(w1, 0, W1_BEACON_MISS_MS);
 		pr_warn("aml_w1: wow suspend failed: %d\n", ret);
-		return ret;
+		return w1_suspend_refused(w1, ret);
 	}
-	w1->suspended = true;
+	WRITE_ONCE(w1->suspended, true);
 	return 0;
 }
 
@@ -985,14 +1188,23 @@ static int w1_op_resume(struct ieee80211_hw *hw)
 	if (!w1->suspended)
 		return 0;
 
-	ret = w1_set_suspend(w1, false, 0, 0);
-	if (ret)
-		pr_warn("aml_w1: wow resume failed: %d\n", ret);
-	w1_update_arp_agent(w1, w1->vif, false);
-	w1->suspended = false;
-	disable_irq(w1->irq);
-	w1_tx_resume_sync(w1);
+	WRITE_ONCE(w1->suspended, false);
+	if (!w1_wake_fw_req())
+		ret = -ETIMEDOUT;
+	else
+		ret = w1_set_suspend(w1, false, 0, 0);
+	if (ret) {
+		pr_warn("aml_w1: wow resume failed: %d, chip restart\n", ret);
+		WRITE_ONCE(w1->cmd_timeout, true);
+	} else {
+		w1_update_arp_agent(w1, w1->vif, false);
+		w1_set_sta_beacon(w1, 0, w1->vif->bss_conf.beacon_int ?: 100,
+				  false);
+		w1_set_beacon_miss(w1, 0, 2 * W1_BEACON_MISS_MS);
+		w1_tx_resume_sync(w1);
+	}
 	enable_irq(w1->irq);
+	queue_delayed_work(system_wq, &w1->watchdog, HZ);
 	return 0;
 }
 
@@ -1050,6 +1262,7 @@ static int __init w1_init(void)
 	w1->hw = hw;
 	spin_lock_init(&w1->sta_lock);
 	INIT_DELAYED_WORK(&w1->roc_work, w1_roc_work);
+	INIT_DELAYED_WORK(&w1->watchdog, w1_watchdog_work);
 	INIT_WORK(&w1->rx_level_work, w1_rx_level_work);
 	w1->rx_level = W1_RX_LEVEL_DEFAULT;
 	hw->queues = 4;
@@ -1083,8 +1296,9 @@ static int __init w1_init(void)
 	ieee80211_hw_set(hw, TX_AMSDU);
 	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
-	hw->max_rates = 4;
-	hw->max_rate_tries = 3;
+	/* the chip makes 5 attempts: a longer chain would never be used */
+	hw->max_rates = 3;
+	hw->max_rate_tries = 2;
 
 	if (mac_addr) {
 		u8 addr[ETH_ALEN];
@@ -1114,6 +1328,8 @@ static int __init w1_init(void)
 		goto err_free;
 	}
 
+	w1->reboot_nb.notifier_call = w1_reboot_notify;
+	register_reboot_notifier(&w1->reboot_nb);
 	pr_info("aml_w1: registered mac80211 device %s\n",
 		wiphy_name(hw->wiphy));
 	return 0;
@@ -1131,6 +1347,7 @@ static void __exit w1_exit(void)
 	if (!w1)
 		return;
 	hw = w1->hw;
+	unregister_reboot_notifier(&w1->reboot_nb);
 	cancel_delayed_work_sync(&w1->roc_work);
 	ieee80211_unregister_hw(hw);
 	w1_hw_remove(w1);

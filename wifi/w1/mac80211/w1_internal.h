@@ -12,6 +12,7 @@
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
 #include <linux/etherdevice.h>
+#include <linux/notifier.h>
 #include <net/mac80211.h>
 
 #define W1_TX_SLOTS			128
@@ -95,6 +96,8 @@ struct w1_key_entry {
 #define W1_RX_LEVEL_DEFAULT	174	/* -82 dBm, most sensitive */
 #define W1_RX_LEVEL_MAX		212	/* -44 dBm */
 #define W1_RX_LEVEL_STEP	5
+#define W1_AP_NEAR_LEVEL	-65	/* dBm, less TX power on 2.4 GHz */
+#define W1_AP_FAR_LEVEL		-72	/* dBm, full power again */
 
 struct page_pool;
 
@@ -107,6 +110,7 @@ struct w1_dev {
 	u32 rx_pool_fallback;
 
 	struct mutex io_lock;
+	struct mutex chan_lock;		/* channel and its TX power */
 	struct mutex tx_lock;		/* tx_work against w1_tx_drop_queue() */
 	spinlock_t tx_slot_lock;
 	spinlock_t tx_meta_lock;
@@ -133,6 +137,19 @@ struct w1_dev {
 	u16 tx_page_free;
 	u16 tx_inflight;
 	unsigned long tx_wait_since;
+	unsigned long tx_pending_since;	/* first frame sent since the last completion, 0 = none */
+	unsigned long last_restart;
+	unsigned int tx_fail_run;	/* unicast frames failed since the last acked one */
+	unsigned long tx_fail_since;	/* first of them, 0 = none */
+	unsigned long ap_heard;		/* last frame received from the AP, 0 = none */
+	int ap_heard_level;		/* its level, dBm */
+	bool tx_fail_restarted;		/* already tried since the last acked frame */
+	bool irq_reopened;
+	bool cmd_timeout;
+	bool restart_pending;
+	bool powering_off;
+	struct notifier_block reboot_nb;
+	struct delayed_work watchdog;
 	u8 tx_done_counter;
 	u16 tx_page_done_counter;
 	u8 fw_event_counter;
@@ -165,11 +182,18 @@ struct w1_dev {
 	bool associated;
 	int bcn_level;		/* AP beacon level, 1/8 dBm, 0 = unknown */
 	u8 rx_level;		/* level the receiver is set for, 256 + dBm */
-	struct work_struct rx_level_work;
+	struct work_struct rx_level_work;	/* also tx_power */
+	u8 wf2g_pwr_tbl[2][16];	/* 2.4 GHz TX power at 100 % */
+	u8 tx_power;		/* power in use on 2.4 GHz, percent */
+	bool ap_near;
 	u8 sta_id;
 	u8 mac_addr[ETH_ALEN];
 	u8 tx_seq[8];
 	void *tx_status_buf;
+	/* channel of the last radio calibration, cal_channel 0 = none */
+	u8 cal_channel;
+	u8 cal_center;
+	u8 cal_bw;
 };
 
 extern struct w1_dev *w1_global;
@@ -180,6 +204,9 @@ int w1_hw_probe(struct w1_dev *w1, struct device *dev);
 void w1_hw_remove(struct w1_dev *w1);
 int w1_hw_start(struct w1_dev *w1);
 void w1_hw_stop(struct w1_dev *w1);
+int w1_restart_chip(struct w1_dev *w1);
+void w1_reopen_irq(struct w1_dev *w1);
+void w1_tx_return_all(struct w1_dev *w1);
 
 int w1_send_cmd(struct w1_dev *w1, void *cmd, size_t len);
 int w1_send_cmd_sync(struct w1_dev *w1, void *cmd, size_t len);
@@ -190,6 +217,8 @@ int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
 		   u8 vid);
 int w1_set_rx_level(struct w1_dev *w1, u8 level);
 u8 w1_wanted_rx_level(struct w1_dev *w1);
+int w1_set_tx_power(struct w1_dev *w1, u8 percent);
+u8 w1_wanted_tx_power(struct w1_dev *w1);
 int w1_set_mac_addr(struct w1_dev *w1, const u8 *addr);
 int w1_set_bssid(struct w1_dev *w1, const u8 *bssid);
 int w1_register_sta(struct w1_dev *w1, u8 vid, u16 sta_id,
@@ -212,6 +241,9 @@ void w1_del_sta_entry(struct w1_dev *w1, const u8 *mac);
 void w1_clear_sta_table(struct w1_dev *w1);
 int w1_set_beacon_buf(struct w1_dev *w1, u8 vid, const u8 *beacon, size_t len);
 int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval);
+int w1_set_sta_beacon(struct w1_dev *w1, u8 vid, u32 interval, bool wow);
+int w1_set_beacon_miss(struct w1_dev *w1, u8 vid, u32 period_ms);
+int w1_set_keep_alive(struct w1_dev *w1, u8 vid, const u8 *bssid, bool enable);
 int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable);
 int w1_set_cam_mode(struct w1_dev *w1, u8 vid, u8 mode);
 int w1_set_arp_agent(struct w1_dev *w1, u8 vid, bool enable, u32 ipv4,
@@ -246,6 +278,8 @@ void w1_set_ac_param(struct w1_dev *w1, u8 vid, u8 ac, u8 aifsn,
 void w1_rf_restore_channel(struct w1_dev *w1, u16 channel, u8 bw);
 void w1_dpd_memory_download(struct w1_dev *w1);
 void w1_dpd_calibration(struct w1_dev *w1);
+void w1_tx_error_recover(struct w1_dev *w1);
+void w1_set_tx_lifetime(struct w1_dev *w1, u32 tu);
 int w1_connect_channel(struct w1_dev *w1);
 void w1_rf_init(struct w1_dev *w1);
 int w1_set_coexist_en(struct w1_dev *w1, u8 enable);

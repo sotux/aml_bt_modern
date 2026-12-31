@@ -163,6 +163,95 @@ static u8 w1_tx_rate_to_hw(struct w1_dev *w1, struct ieee80211_tx_info *info,
 	return min_t(int, rate->idx, 11);
 }
 
+/* MCS of a rate, -1 for a legacy one, which is slower than any of them */
+static int w1_tx_rate_mcs(const struct ieee80211_tx_rate *rate)
+{
+	if (rate->flags & IEEE80211_TX_RC_VHT_MCS)
+		return ieee80211_rate_get_vht_mcs(rate);
+	if (rate->flags & IEEE80211_TX_RC_MCS)
+		return rate->idx & 0x7;
+	return -1;
+}
+
+/* Make sure that one of the rates the chip really gets to, within its
+ * attempts, is two MCS below the first one: otherwise a first rate that does
+ * not get through loses the frame, one MCS below being hardly safer.  The vendor
+ * rate control also forces a slower last rate.
+ */
+static void w1_tx_slower_fallback(struct ieee80211_tx_rate *rates, int attempts)
+{
+	int first = w1_tx_rate_mcs(&rates[0]);
+	int safe = max(first - 2, 0);
+	int before = 0, used = 0, last = 0;
+	int i, slower;
+
+	if (rates[0].idx < 0 || first <= 0 || attempts < 2)
+		return;
+
+	for (i = 0; i < 4; i++) {
+		if (i && (rates[i].idx < 0 || !rates[i].count))
+			break;
+		if (used >= attempts)
+			break;
+		if (w1_tx_rate_mcs(&rates[i]) <= safe)
+			return;
+		last = i;
+		before = used;
+		used += max_t(int, rates[i].count, 1);
+	}
+
+	/* a slower rate that the chip would never reach */
+	for (slower = last + 1; slower < 4; slower++) {
+		if (rates[slower].idx < 0 || !rates[slower].count) {
+			slower = 4;
+			break;
+		}
+		if (w1_tx_rate_mcs(&rates[slower]) <= safe)
+			break;
+	}
+
+	if (!last) {
+		before = min_t(int, max_t(int, rates[0].count, 1),
+			       attempts - 1);
+		rates[0].count = before;
+		last = 1;
+	}
+	if (slower < 4) {
+		rates[last] = rates[slower];
+	} else {
+		rates[last] = rates[0];
+		rates[last].idx -= first - safe;
+	}
+	rates[last].count = attempts - before;
+	if (last < 3)
+		rates[last + 1].idx = -1;
+}
+
+/* A single A-MSDU cannot be split: when it would last more than the 4095 us
+ * TX time of the chip, use the next faster MCS that fits.  The descriptor holds
+ * one bandwidth, the one of the first rate, for the whole chain.
+ */
+static void w1_tx_raise_rates(struct w1_dev *w1, struct ieee80211_tx_info *info,
+			      int len)
+{
+	struct ieee80211_tx_rate *rates = info->control.rates;
+	u8 agg_bw, bw, hw_rate;
+	int i;
+
+	w1_tx_rate_to_hw(w1, info, &rates[0], &agg_bw);
+	for (i = 0; i < 4; i++) {
+		if (rates[i].idx < 0 || (i && !rates[i].count))
+			break;
+		while (w1_tx_rate_mcs(&rates[i]) >= 0 &&
+		       w1_tx_rate_mcs(&rates[i]) < 7) {
+			hw_rate = w1_tx_rate_to_hw(w1, info, &rates[i], &bw);
+			if (max_send_packet_len(hw_rate, agg_bw, 0, 1) >= len)
+				break;
+			rates[i].idx++;
+		}
+	}
+}
+
 static void w1_tx_fill_rates(struct w1_dev *w1, struct ieee80211_tx_info *info,
 			     struct hi_agg_tx_desc *agg, u8 hw_rate)
 {
@@ -211,6 +300,10 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 	is_data = ieee80211_is_data(fc);
 	is_qos = is_data && ieee80211_is_data_qos(fc);
 
+	if (is_data)
+		w1_tx_slower_fallback(info->control.rates,
+				      w1->hw->conf.long_frame_max_tx_count + 1);
+
 	memset(fi, 0, sizeof(*fi));
 	fi->frame_len = frame_len;
 	fi->page_num = hal_calc_mpdu_page(frame_len);
@@ -238,6 +331,10 @@ static int w1_tx_parse_frame(struct w1_dev *w1, struct sk_buff *skb,
 		fi->key_id = hw_key->keyidx >= 0 ? (u8)hw_key->keyidx : 0;
 		fi->crypto_len = w1_cipher_crypto_ext_len(hw_key->cipher);
 	}
+
+	if (is_data)
+		w1_tx_raise_rates(w1, info, W1_AGGR_DELIM_SZ + frame_len +
+				  fi->crypto_len + FCS_LEN);
 
 	if (!w1->ap_mode)
 		fi->sta_id = 1;
@@ -429,6 +526,33 @@ static int w1_tx_calc_aggr_len(struct w1_tx_frame_info *infos, int n)
 	return al;
 }
 
+/* Longest aggregate, in bytes, that stays within the 4095 us TX time of the
+ * chip at the slowest rate of the retry chain, as the vendor driver does.
+ * The descriptor holds one bandwidth, used for the whole chain.
+ */
+static int w1_tx_max_aggr_len(struct w1_dev *w1, struct sk_buff *skb,
+			      u8 agg_bw)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	int limit = U16_MAX;
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		struct ieee80211_tx_rate *rate = &info->control.rates[i];
+		u8 hw_rate, bw;
+
+		if (rate->idx < 0 || (i && !rate->count))
+			break;
+		if (!(rate->flags & (IEEE80211_TX_RC_MCS |
+				     IEEE80211_TX_RC_VHT_MCS)))
+			continue;
+		hw_rate = w1_tx_rate_to_hw(w1, info, rate, &bw);
+		limit = min_t(int, limit,
+			      max_send_packet_len(hw_rate, agg_bw, 0, 1));
+	}
+	return limit;
+}
+
 static u8 *w1_tx_get_buf(struct w1_dev *w1, size_t size)
 {
 	u8 *buf;
@@ -609,16 +733,43 @@ static int w1_tx_send_frames(struct w1_dev *w1, struct sk_buff **frames,
 	return ret;
 }
 
+/* Share the attempts between the rates of the retry chain, in the order the
+ * chip used them, so that rate control credits the rate that got through.
+ */
+static void w1_tx_report_rates(struct ieee80211_tx_info *info,
+			       const u8 *tries, int attempts)
+{
+	struct ieee80211_tx_rate *rates = info->status.rates;
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		bool last = i == 3 || rates[i + 1].idx < 0 || !tries[i + 1];
+		int n = last ? attempts : min_t(int, attempts, tries[i]);
+
+		rates[i].count = n;
+		attempts -= n;
+		if (!attempts) {
+			if (i < 3)
+				rates[i + 1].idx = -1;
+			break;
+		}
+	}
+}
+
 static void w1_tx_report_skb(struct w1_dev *w1, struct sk_buff *skb,
 			     bool success, bool acked, u8 retry, s8 ack_rssi,
 			     bool set_ampdu_status, u8 ampdu_len,
 			     u8 ampdu_ack_len)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	u8 tries[4];
+	int i;
 
+	for (i = 0; i < 4; i++)
+		tries[i] = info->control.rates[i].count;
+	tries[0] = max_t(u8, tries[0], 1);
 	ieee80211_tx_info_clear_status(info);
-	info->status.rates[0].count = max_t(u8, retry, 1);
-	info->status.rates[1].idx = -1;
+	w1_tx_report_rates(info, tries, max_t(u8, retry, 1));
 	info->flags &= ~(IEEE80211_TX_STAT_ACK |
 			 IEEE80211_TX_STAT_AMPDU |
 			 IEEE80211_TX_STAT_NOACK_TRANSMITTED);
@@ -809,6 +960,8 @@ static void w1_tx_send_queue(struct w1_dev *w1)
 			 */
 			int agg_page_limit = max_t(int, 1,
 				w1->hif->hw_config.txpagenum / 2);
+			int aggr_len_limit = w1_tx_max_aggr_len(w1, first,
+								infos[0].bw);
 
 			skb_queue_walk(&w1->tx_queue, it) {
 				struct w1_tx_frame_info tmp;
@@ -825,8 +978,11 @@ static void w1_tx_send_queue(struct w1_dev *w1)
 					break;
 				if (total_pages + tmp.page_num > agg_page_limit)
 					break;
-				frames[n] = it;
 				infos[n] = tmp;
+				if (w1_tx_calc_aggr_len(infos, n + 1) >
+				    aggr_len_limit)
+					break;
+				frames[n] = it;
 				total_pages += tmp.page_num;
 				n++;
 			}
@@ -890,6 +1046,8 @@ static void w1_tx_send_queue(struct w1_dev *w1)
 			w1_tx_alloc_agg(w1, slots, n);
 		w1->tx_page_free -= total_pages;
 		w1->tx_inflight += n;
+		if (!w1->tx_pending_since)
+			w1->tx_pending_since = jiffies | 1;
 		w1->tx_wait_since = 0;
 		spin_unlock_bh(&w1->tx_slot_lock);
 
@@ -934,30 +1092,40 @@ void w1_tx_drop_queue(struct w1_dev *w1)
 
 	mutex_lock(&w1->tx_lock);
 	while ((skb = skb_dequeue(&w1->tx_queue)) != NULL)
-		dev_kfree_skb_any(skb);
+		ieee80211_free_txskb(w1->hw, skb);
 	w1_tx_meta_clear(w1);
 	mutex_unlock(&w1->tx_lock);
 }
 
-/* The chip is stopped for good, nothing will be reported any more */
-static void w1_tx_free_all_slots(struct w1_dev *w1)
+/* Give every pending frame back to mac80211 (IRQ and tx_work stopped) */
+void w1_tx_return_all(struct w1_dev *w1)
 {
+	struct sk_buff_head frames;
 	struct sk_buff *skb;
 	int i;
+
+	__skb_queue_head_init(&frames);
+	while ((skb = skb_dequeue(&w1->tx_queue)) != NULL)
+		__skb_queue_tail(&frames, skb);
+	w1_tx_meta_clear(w1);
 
 	spin_lock_bh(&w1->tx_slot_lock);
 	memset(w1->tx_aggs, 0, sizeof(w1->tx_aggs));
 	for (i = 0; i < W1_TX_SLOTS; i++) {
-		if (w1->tx_slots[i].used) {
-			skb = w1->tx_slots[i].skb;
-			w1_tx_free_slot(w1, i);
-			if (skb)
-				dev_kfree_skb_any(skb);
-		}
+		if (!w1->tx_slots[i].used)
+			continue;
+		skb = w1->tx_slots[i].skb;
+		w1_tx_free_slot(w1, i);
+		if (skb)
+			__skb_queue_tail(&frames, skb);
 	}
 	w1->tx_inflight = 0;
 	w1->tx_wait_since = 0;
+	w1->tx_pending_since = 0;
 	spin_unlock_bh(&w1->tx_slot_lock);
+
+	while ((skb = __skb_dequeue(&frames)) != NULL)
+		ieee80211_free_txskb(w1->hw, skb);
 }
 
 /* Collect what the chip finished while its interrupt was off.  Call it with
@@ -970,6 +1138,7 @@ void w1_tx_resume_sync(struct w1_dev *w1)
 	w1_tx_complete_irq(w1);
 	spin_lock_bh(&w1->tx_slot_lock);
 	w1->tx_wait_since = 0;
+	w1->tx_pending_since = w1->tx_inflight ? jiffies | 1 : 0;
 	spin_unlock_bh(&w1->tx_slot_lock);
 }
 
@@ -992,8 +1161,7 @@ int w1_tx_init(struct w1_dev *w1)
 void w1_tx_deinit(struct w1_dev *w1)
 {
 	cancel_delayed_work_sync(&w1->tx_work);
-	w1_tx_drop_queue(w1);
-	w1_tx_free_all_slots(w1);
+	w1_tx_return_all(w1);
 	kfree(w1->tx_status_buf);
 	w1->tx_status_buf = NULL;
 	kfree(w1->tx_buf);
@@ -1067,6 +1235,7 @@ void w1_tx_complete_process(struct w1_dev *w1)
 
 		i = w1->tx_done_counter % WIFI_MAX_TXFRAME;
 		w1->tx_done_counter++;
+		WRITE_ONCE(w1->tx_pending_since, 0);
 		status = &txc->tx_status[i].txstatus;
 		id = status->callbackid;
 
@@ -1078,9 +1247,21 @@ void w1_tx_complete_process(struct w1_dev *w1)
 			slot->success =
 				status->txstatus == TX_DESCRIPTOR_STATUS_SUCCESS;
 			slot->acked = slot->success && slot->cookie;
-			slot->retry = ((status->txretrynum & 0xf) +
-				       (status->txsretrynum & 0xf)) + 1;
+			/* the chip counts the failed attempts */
+			slot->retry = (status->txretrynum & 0xf) +
+				      (status->txsretrynum & 0xf);
+			if (slot->success)
+				slot->retry++;
 			slot->ack_rssi = status->ack_rssi;
+			if (slot->acked) {
+				w1->tx_fail_run = 0;
+				w1->tx_fail_since = 0;
+				w1->tx_fail_restarted = false;
+			} else if (slot->cookie) {
+				w1->tx_fail_run++;
+				if (!w1->tx_fail_since)
+					w1->tx_fail_since = jiffies | 1;
+			}
 			if (w1->tx_inflight)
 				w1->tx_inflight--;
 

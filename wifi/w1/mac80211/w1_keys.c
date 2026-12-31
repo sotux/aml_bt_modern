@@ -12,6 +12,7 @@
 
 #include "w1_internal.h"
 #include "wifi_hal_com.h"
+#include "wifi_mac_tx_reg.h"
 
 u8 w1_cipher_to_encrypt_type(u32 cipher)
 {
@@ -122,6 +123,27 @@ static int w1_key_sta_id(struct w1_dev *w1, struct ieee80211_sta *sta)
 	return sta_id;
 }
 
+/* Pass protected management frames up as received: the chip would decrypt them
+ * wrongly. One register per frame type, same list as the vendor driver.
+ */
+static void w1_disable_mgmt_decrypt(struct w1_dev *w1)
+{
+	static const u32 regs[] = {
+		MAC_RXPKT_CONTROL36, MAC_RXPKT_CONTROL40, MAC_RXPKT_CONTROL44,
+		MAC_RXPKT_CONTROL48, MAC_RXPKT_CONTROL52, MAC_RXPKT_CONTROL56,
+		MAC_RXPKT_CONTROL24,
+	};
+	struct hw_interface *hif = w1->hif;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		u32 v = hif->hif_ops.hi_read_word(regs[i]);
+
+		if (!(v & BIT(28)))
+			hif->hif_ops.hi_write_word(regs[i], v | BIT(28));
+	}
+}
+
 int w1_install_key(struct w1_dev *w1, struct ieee80211_sta *sta,
 		   struct ieee80211_key_conf *key)
 {
@@ -135,11 +157,6 @@ int w1_install_key(struct w1_dev *w1, struct ieee80211_sta *sta,
 	if (enc_type == WIFI_NO_WEP)
 		return -EOPNOTSUPP;
 
-	/* Management-frame protection is handled by mac80211 software crypto
-	 * when PMF is enabled; keep the whole key in software in that case.
-	 */
-	if (key->flags & IEEE80211_KEY_FLAG_RX_MGMT)
-		return -EOPNOTSUPP;
 
 	switch (key->cipher) {
 	case WLAN_CIPHER_SUITE_WEP40:
@@ -177,6 +194,9 @@ int w1_install_key(struct w1_dev *w1, struct ieee80211_sta *sta,
 			return -ENOENT;
 	}
 
+	if (key->flags & IEEE80211_KEY_FLAG_RX_MGMT)
+		w1_disable_mgmt_decrypt(w1);
+
 	w1_prepare_cam_key(key32, key->key, key->keylen, key->cipher);
 	if (pairwise) {
 		ret = w1_set_unicast_key(w1, 0, sta_id, enc_type,
@@ -207,6 +227,9 @@ int w1_install_key(struct w1_dev *w1, struct ieee80211_sta *sta,
 		ether_addr_copy(entry->mac, sta->addr);
 
 	key->hw_key_idx = hw_idx;
+	/* mac80211 encrypts the protected management frames itself */
+	if (pairwise && key->cipher == WLAN_CIPHER_SUITE_CCMP)
+		key->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
 
 	if (w1_debug)
 		pr_info("aml_w1: key set slot=%u cipher=0x%x enc=%u keyidx=%u pairwise=%u sta=%u keylen=%u\n",

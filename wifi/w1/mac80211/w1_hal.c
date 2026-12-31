@@ -235,14 +235,75 @@ int w1_set_rx_level(struct w1_dev *w1, u8 level)
 }
 
 /* 2.4 GHz only: on 5 GHz it lowers the throughput and Bluetooth is far away */
-u8 w1_wanted_rx_level(struct w1_dev *w1)
+static u8 w1_ap_rx_level(struct w1_dev *w1)
 {
 	int level = READ_ONCE(w1->bcn_level);
 
-	if (!w1->associated || w1->ap_mode || w1->scan_in_progress || !level ||
+	if (!w1->associated || w1->ap_mode || !level ||
 	    w1->band != NL80211_BAND_2GHZ)
 		return W1_RX_LEVEL_DEFAULT;
 	return clamp(256 + level / 8, W1_RX_LEVEL_DEFAULT, W1_RX_LEVEL_MAX);
+}
+
+/* During a scan, w1_set_channel() sets the level at each channel switch */
+u8 w1_wanted_rx_level(struct w1_dev *w1)
+{
+	if (w1->scan_in_progress)
+		return READ_ONCE(w1->rx_level);
+	return w1_ap_rx_level(w1);
+}
+
+static uint tx_power_near = 50;
+module_param(tx_power_near, uint, 0644);
+MODULE_PARM_DESC(tx_power_near, "TX power on 2.4 GHz when the AP is near, percent (100: always full)");
+
+/* While receiving, the chip keeps sending block acks.  At full power they
+ * cover a Bluetooth device a few metres away, in its own receiver.
+ */
+u8 w1_wanted_tx_power(struct w1_dev *w1)
+{
+	int level = READ_ONCE(w1->bcn_level) / 8;
+
+	if (w1->scan_in_progress || w1->roc_active)
+		return w1->tx_power;
+	if (!w1->associated || w1->ap_mode || !level ||
+	    w1->band != NL80211_BAND_2GHZ)
+		w1->ap_near = false;
+	else if (level >= W1_AP_NEAR_LEVEL)
+		w1->ap_near = true;
+	else if (level <= W1_AP_FAR_LEVEL)
+		w1->ap_near = false;
+	return w1->ap_near ? clamp(READ_ONCE(tx_power_near), 10U, 100U) : 100;
+}
+
+/* Give the chip a new 2.4 GHz power table; it is applied at once on 2.4 GHz,
+ * else by the next channel switch.
+ */
+int w1_set_tx_power(struct w1_dev *w1, u8 percent)
+{
+	struct WF2G_Txpwr_Param wf2g = { 0 };
+	struct Channel_Switch cs = { 0 };
+	int ret, i;
+
+	wf2g.Cmd = WF2G_TXPWR_PARAM_CMD;
+	for (i = 0; i < 16; i++) {
+		wf2g.wf2g_pwr_tbl[0][i] = w1->wf2g_pwr_tbl[0][i] * percent / 100;
+		wf2g.wf2g_pwr_tbl[1][i] = w1->wf2g_pwr_tbl[1][i] * percent / 100;
+	}
+
+	mutex_lock(&w1->chan_lock);
+	ret = w1_send_cmd(w1, &wf2g, sizeof(wf2g));
+	if (!ret && w1->band == NL80211_BAND_2GHZ && w1->center_channel) {
+		cs.Cmd = CHANNEL_SWITCH_CMD;
+		cs.flag = CHANNEL_RSSI_PWR_FLAG;
+		cs.bw = w1->channel_bw;
+		cs.channel = w1->center_channel;
+		ret = w1_send_cmd(w1, &cs, sizeof(cs));
+	}
+	if (!ret)
+		WRITE_ONCE(w1->tx_power, percent);
+	mutex_unlock(&w1->chan_lock);
+	return ret;
 }
 
 int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
@@ -250,7 +311,8 @@ int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
 {
 	struct ieee80211_channel *chan;
 	u16 primary, center;
-	u8 bw, offset, flag = 0;
+	u8 bw, offset, level, flag = 0;
+	int ret;
 
 	if (!chandef || !chandef->chan)
 		return -EINVAL;
@@ -262,18 +324,37 @@ int w1_set_channel(struct w1_dev *w1, const struct cfg80211_chan_def *chandef,
 		ieee80211_frequency_to_channel(chandef->center_freq1) : primary;
 	offset = w1_pri_channel_offset(primary, center);
 
-	if (w1->associated && w1->channel == primary) {
+	/* Calibrate once, when connecting.  During a scan the chip only has to
+	 * load that calibration again: two calibrations in a row saturate the
+	 * TX correction and the chip stops sending under load.
+	 */
+	if (w1->associated && w1->cal_channel == primary &&
+	    w1->cal_center == center && w1->cal_bw == bw) {
+		flag = CHANNEL_RESTORE_FLAG;
+	} else if (w1->associated && w1->channel == primary &&
+		   !w1->scan_in_progress) {
 		flag = CHANNEL_CONNECT_FLAG | CHANNEL_RESTORE_FLAG;
 		w1_dpd_memory_download(w1);
 	}
 
+	mutex_lock(&w1->chan_lock);
 	w1->channel = primary;
 	w1->channel_bw = bw;
 	w1->center_channel = center;
 	w1->pri_offset = offset;
 	w1->band = chan->band;
 
-	return w1_send_channel_switch(w1, center, bw, offset, flag, vid);
+	ret = w1_send_channel_switch(w1, center, bw, offset, flag, vid);
+
+	/* Scan: most sensitive on the other channels, AP level on our own */
+	if (!ret && w1->scan_in_progress) {
+		level = flag & CHANNEL_RESTORE_FLAG ? w1_ap_rx_level(w1) :
+						      W1_RX_LEVEL_DEFAULT;
+		if (level != w1->rx_level && !w1_set_rx_level(w1, level))
+			WRITE_ONCE(w1->rx_level, level);
+	}
+	mutex_unlock(&w1->chan_lock);
+	return ret;
 }
 
 void w1_dpd_memory_download(struct w1_dev *w1)
@@ -337,6 +418,9 @@ int w1_connect_channel(struct w1_dev *w1)
 	if (w1_debug)
 		pr_info("aml_w1: connect channel %u/%u bw %u\n",
 			w1->channel, center, w1->channel_bw);
+	w1->cal_channel = w1->channel;
+	w1->cal_center = center;
+	w1->cal_bw = w1->channel_bw;
 	w1_dpd_memory_download(w1);
 
 	return w1_send_channel_switch(w1, center, w1->channel_bw,
@@ -974,6 +1058,53 @@ int w1_set_beacon_interval(struct w1_dev *w1, u8 vid, u16 interval)
 	return w1_set_param_cmd(w1, BCNInterval_Cmd, vid, interval);
 }
 
+/* Station: beacon interval of the AP. The firmware times its radio wake-ups
+ * with it. BIT(16): interval to listen to while in WoW.
+ */
+int w1_set_sta_beacon(struct w1_dev *w1, u8 vid, u32 interval, bool wow)
+{
+	interval = clamp_t(u32, interval, 10, 999);
+	return w1_set_param_cmd(w1, BCNInterval_Cmd, vid,
+				interval | (wow ? BIT(16) : 0));
+}
+
+/* Without a beacon for period_ms the firmware reports it, or wakes the host
+ * in WoW. 0 stops the watch.
+ */
+int w1_set_beacon_miss(struct w1_dev *w1, u8 vid, u32 period_ms)
+{
+	struct BeaconMissCmd cmd = { 0 };
+
+	cmd.Cmd = Beacon_Miss_Cmd;
+	cmd.vid = vid;
+	cmd.enable = period_ms ? 1 : 0;
+	cmd.period = period_ms;
+	return w1_send_cmd(w1, &cmd, sizeof(cmd));
+}
+
+/* Station: the chip sends a null frame to the AP at this period, as the
+ * vendor driver asks for at association. 20 MHz, 6 Mb/s: any AP hears it.
+ */
+#define W1_KEEP_ALIVE_MS 28000
+int w1_set_keep_alive(struct w1_dev *w1, u8 vid, const u8 *bssid, bool enable)
+{
+	struct KeepAliveCmd cmd = { 0 };
+
+	cmd.Cmd = Keep_Alive_Cmd;
+	cmd.enable = enable;
+	cmd.period = W1_KEEP_ALIVE_MS;
+	if (enable) {
+		cmd.null_data_param.vid = vid;
+		cmd.null_data_param.staid = 1;
+		cmd.null_data_param.bw = CHAN_BW_20M;
+		cmd.null_data_param.rate = WIFI_11G_6M;
+		cmd.null_data_param.tv_l_length =
+			sizeof(struct ieee80211_hdr_3addr) + FCS_LEN;
+		memcpy(cmd.null_data_param.dest_addr, bssid, ETH_ALEN);
+	}
+	return w1_send_cmd(w1, &cmd, sizeof(cmd));
+}
+
 int w1_enable_beacon(struct w1_dev *w1, u8 vid, bool enable)
 {
 	if (w1_debug)
@@ -1103,7 +1234,7 @@ int w1_add_wow_pattern(struct w1_dev *w1, u8 vid, u8 id, u8 offset,
 int w1_set_suspend(struct w1_dev *w1, bool enable, u8 mode, u32 filters)
 {
 	struct SuspendCmd cmd = { 0 };
-	u32 ptr;
+	u32 ptr, rx_ptr = 0;
 	int ret;
 
 	cmd.Cmd = WoW_Enable_Cmd;
@@ -1114,9 +1245,25 @@ int w1_set_suspend(struct w1_dev *w1, bool enable, u8 mode, u32 filters)
 		cmd.deepsleep = (mode == 2);
 	}
 	cmd.filters = filters;
+	if (enable && !w1->ap_mode) {
+		struct hal_private *hal_priv = hal_get_priv();
+		u64 *pn = (u64 *)&hal_priv->uRepCnt[0][1].txPN[TX_UNICAST_REPCNT_ID];
+		unsigned long flags;
+
+		/* The chip answers ARP on its own: it goes on from our packet
+		 * number, and we skip ahead of whatever it may use.
+		 */
+		spin_lock_irqsave(&hal_priv->pn_spinlock, flags);
+		memcpy(cmd.PN, pn, sizeof(*pn));
+		*pn += BIT(24);
+		spin_unlock_irqrestore(&hal_priv->pn_spinlock, flags);
+	}
 	if (w1_debug)
 		pr_info("aml_w1: %s mode=%u filters=0x%x\n",
 			enable ? "suspend" : "resume", mode, filters);
+	/* before leaving WoW, as the vendor driver */
+	if (!enable)
+		rx_ptr = w1_get_rw_ptr(w1, 0);
 	ret = w1_send_cmd(w1, &cmd, sizeof(cmd));
 	if (ret)
 		return ret;
@@ -1128,7 +1275,7 @@ int w1_set_suspend(struct w1_dev *w1, bool enable, u8 mode, u32 filters)
 		w1_set_host_sleep_req(w1, false);
 		w1->fw_ps_status = HAL_FW_IN_ACTIVE;
 		ptr = w1_get_rw_ptr(w1, 0);
-		w1->rx_host_offset = ((ptr >> 16) & 0xffff) * 4;
+		w1->rx_host_offset = ((rx_ptr >> 16) & 0xffff) * 4;
 		w1->tx_page_offset = ptr & 0xffff;
 	}
 	return 0;
@@ -1150,6 +1297,22 @@ void w1_set_slot_time(struct w1_dev *w1, u32 slot_us)
 		pr_info("aml_w1: slot time %u us\n", slot_us);
 	val = (val & ~SLOT_MASK) | (slot_us << 16);
 	w1_write_word(w1, RG_MAC_COUNT2, val);
+}
+
+/* After a TX error the firmware holds the transmitter until the host starts and
+ * ends a scan: that resets the MAC and PHY. The vendor driver does the same.
+ */
+void w1_tx_error_recover(struct w1_dev *w1)
+{
+	w1_set_param_cmd(w1, MAC_SCAN_CMD, 0, 1);
+	msleep(5);
+	w1_set_param_cmd(w1, MAC_SCAN_CMD, 0, 0);
+}
+
+/* Time after which the chip drops a frame that it could not send, in TU */
+void w1_set_tx_lifetime(struct w1_dev *w1, u32 tu)
+{
+	w1_set_param_cmd(w1, MaxTxLifetime_Cmd, 0, tu);
 }
 
 void w1_set_retry_limits(struct w1_dev *w1, u32 lretry, u32 sretry)
@@ -1253,14 +1416,33 @@ void w1_set_mac_control_default(struct w1_dev *w1)
 	w1->hif->hif_ops.hi_write_word(MAC_CONTROL, v | BIT(20));
 }
 
-int w1_set_coexist_en(struct w1_dev *w1, u8 enable)
+/* Fix the choice of the Wi-Fi / Bluetooth arbiter to 0 instead of letting the
+ * firmware change it (sub-command 1).
+ */
+static int w1_set_coexist_arbiter(struct w1_dev *w1)
 {
 	struct Coexist_Cmd cmd = { 0 };
 
 	cmd.Cmd = COEXIST_CMD;
+	cmd.coexist_id_bitmap = COEXIST_PARAM_CMD_CONFIG;
+	cmd.reserve1[0] = 1;
+	cmd.reserve1[1] = 1;
+	cmd.reserve1[2] = 0;
+	return w1_send_cmd(w1, &cmd, sizeof(cmd));
+}
+
+int w1_set_coexist_en(struct w1_dev *w1, u8 enable)
+{
+	struct Coexist_Cmd cmd = { 0 };
+	int ret;
+
+	cmd.Cmd = COEXIST_CMD;
 	cmd.coexist_id_bitmap = COEXIST_EN_CMD;
 	cmd.coexist_enable = enable;
-	return w1_send_cmd(w1, &cmd, sizeof(cmd));
+	ret = w1_send_cmd(w1, &cmd, sizeof(cmd));
+	if (!ret)
+		ret = w1_set_coexist_arbiter(w1);
+	return ret;
 }
 
 void w1_rf_init(struct w1_dev *w1)
@@ -1378,6 +1560,8 @@ void w1_rf_init(struct w1_dev *w1)
 	wf5g.Cmd = WF5G_TXPWR_PARAM_CMD;
 
 	w1_send_cmd(w1, &cali, sizeof(cali));
+	memcpy(w1->wf2g_pwr_tbl, wf2g.wf2g_pwr_tbl, sizeof(w1->wf2g_pwr_tbl));
+	WRITE_ONCE(w1->tx_power, 100);
 	w1_send_cmd(w1, &wf2g, sizeof(wf2g));
 	w1_send_cmd(w1, &wf5g, sizeof(wf5g));
 
